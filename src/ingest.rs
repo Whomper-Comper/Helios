@@ -4,8 +4,9 @@
 //! 1. Chronological backfill starting from the hard floor `2026-11-01T00:00:00Z` -> now.
 //! 2. Automatic transition to a continuous live polling loop.
 //! 3. Pre-filters known `external_id`s against SQLite before fetching `/public/game/{id}?turns=false`.
-//! 4. Strictly enforces <= 10 req/s (default 8 req/s, well below OpenFront's ~200 req / 10 s limit)
-//!    using a shared sliding-window rate limiter, bounded worker concurrency, and 429/5xx backoff.
+//! 4. Strictly honors OpenFront's ~200 req / 10 s guideline via a shared 10-second
+//!    sliding-window rate limiter (default 150 req / 10 s, hard ceiling 180 req / 10 s),
+//!    smooth request pacing, bounded worker concurrency, and 429/5xx backoff.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -26,24 +27,27 @@ use crate::openfront::{self, ParsedMatch, PublicGameListItem};
 pub const HARD_START_FLOOR: &str = "2026-11-01T00:00:00Z";
 pub const DEFAULT_API_BASE: &str = "https://api.openfront.io";
 pub const USER_AGENT: &str =
-    "HvN-Elo/0.2 (unofficial community tracker; rate-limited <=10 req/s)";
+    "HvN-Elo/0.2 (unofficial community tracker; rate-limited <200 req/10s)";
 
-/// Maximum allowed rate ceiling to strictly honor the <= 10 req/s guideline.
-pub const MAX_ALLOWED_RPS: u32 = 10;
-pub const DEFAULT_MAX_RPS: u32 = 8;
-pub const DEFAULT_CONCURRENCY: usize = 4;
+/// OpenFront.io guideline window: ~200 requests per 10 seconds.
+pub const RATE_WINDOW: Duration = Duration::from_secs(10);
+/// Hard safety ceiling strictly below 200 req / 10 s (10% headroom for clock skew & retries).
+pub const MAX_ALLOWED_REQ_PER_10S: u32 = 180;
+/// Polite default rate: 150 req / 10 s (~15 req/s).
+pub const DEFAULT_MAX_REQ_PER_10S: u32 = 150;
+pub const DEFAULT_CONCURRENCY: usize = 8;
 pub const DEFAULT_LIVE_POLL_SECS: u64 = 60;
 
 const DEFAULT_PAGE_LIMIT: usize = 500;
 const WINDOW_HOURS: i64 = 24;
 const LIVE_OVERLAP_MINUTES: i64 = 30;
-const DETAIL_BATCH_SIZE: usize = 16;
+const DETAIL_BATCH_SIZE: usize = 24;
 const MAX_HTTP_ATTEMPTS: u32 = 5;
 
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
     pub api_base: String,
-    pub max_rps: u32,
+    pub max_req_per_10s: u32,
     pub concurrency: usize,
     pub live_poll_interval: Duration,
     pub start_floor: DateTime<Utc>,
@@ -53,7 +57,7 @@ impl Default for IngestConfig {
     fn default() -> Self {
         Self {
             api_base: DEFAULT_API_BASE.to_string(),
-            max_rps: DEFAULT_MAX_RPS,
+            max_req_per_10s: DEFAULT_MAX_REQ_PER_10S,
             concurrency: DEFAULT_CONCURRENCY,
             live_poll_interval: Duration::from_secs(DEFAULT_LIVE_POLL_SECS),
             start_floor: hard_start_floor(),
@@ -70,17 +74,23 @@ impl IngestConfig {
             .trim_end_matches('/')
             .to_string();
 
-        let max_rps = std::env::var("INGEST_MAX_RPS")
+        let max_req_per_10s = std::env::var("INGEST_MAX_REQ_PER_10S")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(DEFAULT_MAX_RPS)
-            .clamp(1, MAX_ALLOWED_RPS);
+            .or_else(|| {
+                std::env::var("INGEST_MAX_RPS")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .map(|rps| rps.saturating_mul(10))
+            })
+            .unwrap_or(DEFAULT_MAX_REQ_PER_10S)
+            .clamp(1, MAX_ALLOWED_REQ_PER_10S);
 
         let concurrency = std::env::var("INGEST_CONCURRENCY")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(DEFAULT_CONCURRENCY)
-            .clamp(1, 8);
+            .clamp(1, 16);
 
         let live_poll_secs = std::env::var("INGEST_LIVE_POLL_SECS")
             .ok()
@@ -90,7 +100,7 @@ impl IngestConfig {
 
         Self {
             api_base,
-            max_rps,
+            max_req_per_10s,
             concurrency,
             live_poll_interval: Duration::from_secs(live_poll_secs),
             start_floor: hard_start_floor(),
@@ -104,10 +114,11 @@ pub fn hard_start_floor() -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-/// Shared sliding-window + smooth-spacing rate limiter with global 429 cooldown.
+/// Shared 10-second sliding-window + smooth-spacing rate limiter with global 429 cooldown.
 #[derive(Debug)]
 pub struct RateLimiter {
-    max_rps: usize,
+    max_requests: usize,
+    window: Duration,
     min_spacing: Duration,
     state: Mutex<RateLimiterState>,
 }
@@ -120,12 +131,19 @@ struct RateLimiterState {
 }
 
 impl RateLimiter {
-    pub fn new(max_rps: u32) -> Self {
-        let clamped = max_rps.clamp(1, MAX_ALLOWED_RPS);
-        let min_spacing = Duration::from_millis((1000 / u64::from(clamped)).max(100));
+    pub fn new(max_req_per_10s: u32) -> Self {
+        let clamped = max_req_per_10s.clamp(1, MAX_ALLOWED_REQ_PER_10S);
+        Self::with_window(clamped, RATE_WINDOW)
+    }
+
+    pub fn with_window(max_requests: u32, window: Duration) -> Self {
+        let clamped = max_requests.clamp(1, MAX_ALLOWED_REQ_PER_10S);
+        let window_ms = window.as_millis() as u64;
+        let spacing_ms = (window_ms / u64::from(clamped)).max(1);
         Self {
-            max_rps: clamped as usize,
-            min_spacing,
+            max_requests: clamped as usize,
+            window,
+            min_spacing: Duration::from_millis(spacing_ms),
             state: Mutex::new(RateLimiterState {
                 timestamps: VecDeque::with_capacity(clamped as usize + 2),
                 last_grant: None,
@@ -144,7 +162,7 @@ impl RateLimiter {
         });
     }
 
-    /// Wait until a request slot is available under both the rolling 1s window
+    /// Wait until a request slot is available under both the rolling 10s window
     /// and smooth minimum spacing, respecting shutdown signals.
     pub async fn acquire(&self, shutdown: &mut watch::Receiver<bool>) -> bool {
         loop {
@@ -168,16 +186,16 @@ impl RateLimiter {
                 }
                 .or_else(|| {
                     while let Some(&front) = st.timestamps.front() {
-                        if now.duration_since(front) >= Duration::from_secs(1) {
+                        if now.duration_since(front) >= self.window {
                             st.timestamps.pop_front();
                         } else {
                             break;
                         }
                     }
 
-                    if st.timestamps.len() >= self.max_rps {
+                    if st.timestamps.len() >= self.max_requests {
                         let oldest = *st.timestamps.front().unwrap();
-                        let release_at = oldest + Duration::from_secs(1);
+                        let release_at = oldest + self.window;
                         return Some(release_at.saturating_duration_since(now));
                     }
 
@@ -219,7 +237,7 @@ pub struct OpenFrontClient {
 }
 
 impl OpenFrontClient {
-    pub fn new(api_base: String, max_rps: u32) -> Result<Self, reqwest::Error> {
+    pub fn new(api_base: String, max_req_per_10s: u32) -> Result<Self, reqwest::Error> {
         let http = Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
@@ -228,7 +246,7 @@ impl OpenFrontClient {
         Ok(Self {
             http,
             api_base,
-            limiter: Arc::new(RateLimiter::new(max_rps)),
+            limiter: Arc::new(RateLimiter::new(max_req_per_10s)),
         })
     }
 
@@ -514,7 +532,7 @@ pub async fn run_poller(
     cfg: IngestConfig,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let client = match OpenFrontClient::new(cfg.api_base.clone(), cfg.max_rps) {
+    let client = match OpenFrontClient::new(cfg.api_base.clone(), cfg.max_req_per_10s) {
         Ok(c) => c,
         Err(e) => {
             warn!(error = %e, "failed to initialize OpenFront HTTP client; poller exiting");
@@ -524,7 +542,7 @@ pub async fn run_poller(
 
     info!(
         api_base = %cfg.api_base,
-        max_rps = cfg.max_rps,
+        max_req_per_10s = cfg.max_req_per_10s,
         concurrency = cfg.concurrency,
         start_floor = %cfg.start_floor.to_rfc3339(),
         live_poll_secs = cfg.live_poll_interval.as_secs(),
@@ -672,16 +690,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rate_limiter_enforces_max_10_rps_ceiling() {
-        let limiter = RateLimiter::new(50);
-        assert_eq!(limiter.max_rps, MAX_ALLOWED_RPS as usize);
+    async fn rate_limiter_enforces_200_per_10s_guideline_ceiling_and_window() {
+        let clamped = RateLimiter::new(500);
+        assert_eq!(clamped.max_requests, MAX_ALLOWED_REQ_PER_10S as usize);
+        assert_eq!(clamped.window, Duration::from_secs(10));
+        assert!(clamped.max_requests < 200);
 
+        // Verify sliding-window enforcement + smooth pacing with a short test window.
+        let limiter = RateLimiter::with_window(3, Duration::from_millis(180));
         let (_tx, mut rx) = watch::channel(false);
         let start = Instant::now();
         for _ in 0..4 {
             assert!(limiter.acquire(&mut rx).await);
         }
-        assert!(start.elapsed() >= Duration::from_millis(250));
+        // 4th request must wait until the first request falls out of the 180ms window.
+        assert!(start.elapsed() >= Duration::from_millis(160));
     }
 
     #[tokio::test]
@@ -781,7 +804,7 @@ mod tests {
         let seeded = openfront::parse_game_detail(seeded_raw, None).unwrap();
         assert!(db::ingest_match(&pool, &seeded).await.unwrap());
 
-        let client = OpenFrontClient::new(format!("http://{addr}"), 10).unwrap();
+        let client = OpenFrontClient::new(format!("http://{addr}"), DEFAULT_MAX_REQ_PER_10S).unwrap();
         let cache = ResponseCache::default();
         let (_tx, mut rx) = watch::channel(false);
 
@@ -831,7 +854,7 @@ mod tests {
             let _ = axum::serve(listener, mock).await;
         });
 
-        let client = OpenFrontClient::new(format!("http://{addr}"), 10).unwrap();
+        let client = OpenFrontClient::new(format!("http://{addr}"), DEFAULT_MAX_REQ_PER_10S).unwrap();
         let (_tx, mut rx) = watch::channel(false);
         let start = hard_start_floor();
         let end = start + ChronoDuration::hours(1);
