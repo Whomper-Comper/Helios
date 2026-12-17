@@ -1,11 +1,11 @@
-// Subtle random background Geminify pixel-morph easter egg
-// Scatters pixels across the full viewport (no square box), swirls them into the
-// 4-color Gemini star behind the glass UI, holds, and dissolves back out.
+// Random background Geminify easter egg:
+// Captures the live #ambient-canvas background pixels, rips/eats them across the entire
+// viewport leaving dark void behind, swirls them into the 4-color Gemini logo, holds,
+// and releases them back into the background.
 // Triggered randomly on page load (1.5% chance), via ?geminify=1, or window.triggerGeminifyBg().
 (() => {
   const TRIGGER_CHANCE = 0.015;
-  const GRID_SIZE = 72;
-  const TARGET_OPACITY = 0.48;
+  const TARGET_PARTICLES = 5400;
 
   const GEMINI_SVG =
     'data:image/svg+xml;charset=utf-8,' +
@@ -68,6 +68,13 @@
     });
   }
 
+  function colorCost(r1, g1, b1, r2, g2, b2) {
+    const dr = r1 - r2;
+    const dg = g1 - g2;
+    const db = b1 - b2;
+    return 2 * dr * dr + 4 * dg * dg + 3 * db * db;
+  }
+
   function easeInOutCubic(x) {
     return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
   }
@@ -79,17 +86,12 @@
 
     const opts = Object.assign(
       {
-        grid: GRID_SIZE,
-        opacity: TARGET_OPACITY,
-        durationMs: 2800,
-        holdMs: 1700,
+        durationMs: 3600,
+        holdMs: 1800,
         pingPong: true,
       },
       customOpts || {}
     );
-
-    const N = opts.grid;
-    const count = N * N;
 
     let targetImg;
     try {
@@ -98,18 +100,50 @@
       return null;
     }
 
-    // Full-viewport canvas so pixels swirl in from across the entire background (no square box)
     const vw = Math.max(320, window.innerWidth);
     const vh = Math.max(320, window.innerHeight);
-    const starBox = Math.min(vw, vh) * 0.62;
+    const aspect = vw / vh;
+    const rows = Math.max(42, Math.min(72, Math.round(Math.sqrt(TARGET_PARTICLES / aspect))));
+    const cols = Math.max(42, Math.min(128, Math.round(rows * aspect)));
+    const count = cols * rows;
+
+    // 1. Steal the live pixels straight from #ambient-canvas
+    const sOff = document.createElement('canvas');
+    sOff.width = cols;
+    sOff.height = rows;
+    const sCtx = sOff.getContext('2d', { willReadFrequently: true });
+    const ambientCanvas = document.getElementById('ambient-canvas');
+    let stoleAmbient = false;
+
+    if (ambientCanvas && ambientCanvas.style.display !== 'none' && ambientCanvas.width > 0 && ambientCanvas.height > 0) {
+      try {
+        sCtx.drawImage(ambientCanvas, 0, 0, cols, rows);
+        stoleAmbient = true;
+      } catch {
+        stoleAmbient = false;
+      }
+    }
+
+    if (!stoleAmbient) {
+      // Fallback matching Helios midnight theme when solid bg mode is active
+      const grad = sCtx.createRadialGradient(cols * 0.5, rows * 0.5, 2, cols * 0.5, rows * 0.5, Math.max(cols, rows) * 0.7);
+      grad.addColorStop(0, '#1c243d');
+      grad.addColorStop(0.55, '#121629');
+      grad.addColorStop(1, '#0b0d17');
+      sCtx.fillStyle = grad;
+      sCtx.fillRect(0, 0, cols, rows);
+    }
+    const srcData = sCtx.getImageData(0, 0, cols, rows).data;
+
+    // 2. Sample `count` target coordinates strictly inside the Gemini star
+    const starBox = Math.min(vw, vh) * 0.6;
     const starLeft = (vw - starBox) * 0.5;
     const starTop = (vh - starBox) * 0.5;
 
-    // Sample N*N target pixels strictly inside the transparent Gemini star
-    let M = Math.ceil(N * 1.84);
+    let M = Math.ceil(Math.sqrt(count) * 1.85);
     let opaque = [];
     let tRaw = null;
-    while (M <= 260) {
+    while (M <= 300) {
       const tOff = document.createElement('canvas');
       tOff.width = M;
       tOff.height = M;
@@ -125,11 +159,9 @@
       M += 4;
     }
 
+    const tgtData = new Uint8ClampedArray(count * 4);
     const txArr = new Float32Array(count);
     const tyArr = new Float32Array(count);
-    const pR = new Uint8Array(count);
-    const pG = new Uint8Array(count);
-    const pB = new Uint8Array(count);
     const scaleM = starBox / M;
     const halfM = scaleM * 0.5;
 
@@ -138,18 +170,34 @@
       txArr[i] = starLeft + (pick % M) * scaleM + halfM;
       tyArr[i] = starTop + ((pick / M) | 0) * scaleM + halfM;
       const so = pick * 4;
-      pR[i] = tRaw[so];
-      pG[i] = tRaw[so + 1];
-      pB[i] = tRaw[so + 2];
+      const d = i * 4;
+      tgtData[d] = tRaw[so];
+      tgtData[d + 1] = tRaw[so + 1];
+      tgtData[d + 2] = tRaw[so + 2];
+      tgtData[d + 3] = 255;
     }
 
-    // Scatter starting positions organically across the entire viewport (with subtle radial ring)
-    const sxArr = new Float32Array(count);
-    const syArr = new Float32Array(count);
-    const arcXArr = new Float32Array(count);
-    const arcYArr = new Float32Array(count);
-    const delayArr = new Float32Array(count);
+    // 3. Match stolen background pixels to Gemini star positions (luminance + 2-opt spatial coherence)
+    const srcIdx = new Int32Array(count);
+    const tgtIdx = new Int32Array(count);
+    const srcKey = new Float32Array(count);
+    const tgtKey = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      srcIdx[i] = i;
+      tgtIdx[i] = i;
+      const o = i * 4;
+      srcKey[i] = 0.299 * srcData[o] + 0.587 * srcData[o + 1] + 0.114 * srcData[o + 2];
+      tgtKey[i] = 0.299 * tgtData[o] + 0.587 * tgtData[o + 1] + 0.114 * tgtData[o + 2];
+    }
+    srcIdx.sort((a, b) => srcKey[a] - srcKey[b]);
+    tgtIdx.sort((a, b) => tgtKey[a] - tgtKey[b]);
 
+    const assign = new Int32Array(count);
+    for (let i = 0; i < count; i++) assign[tgtIdx[i]] = srcIdx[i];
+
+    const cellW = vw / cols;
+    const cellH = vh / rows;
+    const spatialWeight = 0.08;
     let seed = ((Date.now() & 0xffffffff) ^ 0x9e3779b9) || 123456789;
     const rand = () => {
       seed ^= seed << 13;
@@ -158,26 +206,83 @@
       return (seed >>> 0) / 4294967296;
     };
 
+    const iters = 180000;
+    for (let it = 0; it < iters; it++) {
+      const t1 = (rand() * count) | 0;
+      const t2 = (rand() * count) | 0;
+      if (t1 === t2) continue;
+
+      const s1 = assign[t1], s2 = assign[t2];
+      const t1o = t1 * 4, t2o = t2 * 4, s1o = s1 * 4, s2o = s2 * 4;
+      const s1x = (s1 % cols) * cellW, s1y = ((s1 / cols) | 0) * cellH;
+      const s2x = (s2 % cols) * cellW, s2y = ((s2 / cols) | 0) * cellH;
+
+      const c11 = colorCost(srcData[s1o], srcData[s1o + 1], srcData[s1o + 2], tgtData[t1o], tgtData[t1o + 1], tgtData[t1o + 2]) +
+        spatialWeight * ((s1x - txArr[t1]) * (s1x - txArr[t1]) + (s1y - tyArr[t1]) * (s1y - tyArr[t1]));
+      const c22 = colorCost(srcData[s2o], srcData[s2o + 1], srcData[s2o + 2], tgtData[t2o], tgtData[t2o + 1], tgtData[t2o + 2]) +
+        spatialWeight * ((s2x - txArr[t2]) * (s2x - txArr[t2]) + (s2y - tyArr[t2]) * (s2y - tyArr[t2]));
+      const c12 = colorCost(srcData[s1o], srcData[s1o + 1], srcData[s1o + 2], tgtData[t2o], tgtData[t2o + 1], tgtData[t2o + 2]) +
+        spatialWeight * ((s1x - txArr[t2]) * (s1x - txArr[t2]) + (s1y - tyArr[t2]) * (s1y - tyArr[t2]));
+      const c21 = colorCost(srcData[s2o], srcData[s2o + 1], srcData[s2o + 2], tgtData[t1o], tgtData[t1o + 1], tgtData[t1o + 2]) +
+        spatialWeight * ((s2x - txArr[t1]) * (s2x - txArr[t1]) + (s2y - tyArr[t1]) * (s2y - tyArr[t1]));
+
+      if (c12 + c21 < c11 + c22) {
+        assign[t1] = s2;
+        assign[t2] = s1;
+      }
+    }
+
+    // 4. Build particle arrays (start = exact screen cell, delay = radial eating wave from center outward)
     const cx = vw * 0.5;
     const cy = vh * 0.5;
+    const maxDist = Math.hypot(cx, cy) + 1;
 
-    for (let i = 0; i < count; i++) {
-      const sx = rand() * vw;
-      const sy = rand() * vh;
-      sxArr[i] = sx;
-      syArr[i] = sy;
+    const sxArr = new Float32Array(count);
+    const syArr = new Float32Array(count);
+    const arcXArr = new Float32Array(count);
+    const arcYArr = new Float32Array(count);
+    const delayArr = new Float32Array(count);
+    const srArr = new Uint8Array(count);
+    const sgArr = new Uint8Array(count);
+    const sbArr = new Uint8Array(count);
+    const trArr = new Uint8Array(count);
+    const tgArr = new Uint8Array(count);
+    const tbArr = new Uint8Array(count);
 
-      const dx = txArr[i] - sx;
-      const dy = tyArr[i] - sy;
+    for (let t = 0; t < count; t++) {
+      const s = assign[t];
+      const sx = (s % cols) * cellW + cellW * 0.5;
+      const sy = ((s / cols) | 0) * cellH + cellH * 0.5;
+      const tx = txArr[t];
+      const ty = tyArr[t];
+
+      sxArr[t] = sx;
+      syArr[t] = sy;
+
+      const dx = tx - sx;
+      const dy = ty - sy;
       const dist = Math.hypot(dx, dy) + 0.001;
       const cross = (sx - cx) * dy - (sy - cy) * dx;
       const sign = cross >= 0 ? 1 : -1;
-      const mag = Math.min(dist * 0.32, 130) * (0.6 + 0.4 * rand());
-      arcXArr[i] = (-dy / dist) * mag * sign;
-      arcYArr[i] = (dx / dist) * mag * sign;
-      delayArr[i] = rand();
+      const mag = Math.min(dist * 0.34, 150) * (0.65 + 0.35 * rand());
+      arcXArr[t] = (-dy / dist) * mag * sign;
+      arcYArr[t] = (dx / dist) * mag * sign;
+
+      // Ripples outward from center so the star literally eats the background around it
+      const distNorm = Math.hypot(sx - cx, sy - cy) / maxDist;
+      delayArr[t] = Math.min(1, distNorm * 0.72 + rand() * 0.28);
+
+      const so = s * 4;
+      const to = t * 4;
+      srArr[t] = srcData[so];
+      sgArr[t] = srcData[so + 1];
+      sbArr[t] = srcData[so + 2];
+      trArr[t] = tgtData[to];
+      tgArr[t] = tgtData[to + 1];
+      tbArr[t] = tgtData[to + 2];
     }
 
+    // 5. Mount full-viewport canvas right on top of #ambient-canvas (seamless takeover!)
     const canvas = document.createElement('canvas');
     canvas.id = 'geminify-bg-canvas';
     canvas.className = 'geminify-bg-canvas';
@@ -187,12 +292,12 @@
     document.body.appendChild(canvas);
 
     const gl =
-      canvas.getContext('webgl', { alpha: true, antialias: false, premultipliedAlpha: false }) ||
-      canvas.getContext('experimental-webgl', { alpha: true, antialias: false, premultipliedAlpha: false });
-    const ctx2d = gl ? null : canvas.getContext('2d', { alpha: true });
+      canvas.getContext('webgl', { alpha: false, antialias: false }) ||
+      canvas.getContext('experimental-webgl', { alpha: false, antialias: false });
+    const ctx2d = gl ? null : canvas.getContext('2d', { alpha: false });
 
-    const tileStart = Math.max(2.5, (starBox / M) * 0.8);
-    const tileEnd = (starBox / M) * 1.32 + 0.75;
+    const tileStart = Math.max(cellW, cellH) + 1.5;
+    const tileEnd = (starBox / M) * 1.34 + 0.85;
 
     let glLoc = null;
     if (gl) {
@@ -202,25 +307,27 @@
         attribute vec2 aEnd;
         attribute vec2 aArc;
         attribute float aDelay;
-        attribute vec3 aColor;
+        attribute vec3 aSrcColor;
+        attribute vec3 aTgtColor;
         uniform float uProgress;
         uniform vec2 uViewport;
-        uniform float uPointSize;
+        uniform float uTileStart;
+        uniform float uTileEnd;
         varying vec3 vColor;
-        varying float vAlpha;
         float ease(float x) {
           return x < 0.5 ? 4.0 * x * x * x : 1.0 - pow(-2.0 * x + 2.0, 3.0) / 2.0;
         }
         void main() {
-          float lt = clamp((uProgress - aDelay * 0.22) / 0.78, 0.0, 1.0);
+          float span = 0.58;
+          float lt = clamp((uProgress - aDelay * (1.0 - span)) / span, 0.0, 1.0);
           float e = ease(lt);
           vec2 pos = mix(aStart, aEnd, e) + aArc * sin(3.14159265 * e);
           vec2 clip = (pos / uViewport) * 2.0 - 1.0;
           gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-          gl_PointSize = uPointSize;
-          vColor = aColor;
-          // Fade particles in smoothly as they coalesce from the background
-          vAlpha = smoothstep(0.0, 0.22, uProgress);
+          gl_PointSize = mix(uTileStart, uTileEnd, e);
+          // Stolen background pixel ignites into its Gemini color as it gets pulled into the star
+          float colorShift = smoothstep(0.18, 0.92, e);
+          vColor = mix(aSrcColor, aTgtColor, colorShift);
         }
       `);
       gl.compileShader(vs);
@@ -229,8 +336,7 @@
       gl.shaderSource(fs, `
         precision mediump float;
         varying vec3 vColor;
-        varying float vAlpha;
-        void main() { gl_FragColor = vec4(vColor, vAlpha); }
+        void main() { gl_FragColor = vec4(vColor, 1.0); }
       `);
       gl.compileShader(fs);
 
@@ -240,7 +346,7 @@
       gl.linkProgram(prog);
       gl.useProgram(prog);
 
-      const stride = 10;
+      const stride = 13;
       const verts = new Float32Array(count * stride);
       for (let i = 0; i < count; i++) {
         const o = i * stride;
@@ -251,9 +357,12 @@
         verts[o + 4] = arcXArr[i];
         verts[o + 5] = arcYArr[i];
         verts[o + 6] = delayArr[i];
-        verts[o + 7] = pR[i] / 255;
-        verts[o + 8] = pG[i] / 255;
-        verts[o + 9] = pB[i] / 255;
+        verts[o + 7] = srArr[i] / 255;
+        verts[o + 8] = sgArr[i] / 255;
+        verts[o + 9] = sbArr[i] / 255;
+        verts[o + 10] = trArr[i] / 255;
+        verts[o + 11] = tgArr[i] / 255;
+        verts[o + 12] = tbArr[i] / 255;
       }
 
       const buf = gl.createBuffer();
@@ -269,48 +378,53 @@
       bind('aEnd', 2, 8);
       bind('aArc', 2, 16);
       bind('aDelay', 1, 24);
-      bind('aColor', 3, 28);
-
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      bind('aSrcColor', 3, 28);
+      bind('aTgtColor', 3, 40);
 
       glLoc = {
         uProgress: gl.getUniformLocation(prog, 'uProgress'),
         uViewport: gl.getUniformLocation(prog, 'uViewport'),
-        uPointSize: gl.getUniformLocation(prog, 'uPointSize'),
+        uTileStart: gl.getUniformLocation(prog, 'uTileStart'),
+        uTileEnd: gl.getUniformLocation(prog, 'uTileEnd'),
       };
       gl.viewport(0, 0, vw, vh);
     }
 
     function draw(t) {
-      const drawSize = tileStart + (tileEnd - tileStart) * easeInOutCubic(t);
       if (gl && glLoc) {
-        gl.clearColor(0, 0, 0, 0);
+        gl.clearColor(5 / 255, 6 / 255, 11 / 255, 1);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.uniform1f(glLoc.uProgress, t);
         gl.uniform2f(glLoc.uViewport, vw, vh);
-        gl.uniform1f(glLoc.uPointSize, drawSize);
+        gl.uniform1f(glLoc.uTileStart, tileStart);
+        gl.uniform1f(glLoc.uTileEnd, tileEnd);
         gl.drawArrays(gl.POINTS, 0, count);
       } else if (ctx2d) {
-        ctx2d.clearRect(0, 0, vw, vh);
-        ctx2d.globalAlpha = Math.min(1, t / 0.22);
-        const halfDraw = drawSize * 0.5;
+        ctx2d.fillStyle = '#05060b';
+        ctx2d.fillRect(0, 0, vw, vh);
+        const span = 0.58;
         for (let i = 0; i < count; i++) {
-          const lt = Math.max(0, Math.min(1, (t - delayArr[i] * 0.22) / 0.78));
+          const lt = Math.max(0, Math.min(1, (t - delayArr[i] * (1 - span)) / span));
           const e = easeInOutCubic(lt);
           const inv = 1 - e;
           const arc = Math.sin(Math.PI * e);
           const x = sxArr[i] * inv + txArr[i] * e + arcXArr[i] * arc;
           const y = syArr[i] * inv + tyArr[i] * e + arcYArr[i] * arc;
-          ctx2d.fillStyle = `rgb(${pR[i]},${pG[i]},${pB[i]})`;
-          ctx2d.fillRect(x - halfDraw, y - halfDraw, drawSize, drawSize);
+          const sz = tileStart + (tileEnd - tileStart) * e;
+          const half = sz * 0.5;
+          const cs = Math.max(0, Math.min(1, (e - 0.18) / 0.74));
+          const r = (srArr[i] + (trArr[i] - srArr[i]) * cs) | 0;
+          const g = (sgArr[i] + (tgArr[i] - sgArr[i]) * cs) | 0;
+          const b = (sbArr[i] + (tbArr[i] - sbArr[i]) * cs) | 0;
+          ctx2d.fillStyle = `rgb(${r},${g},${b})`;
+          ctx2d.fillRect(x - half, y - half, sz, sz);
         }
       }
     }
 
     let progress = 0;
     let dir = 1;
-    let hold = 0;
+    let hold = 180;
     let last = 0;
     let stopped = false;
     let rafId = null;
@@ -320,7 +434,7 @@
       stopped = true;
       if (rafId) cancelAnimationFrame(rafId);
       canvas.style.opacity = '0';
-      setTimeout(() => canvas.remove(), 850);
+      setTimeout(() => canvas.remove(), 500);
       if (activeCleanup === destroy) activeCleanup = null;
     }
     activeCleanup = destroy;
@@ -362,9 +476,6 @@
     }
 
     draw(0);
-    requestAnimationFrame(() => {
-      canvas.style.opacity = String(opts.opacity);
-    });
     rafId = requestAnimationFrame(step);
     return destroy;
   }
@@ -376,7 +487,7 @@
   const forceTrigger = new URLSearchParams(window.location.search).get('geminify') === '1';
 
   if (!prefersReducedMotion && (forceTrigger || (bgFxEnabled && Math.random() < TRIGGER_CHANCE))) {
-    const delay = forceTrigger ? 150 : 900;
+    const delay = forceTrigger ? 250 : 1200;
     setTimeout(() => {
       runGeminifyBackground();
     }, delay);

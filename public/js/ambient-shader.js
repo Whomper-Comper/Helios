@@ -5,7 +5,7 @@
   canvas.className = 'ambient-bg';
   document.body.prepend(canvas);
 
-  const gl = canvas.getContext('webgl');
+  const gl = canvas.getContext('webgl', { preserveDrawingBuffer: true });
   if (!gl) return; // Falls back cleanly to solid --bg-color
 
   const vertexShaderSource = `
