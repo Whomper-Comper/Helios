@@ -33,17 +33,32 @@
 
   function normalizePath(path) {
     if (!path || path === '/index.html') return '/';
-    const cleaned = path.replace(/\/+$/, '') || '/';
-    return ROUTES[cleaned] ? cleaned : '/';
+    return path.replace(/\/+$/, '') || '/';
+  }
+
+  function updateActiveNav(path) {
+    document.querySelectorAll('.header-nav .nav-link').forEach(link => {
+      link.classList.toggle('active', link.dataset.route === path);
+    });
   }
 
   function renderRoute(path) {
     const normalized = normalizePath(path);
     const route = ROUTES[normalized];
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
-    const target = document.getElementById('panel-' + route.panel);
-    if (target) target.classList.add('active');
-    document.title = route.title;
+    if (route) {
+      const target = document.getElementById('panel-' + route.panel);
+      if (target) target.classList.add('active');
+      document.title = route.title;
+      updateActiveNav(normalized);
+    } else {
+      const notFound = document.getElementById('panel-not-found');
+      const pathEl = document.getElementById('not-found-path');
+      if (pathEl) pathEl.textContent = normalized;
+      if (notFound) notFound.classList.add('active');
+      document.title = '404 Not Found — HvN Elo';
+      updateActiveNav('');
+    }
     clearSearch();
     window.scrollTo({ top: 0, behavior: 'instant' });
   }

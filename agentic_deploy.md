@@ -1,7 +1,7 @@
 # Agentic Deployment Guide — HvN Elo
 
 ## Target Server & SSH Reference
-- **SSH Instructions:** `c:\Users\Corsa\.gemini\antigravity\worktrees\bot-control-panel\oracle_subdomain_ip_lookup\ORACLE_SSH.local.md`
+- **SSH Instructions:** `%USERPROFILE%\.gemini\antigravity\worktrees\bot-control-panel\oracle_subdomain_ip_lookup\ORACLE_SSH.local.md`
 - **Host / User:** `opc@144.22.139.141` (Oracle Cloud Ampere `aarch64`, Oracle Linux 9.8)
 - **Service:** `hvn-elo.service` (`systemd`, direct port `80` via `AmbientCapabilities=CAP_NET_BIND_SERVICE`)
 - **Paths on VM:**
@@ -35,7 +35,7 @@ Because local development is on **Windows x86_64** and the Oracle VM is **Oracle
 ## Standard Update Workflow (Native VM Build)
 1. Pack and upload source (excluding `target/` and `.git/`):
    ```powershell
-   $cfg = Get-Content 'C:\Users\Corsa\Downloads\Antigravity\openfront\bot-control-panel\config.json' -Raw | ConvertFrom-Json
+   $cfg = Get-Content (Join-Path $env:USERPROFILE 'Downloads\Antigravity\openfront\bot-control-panel\config.json') -Raw | ConvertFrom-Json
    $s = $cfg.server
    $tarPath = Join-Path $env:TEMP 'hvn-elo-src.tar.gz'
    tar -czf $tarPath --exclude=target --exclude=.git .

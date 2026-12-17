@@ -80,8 +80,53 @@ body {
   gap: 16px;
 }
 
-.top-bar-left  { display: flex; align-items: center; gap: 24px; }
+.top-bar-left  { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
 .top-bar-right { display: flex; align-items: center; gap: 16px; }
+
+/* Header Nav Links */
+.header-nav { display: flex; align-items: center; gap: 6px; }
+.nav-link {
+  color: var(--text-muted);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  transition: all var(--transition);
+}
+.nav-link:hover {
+  color: var(--text);
+  background: var(--card-bg);
+  border-color: var(--border);
+}
+.nav-link.active {
+  color: var(--accent-blue);
+  background: rgba(116, 235, 213, 0.1);
+  border-color: rgba(116, 235, 213, 0.25);
+}
+
+.not-found-card {
+  max-width: 480px;
+  margin: 60px auto;
+  padding: 36px 28px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.not-found-card h2 { font-family: var(--font-heading); font-size: 24px; color: var(--text); }
+.not-found-card p { font-size: 14px; color: var(--text-muted); }
+.not-found-card code {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  background: rgba(11, 13, 23, 0.8);
+  border: 1px solid var(--border);
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: var(--accent-blue);
+}
 
 .logo {
   display: flex;

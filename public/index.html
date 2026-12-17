@@ -21,6 +21,12 @@
             </svg>
             <span class="logo-text">HvN Elo</span>
           </a>
+          <nav class="header-nav" aria-label="Primary navigation">
+            <a class="nav-link" href="/players" data-route="/players">Players</a>
+            <a class="nav-link" href="/nations" data-route="/nations">Nations</a>
+            <a class="nav-link" href="/matches" data-route="/matches">Matches</a>
+            <a class="nav-link" href="/legal" data-route="/legal">Legal</a>
+          </nav>
           <div class="search-pill" id="search-pill" tabindex="0" role="button" aria-label="Search tables">
             <span class="material-symbols-outlined" style="font-size:16px">search</span>
             <span>Search</span>
@@ -268,6 +274,19 @@
             <h3><span class="material-symbols-outlined" style="color:var(--green)">verified_user</span> Fair Use & No Gambling</h3>
             <p>HvN Elo strictly prohibits betting, wagers, odds, staking, or any form of gambling. This site is solely for community match tracking and leaderboard visualization.</p>
           </article>
+        </div>
+      </section>
+
+      <!-- 404 Not Found Panel -->
+      <section id="panel-not-found" class="tab-panel">
+        <div class="not-found-card sleek-card">
+          <span class="material-symbols-outlined" style="font-size:42px;color:var(--accent-blue)">explore_off</span>
+          <h2>Page Not Found</h2>
+          <p>The route <code id="not-found-path"></code> does not exist in HvN Elo.</p>
+          <div class="hero-buttons" style="justify-content:center;margin-top:8px;">
+            <button class="btn-hero btn-hero-primary" data-route="/">Back to Home</button>
+            <button class="btn-hero btn-hero-secondary" data-route="/players">Player Rankings</button>
+          </div>
         </div>
       </section>
     </main>

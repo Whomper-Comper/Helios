@@ -2,3 +2,5 @@
 Cargo.lock
 .DS_Store
 Thumbs.db
+SESSION_HANDOFF_*.md
+POST_PHASE1_IMPLEMENTATION_PLAN.md
