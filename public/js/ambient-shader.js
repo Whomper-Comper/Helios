@@ -111,7 +111,7 @@
 
   const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   let rafId = null;
-  let enabled = localStorage.getItem('hvn_bg_fx') === 'on';
+  let enabled = localStorage.getItem('hvn_bg_fx') !== 'off';
 
   function drawFrame(ms) {
     gl.uniform2f(resLoc, canvas.width, canvas.height);

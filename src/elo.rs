@@ -552,6 +552,17 @@ pub fn evaluate_match_with_config(
     }
 }
 
+/// Benchmark rating representing the AI Nations side for each OpenFront difficulty.
+pub fn difficulty_benchmark(difficulty: &str) -> f64 {
+    match difficulty.trim().to_ascii_lowercase().as_str() {
+        "easy" => 1250.0,
+        "medium" => 1400.0,
+        "hard" => 1550.0,
+        "impossible" => 1700.0,
+        _ => 1500.0,
+    }
+}
+
 /// Compute a nation/clan's aggregate standing from its members' `(rating, last_delta, wins, losses)`.
 pub fn aggregate_nation(members: &[(f64, f64, i64, i64)]) -> NationAggregate {
     if members.is_empty() {

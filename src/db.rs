@@ -1220,7 +1220,7 @@ pub async fn get_player_detail(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NationRow {
+pub struct ClanRow {
     pub id: i64,
     pub rank: i64,
     pub name: String,
@@ -1236,22 +1236,22 @@ pub struct NationRow {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NationsPage {
+pub struct ClansPage {
     pub total: i64,
     pub limit: i64,
     pub offset: i64,
     pub elo_version: &'static str,
     pub last_sync_at: Option<String>,
-    pub items: Vec<NationRow>,
+    pub items: Vec<ClanRow>,
 }
 
-pub async fn list_nations(
+pub async fn list_clans(
     pool: &SqlitePool,
     sort: Option<&str>,
     dir: Option<&str>,
     limit: i64,
     offset: i64,
-) -> Result<NationsPage, sqlx::Error> {
+) -> Result<ClansPage, sqlx::Error> {
     let dir_sql = match dir.map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("asc") => "ASC",
         Some("desc") => "DESC",
@@ -1299,7 +1299,7 @@ pub async fn list_nations(
         .into_iter()
         .map(|r| {
             let wr: f64 = r.get("win_rate");
-            NationRow {
+            ClanRow {
                 id: r.get("id"),
                 rank: r.get("rank"),
                 name: r.get("name"),
@@ -1317,7 +1317,7 @@ pub async fn list_nations(
 
     let last_sync_at = get_sync_state(pool, "last_sync_at").await.ok().flatten();
 
-    Ok(NationsPage {
+    Ok(ClansPage {
         total,
         limit,
         offset,
@@ -1329,16 +1329,16 @@ pub async fn list_nations(
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NationDetailResponse {
-    pub nation: NationRow,
+pub struct ClanDetailResponse {
+    pub clan: ClanRow,
     pub elo_version: &'static str,
     pub top_roster: Vec<PlayerRow>,
 }
 
-pub async fn get_nation_detail(
+pub async fn get_clan_detail(
     pool: &SqlitePool,
     id_or_tag: &str,
-) -> Result<Option<NationDetailResponse>, sqlx::Error> {
+) -> Result<Option<ClanDetailResponse>, sqlx::Error> {
     let parsed_id = id_or_tag.parse::<i64>().ok();
     let upper = id_or_tag.trim().to_ascii_uppercase();
 
@@ -1367,7 +1367,7 @@ pub async fn get_nation_detail(
 
     let nid: i64 = r.get("id");
     let wr: f64 = r.get("win_rate");
-    let nation = NationRow {
+    let clan = ClanRow {
         id: nid,
         rank: r.get("rank"),
         name: r.get("name"),
@@ -1412,7 +1412,7 @@ pub async fn get_nation_detail(
                 external_id: pr.get("external_id"),
                 rank: pr.get("rank"),
                 name: pr.get("handle"),
-                nation: nation.name.clone(),
+                nation: clan.name.clone(),
                 tier: elo::rating_tier(rating),
                 rating,
                 rd: pr.get("rd"),
@@ -1428,10 +1428,191 @@ pub async fn get_nation_detail(
         })
         .collect();
 
-    Ok(Some(NationDetailResponse {
-        nation,
+    Ok(Some(ClanDetailResponse {
+        clan,
         elo_version: elo::active_elo_version(),
         top_roster,
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiNationRow {
+    pub rank: i64,
+    pub name: String,
+    pub tag: String,
+    pub difficulty: String,
+    pub rating: f64,
+    pub matches: i64,
+    pub wins: i64,
+    pub losses: i64,
+    pub win_rate: f64,
+    pub avg_duration_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiNationsPage {
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub elo_version: &'static str,
+    pub last_sync_at: Option<String>,
+    pub items: Vec<AiNationRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiNationDetailResponse {
+    pub nation: AiNationRow,
+    pub elo_version: &'static str,
+    pub recent_matches: Vec<MatchRow>,
+}
+
+pub async fn list_ai_nations(
+    pool: &SqlitePool,
+    sort: Option<&str>,
+    dir: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<AiNationsPage, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT
+            difficulty,
+            COUNT(*) AS matches,
+            SUM(CASE WHEN humans_won = 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN humans_won = 1 THEN 1 ELSE 0 END) AS losses,
+            CAST(ROUND(AVG(duration_secs)) AS INTEGER) AS avg_duration_secs
+         FROM matches
+         GROUP BY difficulty",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut all: Vec<AiNationRow> = rows
+        .into_iter()
+        .map(|r| {
+            let difficulty: String = r.get("difficulty");
+            let matches: i64 = r.get("matches");
+            let wins: i64 = r.get("wins");
+            let losses: i64 = r.get("losses");
+            let avg_duration_secs: i64 = r.get("avg_duration_secs");
+            let total_games = wins + losses;
+            let wr = if total_games > 0 {
+                ((wins as f64) * 100.0 / (total_games as f64) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+            AiNationRow {
+                rank: 0,
+                name: format!("AI Nations ({difficulty})"),
+                tag: difficulty.trim().to_ascii_uppercase(),
+                rating: elo::difficulty_benchmark(&difficulty),
+                difficulty,
+                matches,
+                wins,
+                losses,
+                win_rate: wr,
+                avg_duration_secs,
+            }
+        })
+        .collect();
+
+    // Assign default rank by benchmark rating desc, then win rate desc.
+    all.sort_by(|a, b| {
+        b.rating
+            .total_cmp(&a.rating)
+            .then_with(|| b.win_rate.total_cmp(&a.win_rate))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    for (idx, item) in all.iter_mut().enumerate() {
+        item.rank = (idx + 1) as i64;
+    }
+
+    let asc = match dir.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("asc") => true,
+        Some("desc") => false,
+        _ => matches!(sort, Some("rank") | Some("name")),
+    };
+
+    all.sort_by(|a, b| {
+        let ord = match sort {
+            Some("rank") => a.rank.cmp(&b.rank),
+            Some("name") => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            Some("matches") => a.matches.cmp(&b.matches),
+            Some("winRate") | Some("win_rate") => a.win_rate.total_cmp(&b.win_rate),
+            Some("avgDuration") | Some("avg_duration_secs") => {
+                a.avg_duration_secs.cmp(&b.avg_duration_secs)
+            }
+            _ => a.rating.total_cmp(&b.rating),
+        };
+        if asc { ord } else { ord.reverse() }
+    });
+
+    let total = all.len() as i64;
+    let start = (offset.max(0) as usize).min(all.len());
+    let end = start.saturating_add(limit.max(1) as usize).min(all.len());
+    let items = all[start..end].to_vec();
+
+    let last_sync_at = get_sync_state(pool, "last_sync_at").await.ok().flatten();
+
+    Ok(AiNationsPage {
+        total,
+        limit,
+        offset,
+        elo_version: elo::active_elo_version(),
+        last_sync_at,
+        items,
+    })
+}
+
+pub async fn get_ai_nation_detail(
+    pool: &SqlitePool,
+    difficulty_or_tag: &str,
+) -> Result<Option<AiNationDetailResponse>, sqlx::Error> {
+    let target = difficulty_or_tag.trim().to_ascii_uppercase();
+    let page = list_ai_nations(pool, Some("rating"), Some("desc"), 100, 0).await?;
+    let Some(nation) = page.items.into_iter().find(|n| n.tag == target) else {
+        return Ok(None);
+    };
+
+    let rows = sqlx::query(
+        "SELECT id, external_id, map, mode, difficulty, num_players, max_players,
+                humans_won, winner_label, runner_up_label, rating_swing,
+                started_at, ended_at, duration_secs
+         FROM matches
+         WHERE UPPER(difficulty) = ?1
+         ORDER BY ended_at DESC, id DESC
+         LIMIT 25",
+    )
+    .bind(&target)
+    .fetch_all(pool)
+    .await?;
+
+    let recent_matches = rows
+        .into_iter()
+        .map(|r| MatchRow {
+            id: r.get("id"),
+            external_id: r.get("external_id"),
+            map: r.get("map"),
+            mode: r.get("mode"),
+            difficulty: r.get("difficulty"),
+            num_players: r.get("num_players"),
+            max_players: r.get("max_players"),
+            humans_won: r.get::<i64, _>("humans_won") != 0,
+            winner: r.get("winner_label"),
+            runner_up: r.get("runner_up_label"),
+            rating_swing: r.get("rating_swing"),
+            started_at: r.get("started_at"),
+            ended_at: r.get("ended_at"),
+            duration_secs: r.get("duration_secs"),
+        })
+        .collect();
+
+    Ok(Some(AiNationDetailResponse {
+        nation,
+        elo_version: elo::active_elo_version(),
+        recent_matches,
     }))
 }
 

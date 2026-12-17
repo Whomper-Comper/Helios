@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(detail_json["recentMatches"].as_array().unwrap().len(), 1);
         assert_eq!(detail_json["ratingHistory"].as_array().unwrap().len(), 1);
 
-        // GET /api/nations + /api/nations/JK
+        // GET /api/nations + /api/nations/HARD (AI Nations)
         let res = app
             .clone()
             .oneshot(
@@ -245,13 +245,14 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let nations_json: serde_json::Value =
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(nations_json["total"], 2);
+        assert_eq!(nations_json["total"], 1);
+        assert_eq!(nations_json["items"][0]["tag"], "HARD");
 
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/nations/JK")
+                    .uri("/api/nations/HARD")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -260,8 +261,40 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let nation_detail: serde_json::Value =
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(nation_detail["nation"]["tag"], "JK");
-        assert_eq!(nation_detail["topRoster"].as_array().unwrap().len(), 1);
+        assert_eq!(nation_detail["nation"]["tag"], "HARD");
+        assert_eq!(nation_detail["recentMatches"].as_array().unwrap().len(), 1);
+
+        // GET /api/clans + /api/clans/JK
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/clans")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let clans_json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(clans_json["total"], 2);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/clans/JK")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let clan_detail: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(clan_detail["clan"]["tag"], "JK");
+        assert_eq!(clan_detail["topRoster"].as_array().unwrap().len(), 1);
 
         // GET /api/matches
         let res = app
@@ -301,7 +334,9 @@ mod tests {
             "/players",
             "/players/pub1",
             "/nations",
-            "/nations/JK",
+            "/nations/HARD",
+            "/clans",
+            "/clans/JK",
             "/matches",
             "/legal",
         ] {

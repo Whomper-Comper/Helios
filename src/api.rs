@@ -82,6 +82,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/players/{id}", get(player_detail))
         .route("/api/nations", get(nations_list))
         .route("/api/nations/{id}", get(nation_detail))
+        .route("/api/clans", get(clans_list))
+        .route("/api/clans/{id}", get(clan_detail))
         .route("/api/matches", get(matches_list))
         .with_state(state)
 }
@@ -205,7 +207,7 @@ async fn nations_list(
         return Ok(Json(hit));
     }
 
-    let page = db::list_nations(
+    let page = db::list_ai_nations(
         &state.pool,
         q.sort.as_deref(),
         q.dir.as_deref(),
@@ -227,9 +229,57 @@ async fn nation_detail(
         return Ok(Json(hit));
     }
 
-    let detail = db::get_nation_detail(&state.pool, &id)
+    let detail = db::get_ai_nation_detail(&state.pool, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("nation '{id}' not found")))?;
+    let val = serde_json::to_value(detail)?;
+    state.cache.insert(cache_key, val.clone()).await;
+    Ok(Json(val))
+}
+
+async fn clans_list(
+    State(state): State<AppState>,
+    Query(q): Query<NationsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let cache_key = format!(
+        "clans:{}:{}:{}:{}",
+        q.sort.as_deref().unwrap_or(""),
+        q.dir.as_deref().unwrap_or(""),
+        limit,
+        offset
+    );
+
+    if let Some(hit) = state.cache.get(&cache_key).await {
+        return Ok(Json(hit));
+    }
+
+    let page = db::list_clans(
+        &state.pool,
+        q.sort.as_deref(),
+        q.dir.as_deref(),
+        limit,
+        offset,
+    )
+    .await?;
+    let val = serde_json::to_value(page)?;
+    state.cache.insert(cache_key, val.clone()).await;
+    Ok(Json(val))
+}
+
+async fn clan_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cache_key = format!("clan:{id}");
+    if let Some(hit) = state.cache.get(&cache_key).await {
+        return Ok(Json(hit));
+    }
+
+    let detail = db::get_clan_detail(&state.pool, &id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("clan '{id}' not found")))?;
     let val = serde_json::to_value(detail)?;
     state.cache.insert(cache_key, val.clone()).await;
     Ok(Json(val))
