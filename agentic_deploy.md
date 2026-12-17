@@ -2,12 +2,12 @@
 
 ## Target Server & SSH Reference
 - **SSH Instructions:** `%USERPROFILE%\.gemini\antigravity\worktrees\bot-control-panel\oracle_subdomain_ip_lookup\ORACLE_SSH.local.md`
-- **Host / User:** `opc@144.22.139.141` (Oracle Cloud Ampere `aarch64`, Oracle Linux 9.8)
+- **Host / User:** `opc@203.0.113.10` (Oracle Cloud Ampere `aarch64`, Oracle Linux 9.8)
 - **Service:** `hvn-elo.service` (`systemd`, direct port `80` via `AmbientCapabilities=CAP_NET_BIND_SERVICE`)
 - **Paths on VM:**
   - Source directory: `/home/opc/hvn-elo`
   - Installed runtime: `/opt/hvn-elo/bin/hvn-elo` and `/opt/hvn-elo/public`
-  - Healthcheck: `http://127.0.0.1/api/health` (and `http://144.22.139.141/api/health`)
+  - Healthcheck: `http://127.0.0.1/api/health` (and `http://203.0.113.10/api/health`)
 
 ## Local Cross-Compile vs. Native VM Build
 Because local development is on **Windows x86_64** and the Oracle VM is **Oracle Linux 9 ARM64 (`aarch64`)**, a normal local `cargo build --release` produces a Windows `.exe` that cannot run on the VM.
