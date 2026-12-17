@@ -98,18 +98,44 @@
   const timeLoc = gl.getUniformLocation(program, 'u_time');
 
   function resize() {
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
+    const isMobile = window.innerWidth <= 860;
+    const scale = isMobile ? 0.5 : 1.0;
+    canvas.width = Math.max(1, Math.floor(window.innerWidth * scale));
+    canvas.height = Math.max(1, Math.floor(window.innerHeight * scale));
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
     gl.viewport(0, 0, canvas.width, canvas.height);
   }
   window.addEventListener('resize', resize);
   resize();
 
-  function render(ms) {
+  const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let rafId = null;
+
+  function drawFrame(ms) {
     gl.uniform2f(resLoc, canvas.width, canvas.height);
     gl.uniform1f(timeLoc, ms * 0.001);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
-    requestAnimationFrame(render);
   }
-  requestAnimationFrame(render);
+
+  function render(ms) {
+    drawFrame(ms);
+    if (!prefersReducedMotion && !document.hidden) {
+      rafId = requestAnimationFrame(render);
+    } else {
+      rafId = null;
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !prefersReducedMotion && rafId === null) {
+      rafId = requestAnimationFrame(render);
+    }
+  });
+
+  if (prefersReducedMotion) {
+    drawFrame(0);
+  } else {
+    rafId = requestAnimationFrame(render);
+  }
 })();

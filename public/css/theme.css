@@ -759,7 +759,87 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
 ::-webkit-scrollbar-thumb:hover { background: var(--border-h); }
 
 @media (max-width: 860px) {
-  .hero-container { flex-direction: column; text-align: left; }
+  .app-header { padding: 10px 16px; }
+  .header-inner { flex-wrap: wrap; gap: 10px; }
+  .top-bar-left { width: 100%; justify-content: space-between; gap: 10px; }
+  .header-nav {
+    order: 3;
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+  .header-nav::-webkit-scrollbar { display: none; }
+  .nav-link { white-space: nowrap; flex-shrink: 0; padding: 8px 14px; }
+  .top-bar-right { width: 100%; justify-content: space-between; gap: 10px; }
+  .inline-input-group { flex: 1; }
+  .compact-input { flex: 1; width: auto; min-width: 0; font-size: 16px; padding: 7px 10px; }
+  .compact-btn, .home-btn { min-width: 40px; min-height: 40px; }
+  .search-kbd { display: none; }
+  .search-pill { padding: 7px 12px; min-height: 38px; }
+
+  .main-content { padding: 24px 14px 48px; }
+  .hero-container { flex-direction: column; text-align: left; min-height: auto; gap: 20px; }
+  .hero-title { font-size: 36px; }
+  .hero-subtitle { font-size: 15px; }
   .hero-graphic { display: none; }
-  .app-header { padding: 12px 16px; }
+  .feature-grid { margin-top: 24px; gap: 14px; }
+
+  .panel-header { padding: 14px 16px; margin-bottom: 16px; }
+  .panel-title-area h2 { font-size: 18px; }
+  .panel-controls { width: 100%; justify-content: space-between; }
+  .styled-select { font-size: 16px; padding: 7px 12px; min-height: 40px; }
+  .refresh-btn { width: 40px; height: 40px; }
+
+  /* Smooth horizontal scroll on narrow screens instead of squashing columns */
+  .table-container {
+    max-height: 70dvh;
+    -webkit-overflow-scrolling: touch;
+  }
+  table {
+    table-layout: auto;
+    min-width: 680px;
+  }
+  thead th, tbody td { padding: 11px 12px; }
+  .fav-btn { font-size: 18px; min-width: 32px; min-height: 32px; }
+
+  .search-overlay { padding: 20px 12px 0; }
+  .search-bar { padding: 10px 14px; }
+  .search-bar input { font-size: 16px; }
+
+  .modal-overlay { padding: 12px; }
+  .modal { max-height: 90dvh; }
+  .modal-title { padding: 20px 44px 8px 18px; font-size: 18px; }
+  .modal-summary { padding: 0 18px 14px; gap: 10px; }
+  .modal-body { padding: 14px 18px; }
+  .modal-close { width: 34px; height: 34px; top: 14px; right: 14px; }
+
+  .app-footer { padding: 16px; }
+  .footer-inner { flex-direction: column; align-items: flex-start; gap: 8px; }
+}
+
+@media (max-width: 520px) {
+  .hero-title { font-size: 32px; }
+  .hero-buttons { width: 100%; }
+  .btn-hero { flex: 1 1 calc(50% - 6px); text-align: center; padding: 11px 14px; }
+  .feature-grid { grid-template-columns: 1fr; }
+  .feature-card { padding: 18px; }
+  .legal-grid { grid-template-columns: 1fr; }
+  .legal-card { padding: 18px; }
+  .cookie-banner {
+    flex-direction: column;
+    align-items: stretch;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    left: 12px;
+    right: 12px;
+    gap: 10px;
+  }
+  .cookie-banner-actions { display: flex; justify-content: flex-end; }
+}
+
+/* Touch optimization */
+button, a, .feature-card, .search-pill, tbody tr {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: rgba(116, 235, 213, 0.12);
 }

@@ -252,6 +252,22 @@
     openModal(tr.dataset.type, tr.dataset.id);
   });
 
+  // On touch / coarse-pointer devices, single tap opens the detail modal
+  const isTouchDevice = window.matchMedia('(pointer: coarse)').matches;
+  if (isTouchDevice) {
+    document.addEventListener('click', e => {
+      if (e.target.closest('.fav-btn')) return;
+      const tr = e.target.closest('tbody tr[data-id]');
+      if (!tr) return;
+      openModal(tr.dataset.type, tr.dataset.id);
+    });
+    document.querySelectorAll('.table-hint').forEach(el => {
+      el.textContent = el.textContent
+        .replace('Double-click', 'Tap')
+        .replace(' · Press Ctrl+F to filter', ' · Swipe table horizontally');
+    });
+  }
+
   document.getElementById('modal-close').addEventListener('click', closeModal);
   modalOverlay.addEventListener('click', e => { if (e.target === modalOverlay) closeModal(); });
 
