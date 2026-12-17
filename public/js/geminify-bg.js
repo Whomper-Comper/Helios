@@ -1,9 +1,9 @@
 // Subtle random background Geminify pixel-morph easter egg
 // Renders a transparent, star-only pixel rearrangement into the 4-color Gemini logo
 // behind the glass UI (100% self-contained & CSP-safe).
-// Triggered randomly on page load (15% chance), via ?geminify=1, or window.triggerGeminifyBg().
+// Triggered randomly on page load (1.5% chance), via ?geminify=1, or window.triggerGeminifyBg().
 (() => {
-  const TRIGGER_CHANCE = 0.15;
+  const TRIGGER_CHANCE = 0.015;
   const GRID_SIZE = 64;
   const CANVAS_RES = 512;
   const TARGET_OPACITY = 0.42;
