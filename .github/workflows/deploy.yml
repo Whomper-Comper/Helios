@@ -43,7 +43,7 @@ jobs:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
         run: |
-          HOST="${DEPLOY_HOST:?Missing DEPLOY_HOST secret}"
+          HOST="${DEPLOY_HOST:-144.22.139.141}"
           USER="${DEPLOY_USER:-opc}"
           PORT="${DEPLOY_PORT:-22}"
           DEPLOY_DIR="/home/${USER}/hvn-elo"
@@ -72,5 +72,6 @@ jobs:
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
         run: |
-          curl -fsS "http://${DEPLOY_HOST}/api/health"
+          HOST="${DEPLOY_HOST:-144.22.139.141}"
+          curl -fsS "http://${HOST}/api/health"
           echo ""
