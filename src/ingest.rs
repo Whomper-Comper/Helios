@@ -1,0 +1,848 @@
+//! Rate-limited OpenFront.io Humans vs Nations poller.
+//!
+//! Runs alongside the Axum web server as a background tokio task:
+//! 1. Chronological backfill starting from the hard floor `2026-11-01T00:00:00Z` -> now.
+//! 2. Automatic transition to a continuous live polling loop.
+//! 3. Pre-filters known `external_id`s against SQLite before fetching `/public/game/{id}?turns=false`.
+//! 4. Strictly enforces <= 10 req/s (default 8 req/s, well below OpenFront's ~200 req / 10 s limit)
+//!    using a shared sliding-window rate limiter, bounded worker concurrency, and 429/5xx backoff.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use reqwest::{Client, StatusCode};
+use sqlx::SqlitePool;
+use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+
+use crate::api::ResponseCache;
+use crate::db;
+use crate::openfront::{self, ParsedMatch, PublicGameListItem};
+
+/// Hard chronological floor for HvN ingestion (Nov 1, 2026 UTC).
+pub const HARD_START_FLOOR: &str = "2026-11-01T00:00:00Z";
+pub const DEFAULT_API_BASE: &str = "https://api.openfront.io";
+pub const USER_AGENT: &str =
+    "HvN-Elo/0.2 (unofficial community tracker; rate-limited <=10 req/s)";
+
+/// Maximum allowed rate ceiling to strictly honor the <= 10 req/s guideline.
+pub const MAX_ALLOWED_RPS: u32 = 10;
+pub const DEFAULT_MAX_RPS: u32 = 8;
+pub const DEFAULT_CONCURRENCY: usize = 4;
+pub const DEFAULT_LIVE_POLL_SECS: u64 = 60;
+
+const DEFAULT_PAGE_LIMIT: usize = 500;
+const WINDOW_HOURS: i64 = 24;
+const LIVE_OVERLAP_MINUTES: i64 = 30;
+const DETAIL_BATCH_SIZE: usize = 16;
+const MAX_HTTP_ATTEMPTS: u32 = 5;
+
+#[derive(Debug, Clone)]
+pub struct IngestConfig {
+    pub api_base: String,
+    pub max_rps: u32,
+    pub concurrency: usize,
+    pub live_poll_interval: Duration,
+    pub start_floor: DateTime<Utc>,
+}
+
+impl Default for IngestConfig {
+    fn default() -> Self {
+        Self {
+            api_base: DEFAULT_API_BASE.to_string(),
+            max_rps: DEFAULT_MAX_RPS,
+            concurrency: DEFAULT_CONCURRENCY,
+            live_poll_interval: Duration::from_secs(DEFAULT_LIVE_POLL_SECS),
+            start_floor: hard_start_floor(),
+        }
+    }
+}
+
+impl IngestConfig {
+    pub fn from_env() -> Self {
+        let api_base = std::env::var("OPENFRONT_API_BASE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
+            .trim_end_matches('/')
+            .to_string();
+
+        let max_rps = std::env::var("INGEST_MAX_RPS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(DEFAULT_MAX_RPS)
+            .clamp(1, MAX_ALLOWED_RPS);
+
+        let concurrency = std::env::var("INGEST_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_CONCURRENCY)
+            .clamp(1, 8);
+
+        let live_poll_secs = std::env::var("INGEST_LIVE_POLL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_LIVE_POLL_SECS)
+            .max(15);
+
+        Self {
+            api_base,
+            max_rps,
+            concurrency,
+            live_poll_interval: Duration::from_secs(live_poll_secs),
+            start_floor: hard_start_floor(),
+        }
+    }
+}
+
+pub fn hard_start_floor() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(HARD_START_FLOOR)
+        .expect("valid HARD_START_FLOOR constant")
+        .with_timezone(&Utc)
+}
+
+/// Shared sliding-window + smooth-spacing rate limiter with global 429 cooldown.
+#[derive(Debug)]
+pub struct RateLimiter {
+    max_rps: usize,
+    min_spacing: Duration,
+    state: Mutex<RateLimiterState>,
+}
+
+#[derive(Debug)]
+struct RateLimiterState {
+    timestamps: VecDeque<Instant>,
+    last_grant: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+impl RateLimiter {
+    pub fn new(max_rps: u32) -> Self {
+        let clamped = max_rps.clamp(1, MAX_ALLOWED_RPS);
+        let min_spacing = Duration::from_millis((1000 / u64::from(clamped)).max(100));
+        Self {
+            max_rps: clamped as usize,
+            min_spacing,
+            state: Mutex::new(RateLimiterState {
+                timestamps: VecDeque::with_capacity(clamped as usize + 2),
+                last_grant: None,
+                cooldown_until: None,
+            }),
+        }
+    }
+
+    /// Push back all workers when OpenFront responds with HTTP 429.
+    pub async fn trigger_cooldown(&self, duration: Duration) {
+        let mut st = self.state.lock().await;
+        let until = Instant::now() + duration;
+        st.cooldown_until = Some(match st.cooldown_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+    }
+
+    /// Wait until a request slot is available under both the rolling 1s window
+    /// and smooth minimum spacing, respecting shutdown signals.
+    pub async fn acquire(&self, shutdown: &mut watch::Receiver<bool>) -> bool {
+        loop {
+            if *shutdown.borrow() {
+                return false;
+            }
+
+            let wait_for = {
+                let mut st = self.state.lock().await;
+                let now = Instant::now();
+
+                if let Some(until) = st.cooldown_until {
+                    if until > now {
+                        Some(until - now)
+                    } else {
+                        st.cooldown_until = None;
+                        None
+                    }
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    while let Some(&front) = st.timestamps.front() {
+                        if now.duration_since(front) >= Duration::from_secs(1) {
+                            st.timestamps.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if st.timestamps.len() >= self.max_rps {
+                        let oldest = *st.timestamps.front().unwrap();
+                        let release_at = oldest + Duration::from_secs(1);
+                        return Some(release_at.saturating_duration_since(now));
+                    }
+
+                    if let Some(last) = st.last_grant {
+                        let next_ok = last + self.min_spacing;
+                        if next_ok > now {
+                            return Some(next_ok - now);
+                        }
+                    }
+
+                    st.timestamps.push_back(now);
+                    st.last_grant = Some(now);
+                    None
+                })
+            };
+
+            match wait_for {
+                None => return true,
+                Some(dur) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(dur) => {}
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct OpenFrontClient {
+    http: Client,
+    api_base: String,
+    limiter: Arc<RateLimiter>,
+}
+
+impl OpenFrontClient {
+    pub fn new(api_base: String, max_rps: u32) -> Result<Self, reqwest::Error> {
+        let http = Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        Ok(Self {
+            http,
+            api_base,
+            limiter: Arc::new(RateLimiter::new(max_rps)),
+        })
+    }
+
+    async fn get_text_with_retry(
+        &self,
+        url: &str,
+        query: &[(&str, String)],
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<String>, String> {
+        let mut attempt = 0u32;
+        loop {
+            if !self.limiter.acquire(shutdown).await {
+                return Err("shutdown requested".to_string());
+            }
+            attempt += 1;
+
+            let resp = self.http.get(url).query(query).send().await;
+            match resp {
+                Ok(r) => {
+                    let status = r.status();
+                    if status.is_success() {
+                        return r
+                            .text()
+                            .await
+                            .map(Some)
+                            .map_err(|e| format!("failed to read body from {url}: {e}"));
+                    }
+                    if status == StatusCode::NOT_FOUND {
+                        debug!(%url, "OpenFront returned 404; skipping");
+                        return Ok(None);
+                    }
+                    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                        let retry_after = r
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .map(Duration::from_secs);
+                        let backoff = retry_after.unwrap_or_else(|| compute_backoff(attempt));
+                        if status == StatusCode::TOO_MANY_REQUESTS {
+                            self.limiter.trigger_cooldown(backoff).await;
+                        }
+                        warn!(%url, %status, attempt, backoff_ms = backoff.as_millis(), "retrying OpenFront request");
+                        if attempt >= MAX_HTTP_ATTEMPTS {
+                            return Err(format!("HTTP {status} after {attempt} attempts for {url}"));
+                        }
+                        if !sleep_or_shutdown(backoff, shutdown).await {
+                            return Err("shutdown requested".to_string());
+                        }
+                        continue;
+                    }
+                    let body = r.text().await.unwrap_or_default();
+                    return Err(format!("HTTP {status} for {url}: {body}"));
+                }
+                Err(e) => {
+                    let backoff = compute_backoff(attempt);
+                    warn!(%url, attempt, error = %e, backoff_ms = backoff.as_millis(), "network error talking to OpenFront");
+                    if attempt >= MAX_HTTP_ATTEMPTS {
+                        return Err(format!("network error after {attempt} attempts for {url}: {e}"));
+                    }
+                    if !sleep_or_shutdown(backoff, shutdown).await {
+                        return Err("shutdown requested".to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Paginate `GET /public/games?type=Public&playerTeams=Humans+Vs+Nations&limit=500`
+    /// using `after=${start},${game}` cursor pagination over `[window_start, window_end]`.
+    pub async fn fetch_games_window(
+        &self,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Vec<PublicGameListItem>, String> {
+        self.fetch_games_window_with_limit(window_start, window_end, DEFAULT_PAGE_LIMIT, shutdown)
+            .await
+    }
+
+    async fn fetch_games_window_with_limit(
+        &self,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        page_limit: usize,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Vec<PublicGameListItem>, String> {
+        let url = format!("{}/public/games", self.api_base);
+        let start_str = window_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let end_str = window_end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        let mut all_items: Vec<PublicGameListItem> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut after_cursor: Option<String> = None;
+
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            let mut query = vec![
+                ("type", "Public".to_string()),
+                ("playerTeams", "Humans Vs Nations".to_string()),
+                ("limit", page_limit.to_string()),
+                ("start", start_str.clone()),
+                ("end", end_str.clone()),
+            ];
+            if let Some(ref after) = after_cursor {
+                query.push(("after", after.clone()));
+            }
+
+            let Some(body) = self.get_text_with_retry(&url, &query, shutdown).await? else {
+                break;
+            };
+            let page: Vec<PublicGameListItem> = serde_json::from_str(&body)
+                .map_err(|e| format!("failed to parse /public/games JSON: {e}"))?;
+
+            let page_len = page.len();
+            if page_len == 0 {
+                break;
+            }
+
+            let next_after = page
+                .last()
+                .map(|last| format!("{},{}", last.start, last.game));
+
+            for item in page {
+                if seen.insert(item.game.clone()) {
+                    all_items.push(item);
+                }
+            }
+
+            if page_len < page_limit {
+                break;
+            }
+            if next_after == after_cursor {
+                warn!("OpenFront pagination cursor did not advance; stopping window");
+                break;
+            }
+            after_cursor = next_after;
+        }
+
+        all_items.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.game.cmp(&b.game)));
+        Ok(all_items)
+    }
+
+    /// Fetch raw `/public/game/{id}?turns=false` JSON string.
+    pub async fn fetch_game_detail(
+        &self,
+        game_id: &str,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<String>, String> {
+        let url = format!("{}/public/game/{game_id}", self.api_base);
+        let query = [("turns", "false".to_string())];
+        self.get_text_with_retry(&url, &query, shutdown).await
+    }
+}
+
+fn compute_backoff(attempt: u32) -> Duration {
+    let exp_ms = 1000_u64.saturating_mul(1_u64 << attempt.min(5));
+    let jitter_ms = u64::from(Utc::now().timestamp_subsec_millis() % 400);
+    Duration::from_millis((exp_ms + jitter_ms).min(30_000))
+}
+
+async fn sleep_or_shutdown(dur: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => true,
+        _ = shutdown.changed() => !*shutdown.borrow(),
+    }
+}
+
+/// Process a single chronological time slice: list -> SQLite pre-filter -> rate-limited detail fetch -> ingest.
+pub async fn process_window(
+    client: &OpenFrontClient,
+    pool: &SqlitePool,
+    cache: &ResponseCache,
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+    concurrency: usize,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(usize, usize), String> {
+    let listed = client
+        .fetch_games_window(window_start, window_end, shutdown)
+        .await?;
+    if listed.is_empty() {
+        return Ok((0, 0));
+    }
+
+    // Pre-filter against SQLite BEFORE calling /public/game/{id}?turns=false.
+    let all_ids: Vec<String> = listed.iter().map(|g| g.game.clone()).collect();
+    let known = db::known_external_ids(pool, &all_ids)
+        .await
+        .map_err(|e| format!("failed to pre-filter external_ids: {e}"))?;
+
+    let missing: Vec<PublicGameListItem> = listed
+        .into_iter()
+        .filter(|g| !known.contains(&g.game))
+        .collect();
+
+    let listed_count = all_ids.len();
+    if missing.is_empty() {
+        debug!(listed_count, "all matches in window already present in SQLite");
+        return Ok((listed_count, 0));
+    }
+
+    let mut ingested_count = 0usize;
+    let sem = Arc::new(Semaphore::new(concurrency));
+
+    for chunk in missing.chunks(DETAIL_BATCH_SIZE) {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let mut join_set = JoinSet::new();
+        for item in chunk.iter().cloned() {
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| format!("semaphore closed: {e}"))?;
+            let cli = client.clone();
+            let mut rx = shutdown.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let res = cli.fetch_game_detail(&item.game, &mut rx).await;
+                (item, res)
+            });
+        }
+
+        let mut parsed_batch: Vec<ParsedMatch> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((item, Ok(Some(raw_json)))) => {
+                    match openfront::parse_game_detail(&raw_json, Some(&item)) {
+                        Ok(parsed) => parsed_batch.push(parsed),
+                        Err(e) => warn!(game = %item.game, error = %e, "failed to parse OpenFront game detail"),
+                    }
+                }
+                Ok((item, Ok(None))) => {
+                    debug!(game = %item.game, "game detail not found (404)");
+                }
+                Ok((item, Err(e))) => {
+                    warn!(game = %item.game, error = %e, "failed to fetch game detail");
+                }
+                Err(e) => {
+                    warn!(error = %e, "detail worker task panicked/cancelled");
+                }
+            }
+        }
+
+        // Strict chronological ingestion so Elo is applied in match order.
+        parsed_batch.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.external_id.cmp(&b.external_id))
+        });
+
+        let mut chunk_ingested = 0usize;
+        for parsed in parsed_batch {
+            match db::ingest_match(pool, &parsed).await {
+                Ok(true) => {
+                    ingested_count += 1;
+                    chunk_ingested += 1;
+                }
+                Ok(false) => {}
+                Err(e) => warn!(game = %parsed.external_id, error = %e, "failed to persist match"),
+            }
+        }
+
+        if chunk_ingested > 0 {
+            cache.invalidate_all().await;
+            let sync_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let _ = db::set_sync_state(pool, "last_sync_at", &sync_iso).await;
+        }
+    }
+
+    Ok((listed_count, ingested_count))
+}
+
+/// Main supervised background poller loop (backfill from `2026-11-01T00:00:00Z` -> live polling).
+pub async fn run_poller(
+    pool: SqlitePool,
+    cache: Arc<ResponseCache>,
+    cfg: IngestConfig,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let client = match OpenFrontClient::new(cfg.api_base.clone(), cfg.max_rps) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(error = %e, "failed to initialize OpenFront HTTP client; poller exiting");
+            return;
+        }
+    };
+
+    info!(
+        api_base = %cfg.api_base,
+        max_rps = cfg.max_rps,
+        concurrency = cfg.concurrency,
+        start_floor = %cfg.start_floor.to_rfc3339(),
+        live_poll_secs = cfg.live_poll_interval.as_secs(),
+        "starting OpenFront HvN background poller"
+    );
+
+    let mut cursor = load_cursor(&pool, "backfill_cursor", cfg.start_floor).await;
+    let _ = db::set_sync_state(&pool, "ingest_mode", "backfill").await;
+
+    // Phase A: Chronological backfill from cursor (>= 2026-11-01T00:00:00Z) -> now.
+    loop {
+        if *shutdown.borrow() {
+            info!("poller received shutdown during backfill");
+            return;
+        }
+
+        let now = Utc::now();
+        if cursor >= now - ChronoDuration::minutes(2) {
+            break;
+        }
+
+        let window_end = (cursor + ChronoDuration::hours(WINDOW_HOURS)).min(now);
+        match process_window(
+            &client,
+            &pool,
+            &cache,
+            cursor,
+            window_end,
+            cfg.concurrency,
+            &mut shutdown,
+        )
+        .await
+        {
+            Ok((listed, ingested)) => {
+                let cursor_iso = window_end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let sync_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let _ = db::set_sync_state(&pool, "backfill_cursor", &cursor_iso).await;
+                let _ = db::set_sync_state(&pool, "last_sync_at", &sync_iso).await;
+                info!(
+                    window_start = %cursor.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    window_end = %cursor_iso,
+                    listed,
+                    ingested,
+                    "completed backfill window"
+                );
+                cursor = window_end;
+            }
+            Err(e) => {
+                if *shutdown.borrow() {
+                    return;
+                }
+                warn!(error = %e, "backfill window error; pausing before retry");
+                if !sleep_or_shutdown(Duration::from_secs(10), &mut shutdown).await {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Phase B: Continuous live update loop.
+    let _ = db::set_sync_state(&pool, "ingest_mode", "live").await;
+    info!("backfill caught up; switching to continuous live polling");
+
+    let mut live_cursor = load_cursor(&pool, "live_cursor", cursor).await.max(cfg.start_floor);
+
+    loop {
+        if *shutdown.borrow() {
+            info!("poller received shutdown in live mode");
+            return;
+        }
+
+        let now = Utc::now();
+        let mut slice_start = (live_cursor - ChronoDuration::minutes(LIVE_OVERLAP_MINUTES))
+            .max(cfg.start_floor);
+
+        let mut all_ok = true;
+        while slice_start < now {
+            if *shutdown.borrow() {
+                return;
+            }
+            let slice_end = (slice_start + ChronoDuration::hours(WINDOW_HOURS)).min(now);
+            match process_window(
+                &client,
+                &pool,
+                &cache,
+                slice_start,
+                slice_end,
+                cfg.concurrency,
+                &mut shutdown,
+            )
+            .await
+            {
+                Ok((listed, ingested)) => {
+                    if ingested > 0 {
+                        info!(listed, ingested, "ingested new live HvN matches");
+                    } else {
+                        debug!(listed, "live poll window up to date");
+                    }
+                    slice_start = slice_end;
+                }
+                Err(e) => {
+                    all_ok = false;
+                    if !*shutdown.borrow() {
+                        warn!(error = %e, "live poll window failed; will retry on next cycle");
+                    }
+                    break;
+                }
+            }
+        }
+
+        if all_ok {
+            live_cursor = now;
+            let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let _ = db::set_sync_state(&pool, "live_cursor", &now_iso).await;
+            let _ = db::set_sync_state(&pool, "backfill_cursor", &now_iso).await;
+            let _ = db::set_sync_state(&pool, "last_sync_at", &now_iso).await;
+        }
+
+        if !sleep_or_shutdown(cfg.live_poll_interval, &mut shutdown).await {
+            info!("poller exiting cleanly");
+            return;
+        }
+    }
+}
+
+async fn load_cursor(pool: &SqlitePool, key: &str, floor: DateTime<Utc>) -> DateTime<Utc> {
+    db::get_sync_state(pool, key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .map(|dt| dt.max(floor))
+        .unwrap_or(floor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hard_start_floor_is_nov_1_2026_utc() {
+        let dt = hard_start_floor();
+        assert_eq!(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "2026-11-01T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_enforces_max_10_rps_ceiling() {
+        let limiter = RateLimiter::new(50);
+        assert_eq!(limiter.max_rps, MAX_ALLOWED_RPS as usize);
+
+        let (_tx, mut rx) = watch::channel(false);
+        let start = Instant::now();
+        for _ in 0..4 {
+            assert!(limiter.acquire(&mut rx).await);
+        }
+        assert!(start.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn poller_pre_filters_known_ids_and_paginates_mock_server() {
+        use axum::extract::{Path, Query};
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let detail_calls = Arc::new(AtomicUsize::new(0));
+        let detail_calls_clone = detail_calls.clone();
+
+        let mock = Router::new()
+            .route(
+                "/public/games",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    assert_eq!(params.get("type").map(String::as_str), Some("Public"));
+                    assert_eq!(
+                        params.get("playerTeams").map(String::as_str),
+                        Some("Humans Vs Nations")
+                    );
+                    Json(serde_json::json!([
+                        {
+                            "id": "101",
+                            "game": "gKnown1",
+                            "start": "2026-11-01T00:05:00.000Z",
+                            "end": "2026-11-01T00:12:00.000Z",
+                            "difficulty": "Hard",
+                            "numPlayers": 2,
+                            "maxPlayers": 2
+                        },
+                        {
+                            "id": "102",
+                            "game": "gNew2",
+                            "start": "2026-11-01T00:15:00.000Z",
+                            "end": "2026-11-01T00:22:00.000Z",
+                            "difficulty": "Hard",
+                            "numPlayers": 2,
+                            "maxPlayers": 2
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/public/game/{id}",
+                get(move |Path(id): Path<String>, Query(params): Query<HashMap<String, String>>| {
+                    let counter = detail_calls_clone.clone();
+                    async move {
+                        assert_eq!(params.get("turns").map(String::as_str), Some("false"));
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "info": {
+                                "gameID": id,
+                                "config": {
+                                    "gameMap": "White Sea",
+                                    "difficulty": "Hard",
+                                    "maxPlayers": 2
+                                },
+                                "players": [
+                                    {
+                                        "clientID": "c1",
+                                        "username": "Galway",
+                                        "clanTag": "JK",
+                                        "publicID": "pub1",
+                                        "stats": { "finalTiles": "42000" }
+                                    }
+                                ],
+                                "start": 1793492100000_i64,
+                                "end": 1793492520000_i64,
+                                "duration": 420,
+                                "winner": ["team", "Humans", "c1"]
+                            }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let pool = db::init_pool("sqlite::memory:").await.unwrap();
+        let seeded_raw = r#"{
+            "info": {
+                "gameID": "gKnown1",
+                "config": { "gameMap": "Europe", "difficulty": "Hard", "maxPlayers": 2 },
+                "players": [{ "clientID": "c1", "username": "Galway", "clanTag": "JK", "publicID": "pub1" }],
+                "start": 1793491500000,
+                "end": 1793491920000,
+                "duration": 420,
+                "winner": ["team", "Humans", "c1"]
+            }
+        }"#;
+        let seeded = openfront::parse_game_detail(seeded_raw, None).unwrap();
+        assert!(db::ingest_match(&pool, &seeded).await.unwrap());
+
+        let client = OpenFrontClient::new(format!("http://{addr}"), 10).unwrap();
+        let cache = ResponseCache::default();
+        let (_tx, mut rx) = watch::channel(false);
+
+        let start = hard_start_floor();
+        let end = start + ChronoDuration::hours(1);
+        let (listed, ingested) = process_window(&client, &pool, &cache, start, end, 2, &mut rx)
+            .await
+            .unwrap();
+
+        assert_eq!(listed, 2);
+        assert_eq!(ingested, 1);
+        assert_eq!(
+            detail_calls.load(Ordering::SeqCst),
+            1,
+            "known external_id gKnown1 must be pre-filtered before hitting /public/game/{{id}}"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_games_window_paginates_with_after_start_comma_game_cursor() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use std::collections::HashMap;
+
+        let mock = Router::new().route(
+            "/public/games",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                match params.get("after").map(String::as_str) {
+                    None => Json(serde_json::json!([
+                        { "game": "gA", "start": "2026-11-01T00:01:00.000Z" },
+                        { "game": "gB", "start": "2026-11-01T00:02:00.000Z" }
+                    ])),
+                    Some("2026-11-01T00:02:00.000Z,gB") => Json(serde_json::json!([
+                        { "game": "gC", "start": "2026-11-01T00:03:00.000Z" }
+                    ])),
+                    other => panic!("unexpected after cursor: {other:?}"),
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let client = OpenFrontClient::new(format!("http://{addr}"), 10).unwrap();
+        let (_tx, mut rx) = watch::channel(false);
+        let start = hard_start_floor();
+        let end = start + ChronoDuration::hours(1);
+        let items = client
+            .fetch_games_window_with_limit(start, end, 2, &mut rx)
+            .await
+            .unwrap();
+
+        let ids: Vec<&str> = items.iter().map(|i| i.game.as_str()).collect();
+        assert_eq!(ids, vec!["gA", "gB", "gC"]);
+
+        handle.abort();
+    }
+}

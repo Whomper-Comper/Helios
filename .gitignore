@@ -4,3 +4,4 @@ Cargo.lock
 Thumbs.db
 SESSION_HANDOFF_*.md
 POST_PHASE1_IMPLEMENTATION_PLAN.md
+/data

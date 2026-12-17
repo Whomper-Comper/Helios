@@ -4,10 +4,11 @@
 * **Global `AGENTS.md` Rule 15 (flat square black, no glow) is EXPLICITLY OVERRIDDEN for this project.**
 * This project uses the **Midnight Liquid-Glass & Balatro Shader** aesthetic (`#0b0d17` base, translucent indigo glass cards, `1px` mint-cyan hairline borders, WebGL swirling cosine liquid shader, floating dual-glow hero emblem, and `Outfit` + `Inter` typography).
 
-## Phase 1 Scope (UI Only)
-* **Do NOT implement** Elo calculation formulas, rating math, database persistence, or OpenFront.io API ingestion until Phase 2 is explicitly greenlit.
-* Backend is strictly a minimal Rust (`axum 0.8`) static-file server serving `./public` + `GET /api/health`.
-* All leaderboard, nation, and match data is mocked in `public/js/mock-data.js`.
+## Phase 2 Scope (Backend Data Layer, Temporary Elo & Poller)
+* Phase 2 is **greenlit**: SQLite (`sqlx`) persistence, rate-limited OpenFront.io background poller (`src/ingest.rs`) running alongside the Axum web server, **temporary win-based Elo** (`src/elo.rs`, `temp-win-v1` — testing only, raw JSON stored for future replay), and read-only `/api/*` endpoints (`src/api.rs`).
+* Hard ingestion start floor: `2026-11-01T00:00:00Z` (chronological backfill → continuous live loop).
+* Poller must strictly respect `<= 10 req/s` (default `8 req/s`, well below OpenFront.io's `200 req / 10 s` guideline) and pre-filter known `external_id`s against SQLite.
+* Frontend live wiring (`public/js/ui.js`) is tracked as Phase 3.
 
 ## Mandatory OpenFront.io Guidelines
 1. **Unofficial Notice:** Clearly state the site is unofficial and not affiliated with OpenFront in both the hero and footer.

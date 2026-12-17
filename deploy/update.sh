@@ -40,6 +40,11 @@ fi
 mv "$APP_DIR/public.new" "$APP_DIR/public"
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
 
+if [[ -f deploy/hvn-elo.service ]]; then
+  install -m 0644 deploy/hvn-elo.service /etc/systemd/system/hvn-elo.service
+  systemctl daemon-reload
+fi
+
 echo "==> Restarting hvn-elo.service..."
 systemctl restart hvn-elo.service
 

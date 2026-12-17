@@ -2,14 +2,19 @@
 name = "hvn-elo"
 version = "0.1.0"
 edition = "2024"
-description = "HvN Elo — Unofficial Human vs Nation Tracker (Phase 1: UI Only)"
+description = "HvN Elo — Unofficial Human vs Nation Tracker (Phase 2: Backend & Poller)"
 
 [dependencies]
 axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tower-http = { version = "0.6", features = ["fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

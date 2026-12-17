@@ -11,6 +11,13 @@ WorkingDirectory=/opt/hvn-elo
 Environment=HOST=0.0.0.0
 Environment=PORT=80
 Environment=PUBLIC_DIR=/opt/hvn-elo/public
+Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
+Environment=INGEST_ENABLED=true
+Environment=INGEST_MAX_RPS=8
+Environment=INGEST_CONCURRENCY=4
+Environment=INGEST_LIVE_POLL_SECS=60
+Environment=RUST_LOG=hvn_elo=info,tower_http=info
+StateDirectory=hvn-elo
 ExecStart=/opt/hvn-elo/bin/hvn-elo
 Restart=on-failure
 RestartSec=3
@@ -21,6 +28,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadOnlyPaths=/opt/hvn-elo
+ReadWritePaths=/var/lib/hvn-elo
 
 [Install]
 WantedBy=multi-user.target
