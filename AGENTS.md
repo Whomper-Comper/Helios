@@ -10,13 +10,14 @@
 * **Poller Floor & Rate Limit:** Hard start floor `2026-11-01T00:00:00Z` (chronological backfill → live loop), pre-filtering known `external_id`s against SQLite, enforcing OpenFront.io's `~200 requests / 10 s` guideline via a shared 10-second sliding-window limiter (default `150 req / 10 s`, hard ceiling `180 req / 10 s`).
 * **Frontend (`public/`):** Live `/api/*` data wiring (`public/js/ui.js`), server-side search/sort/pagination, loading skeletons, retryable error states, Chart.js trend/roster charts, and shareable deep links (`/players/:id`, `/nations/:id`).
 * **Ops (`deploy/`):** Daily online SQLite backups via `hvn-elo-backup.timer` (`03:30 UTC`, 14-day retention in `/var/backups/hvn-elo/`), LF endings enforced in `.gitattributes` (`*.sh`, `*.service`, `*.timer`).
-* **Repo & Tooling:** GitHub remote `https://github.com/Whomper-Comper/Helios`; Vibemaxxer CLI quick-reference in [vibemaxxertools.md](./vibemaxxertools.md); latest status in [HANDOFF.md](./HANDOFF.md).
+* **Repo & Tooling:** GitHub remote `https://github.com/Whomper-Comper/Helios`; Vibemaxxer CLI reference in [vibemaxxertools.md](./vibemaxxertools.md) (**ask the user every time where Vibemaxxer tools are located** instead of assuming `PATH`); latest status in [HANDOFF.md](./HANDOFF.md).
 
 ## Verification Commands (No Local Windows Release EXE Builds)
-* Scoped check: `tesla run . --changed --json`
-* Full pre-push gate: `tesla run . --mode full --strict --json`
-* Hygiene only: `tesla hygiene . --strict --json`
-* Frontend syntax: `node --check public/js/ui.js`
+* Ask the user where Vibemaxxer tools live first (temporary rule in [vibemaxxertools.md](./vibemaxxertools.md)), then run:
+  * Scoped check: `tesla run . --changed --json`
+  * Full pre-push gate: `tesla run . --mode full --strict --json`
+  * Hygiene only: `tesla hygiene . --strict --json`
+* Standard fallbacks: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `node --check public/js/ui.js`
 
 ## Mandatory OpenFront.io Guidelines
 1. **Unofficial Notice:** Clearly state the site is unofficial and not affiliated with OpenFront in both the hero and footer.
