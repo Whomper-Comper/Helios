@@ -131,9 +131,10 @@ fn ms_to_rfc3339(ms: i64) -> Option<String> {
 }
 
 fn normalize_rfc3339(raw: &str) -> Option<String> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    DateTime::parse_from_rfc3339(raw).ok().map(|dt| {
+        dt.with_timezone(&Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    })
 }
 
 fn normalize_clan_tag(raw: Option<&str>) -> Option<String> {
@@ -170,8 +171,8 @@ pub fn parse_game_detail(
     raw_json: &str,
     list_meta: Option<&PublicGameListItem>,
 ) -> Result<ParsedMatch, String> {
-    let detail: PublicGameDetail = serde_json::from_str(raw_json)
-        .map_err(|e| format!("invalid OpenFront game JSON: {e}"))?;
+    let detail: PublicGameDetail =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid OpenFront game JSON: {e}"))?;
     let info = detail.info;
     let external_id = if !info.game_id.trim().is_empty() {
         info.game_id.trim().to_string()
@@ -190,15 +191,19 @@ pub fn parse_game_detail(
     let ended_at = info
         .end
         .and_then(ms_to_rfc3339)
-        .or_else(|| list_meta.and_then(|m| m.end.as_deref()).and_then(normalize_rfc3339))
+        .or_else(|| {
+            list_meta
+                .and_then(|m| m.end.as_deref())
+                .and_then(normalize_rfc3339)
+        })
         .unwrap_or_else(|| started_at.clone());
 
-    let duration_secs = info.duration.unwrap_or_else(|| {
-        match (info.start, info.end) {
+    let duration_secs = info
+        .duration
+        .unwrap_or_else(|| match (info.start, info.end) {
             (Some(s), Some(e)) if e >= s => (e - s) / 1000,
             _ => 0,
-        }
-    });
+        });
 
     let difficulty = info
         .config
@@ -288,7 +293,8 @@ pub fn parse_game_detail(
             Some(existing) if existing.won && !candidate.won => {}
             Some(existing)
                 if existing.won == candidate.won
-                    && existing.final_tiles.unwrap_or(-1) >= candidate.final_tiles.unwrap_or(-1) => {}
+                    && existing.final_tiles.unwrap_or(-1)
+                        >= candidate.final_tiles.unwrap_or(-1) => {}
             _ => {
                 deduped.insert(external_id, candidate);
             }
@@ -299,8 +305,16 @@ pub fn parse_game_detail(
     participants.sort_by(|a, b| {
         b.won
             .cmp(&a.won)
-            .then_with(|| b.final_tiles.unwrap_or(-1).cmp(&a.final_tiles.unwrap_or(-1)))
-            .then_with(|| b.killed_at_tick.unwrap_or(-1).cmp(&a.killed_at_tick.unwrap_or(-1)))
+            .then_with(|| {
+                b.final_tiles
+                    .unwrap_or(-1)
+                    .cmp(&a.final_tiles.unwrap_or(-1))
+            })
+            .then_with(|| {
+                b.killed_at_tick
+                    .unwrap_or(-1)
+                    .cmp(&a.killed_at_tick.unwrap_or(-1))
+            })
             .then_with(|| a.external_id.cmp(&b.external_id))
     });
     for (idx, p) in participants.iter_mut().enumerate() {

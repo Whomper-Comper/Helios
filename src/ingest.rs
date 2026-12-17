@@ -291,7 +291,9 @@ impl OpenFrontClient {
                         }
                         warn!(%url, %status, attempt, backoff_ms = backoff.as_millis(), "retrying OpenFront request");
                         if attempt >= MAX_HTTP_ATTEMPTS {
-                            return Err(format!("HTTP {status} after {attempt} attempts for {url}"));
+                            return Err(format!(
+                                "HTTP {status} after {attempt} attempts for {url}"
+                            ));
                         }
                         if !sleep_or_shutdown(backoff, shutdown).await {
                             return Err("shutdown requested".to_string());
@@ -305,7 +307,9 @@ impl OpenFrontClient {
                     let backoff = compute_backoff(attempt);
                     warn!(%url, attempt, error = %e, backoff_ms = backoff.as_millis(), "network error talking to OpenFront");
                     if attempt >= MAX_HTTP_ATTEMPTS {
-                        return Err(format!("network error after {attempt} attempts for {url}: {e}"));
+                        return Err(format!(
+                            "network error after {attempt} attempts for {url}: {e}"
+                        ));
                     }
                     if !sleep_or_shutdown(backoff, shutdown).await {
                         return Err("shutdown requested".to_string());
@@ -447,7 +451,10 @@ pub async fn process_window(
 
     let listed_count = all_ids.len();
     if missing.is_empty() {
-        debug!(listed_count, "all matches in window already present in SQLite");
+        debug!(
+            listed_count,
+            "all matches in window already present in SQLite"
+        );
         return Ok((listed_count, 0));
     }
 
@@ -481,7 +488,9 @@ pub async fn process_window(
                 Ok((item, Ok(Some(raw_json)))) => {
                     match openfront::parse_game_detail(&raw_json, Some(&item)) {
                         Ok(parsed) => parsed_batch.push(parsed),
-                        Err(e) => warn!(game = %item.game, error = %e, "failed to parse OpenFront game detail"),
+                        Err(e) => {
+                            warn!(game = %item.game, error = %e, "failed to parse OpenFront game detail")
+                        }
                     }
                 }
                 Ok((item, Ok(None))) => {
@@ -606,7 +615,9 @@ pub async fn run_poller(
     let _ = db::set_sync_state(&pool, "ingest_mode", "live").await;
     info!("backfill caught up; switching to continuous live polling");
 
-    let mut live_cursor = load_cursor(&pool, "live_cursor", cursor).await.max(cfg.start_floor);
+    let mut live_cursor = load_cursor(&pool, "live_cursor", cursor)
+        .await
+        .max(cfg.start_floor);
 
     loop {
         if *shutdown.borrow() {
@@ -615,8 +626,8 @@ pub async fn run_poller(
         }
 
         let now = Utc::now();
-        let mut slice_start = (live_cursor - ChronoDuration::minutes(LIVE_OVERLAP_MINUTES))
-            .max(cfg.start_floor);
+        let mut slice_start =
+            (live_cursor - ChronoDuration::minutes(LIVE_OVERLAP_MINUTES)).max(cfg.start_floor);
 
         let mut all_ok = true;
         while slice_start < now {
@@ -686,7 +697,10 @@ mod tests {
     #[test]
     fn hard_start_floor_is_nov_1_2026_utc() {
         let dt = hard_start_floor();
-        assert_eq!(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), "2026-11-01T00:00:00Z");
+        assert_eq!(
+            dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "2026-11-01T00:00:00Z"
+        );
     }
 
     #[tokio::test]
@@ -751,36 +765,38 @@ mod tests {
             )
             .route(
                 "/public/game/{id}",
-                get(move |Path(id): Path<String>, Query(params): Query<HashMap<String, String>>| {
-                    let counter = detail_calls_clone.clone();
-                    async move {
-                        assert_eq!(params.get("turns").map(String::as_str), Some("false"));
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        Json(serde_json::json!({
-                            "info": {
-                                "gameID": id,
-                                "config": {
-                                    "gameMap": "White Sea",
-                                    "difficulty": "Hard",
-                                    "maxPlayers": 2
-                                },
-                                "players": [
-                                    {
-                                        "clientID": "c1",
-                                        "username": "Galway",
-                                        "clanTag": "JK",
-                                        "publicID": "pub1",
-                                        "stats": { "finalTiles": "42000" }
-                                    }
-                                ],
-                                "start": 1793492100000_i64,
-                                "end": 1793492520000_i64,
-                                "duration": 420,
-                                "winner": ["team", "Humans", "c1"]
-                            }
-                        }))
-                    }
-                }),
+                get(
+                    move |Path(id): Path<String>, Query(params): Query<HashMap<String, String>>| {
+                        let counter = detail_calls_clone.clone();
+                        async move {
+                            assert_eq!(params.get("turns").map(String::as_str), Some("false"));
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            Json(serde_json::json!({
+                                "info": {
+                                    "gameID": id,
+                                    "config": {
+                                        "gameMap": "White Sea",
+                                        "difficulty": "Hard",
+                                        "maxPlayers": 2
+                                    },
+                                    "players": [
+                                        {
+                                            "clientID": "c1",
+                                            "username": "Galway",
+                                            "clanTag": "JK",
+                                            "publicID": "pub1",
+                                            "stats": { "finalTiles": "42000" }
+                                        }
+                                    ],
+                                    "start": 1793492100000_i64,
+                                    "end": 1793492520000_i64,
+                                    "duration": 420,
+                                    "winner": ["team", "Humans", "c1"]
+                                }
+                            }))
+                        }
+                    },
+                ),
             );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -804,7 +820,8 @@ mod tests {
         let seeded = openfront::parse_game_detail(seeded_raw, None).unwrap();
         assert!(db::ingest_match(&pool, &seeded).await.unwrap());
 
-        let client = OpenFrontClient::new(format!("http://{addr}"), DEFAULT_MAX_REQ_PER_10S).unwrap();
+        let client =
+            OpenFrontClient::new(format!("http://{addr}"), DEFAULT_MAX_REQ_PER_10S).unwrap();
         let cache = ResponseCache::default();
         let (_tx, mut rx) = watch::channel(false);
 
@@ -854,7 +871,8 @@ mod tests {
             let _ = axum::serve(listener, mock).await;
         });
 
-        let client = OpenFrontClient::new(format!("http://{addr}"), DEFAULT_MAX_REQ_PER_10S).unwrap();
+        let client =
+            OpenFrontClient::new(format!("http://{addr}"), DEFAULT_MAX_REQ_PER_10S).unwrap();
         let (_tx, mut rx) = watch::channel(false);
         let start = hard_start_floor();
         let end = start + ChronoDuration::hours(1);

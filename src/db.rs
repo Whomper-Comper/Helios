@@ -69,7 +69,8 @@ pub async fn known_external_ids(
     }
 
     for chunk in ids.chunks(400) {
-        let mut qb = QueryBuilder::<Sqlite>::new("SELECT external_id FROM matches WHERE external_id IN (");
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT external_id FROM matches WHERE external_id IN (");
         let mut separated = qb.separated(", ");
         for id in chunk {
             separated.push_bind(id);
@@ -144,8 +145,12 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<usize, sqlx::Error>
     .fetch_all(&mut *tx)
     .await?;
 
-    sqlx::query("DELETE FROM rating_history").execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM match_participants").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM rating_history")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM match_participants")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM players").execute(&mut *tx).await?;
     sqlx::query("DELETE FROM nations").execute(&mut *tx).await?;
 
@@ -175,7 +180,8 @@ async fn apply_match_in_tx(
     let mut touched_nations: HashSet<i64> = HashSet::new();
 
     // 1. Load existing player state and resolve nation IDs.
-    let mut existing_ids: HashMap<String, (Option<i64>, Option<i64>, PlayerRatingState)> = HashMap::new();
+    let mut existing_ids: HashMap<String, (Option<i64>, Option<i64>, PlayerRatingState)> =
+        HashMap::new();
     let mut resolved_nations: HashMap<String, i64> = HashMap::new();
     let mut elo_inputs = Vec::with_capacity(parsed.participants.len());
 
@@ -220,7 +226,10 @@ async fn apply_match_in_tx(
             state: state.clone(),
             won: p.won,
         });
-        existing_ids.insert(p.external_id.clone(), (player_id_opt, prev_nation_opt, state));
+        existing_ids.insert(
+            p.external_id.clone(),
+            (player_id_opt, prev_nation_opt, state),
+        );
     }
 
     // 2. Run pure temporary win-based Elo calculation.
@@ -287,7 +296,10 @@ async fn apply_match_in_tx(
             .cloned()
             .unwrap_or((None, None, PlayerRatingState::new(&p.external_id)));
 
-        let match_nation_id = p.clan_tag.as_ref().and_then(|t| resolved_nations.get(t).copied());
+        let match_nation_id = p
+            .clan_tag
+            .as_ref()
+            .and_then(|t| resolved_nations.get(t).copied());
         let effective_nation_id = match_nation_id.or(prev_nation_opt);
 
         let player_id = if let Some(pid) = player_id_opt {
@@ -409,12 +421,11 @@ async fn recompute_nation(
     nation_id: i64,
     updated_at: &str,
 ) -> Result<(), sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT rating, last_delta, wins, losses FROM players WHERE nation_id = ?1",
-    )
-    .bind(nation_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let rows =
+        sqlx::query("SELECT rating, last_delta, wins, losses FROM players WHERE nation_id = ?1")
+            .bind(nation_id)
+            .fetch_all(&mut **tx)
+            .await?;
 
     let members: Vec<(f64, f64, i64, i64)> = rows
         .into_iter()
@@ -538,18 +549,20 @@ pub struct PlayersFilter {
     pub offset: i64,
 }
 
-pub async fn list_players(pool: &SqlitePool, f: &PlayersFilter) -> Result<PlayersPage, sqlx::Error> {
+pub async fn list_players(
+    pool: &SqlitePool,
+    f: &PlayersFilter,
+) -> Result<PlayersPage, sqlx::Error> {
     let region = f
         .region
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"));
-    let search = f
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{s}%"));
+    let search =
+        f.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
 
     let dir_sql = match f.dir.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("asc") => "ASC",
@@ -563,9 +576,13 @@ pub async fn list_players(pool: &SqlitePool, f: &PlayersFilter) -> Result<Player
     let order_sql = match f.sort.as_deref() {
         Some("rank") => format!("r.rank {dir_sql}"),
         Some("name") | Some("handle") => format!("r.handle COLLATE NOCASE {dir_sql}, r.rank ASC"),
-        Some("nation") => format!("COALESCE(r.nation_name, 'ZZZ') COLLATE NOCASE {dir_sql}, r.rank ASC"),
+        Some("nation") => {
+            format!("COALESCE(r.nation_name, 'ZZZ') COLLATE NOCASE {dir_sql}, r.rank ASC")
+        }
         Some("delta") => format!("r.last_delta {dir_sql}, r.rank ASC"),
-        Some("winRate") | Some("win_rate") => format!("r.win_rate {dir_sql}, r.games_played DESC, r.rank ASC"),
+        Some("winRate") | Some("win_rate") => {
+            format!("r.win_rate {dir_sql}, r.games_played DESC, r.rank ASC")
+        }
         Some("wins") => format!("r.wins {dir_sql}, r.rank ASC"),
         Some("games") => format!("r.games_played {dir_sql}, r.rank ASC"),
         _ => format!("r.rating {dir_sql}, r.wins DESC, r.id ASC"),
@@ -617,7 +634,10 @@ pub async fn list_players(pool: &SqlitePool, f: &PlayersFilter) -> Result<Player
             .push(")");
     }
     qb.push(" ORDER BY ").push(order_sql);
-    qb.push(" LIMIT ").push_bind(f.limit).push(" OFFSET ").push_bind(f.offset);
+    qb.push(" LIMIT ")
+        .push_bind(f.limit)
+        .push(" OFFSET ")
+        .push_bind(f.offset);
 
     let rows = qb.build().fetch_all(pool).await?;
     let items = rows
@@ -860,7 +880,9 @@ pub async fn list_nations(
         Some("rank") => format!("rank {dir_sql}"),
         Some("name") => format!("name COLLATE NOCASE {dir_sql}, rank ASC"),
         Some("delta") => format!("last_delta {dir_sql}, rank ASC"),
-        Some("activePlayers") | Some("active_players") => format!("active_players {dir_sql}, rank ASC"),
+        Some("activePlayers") | Some("active_players") => {
+            format!("active_players {dir_sql}, rank ASC")
+        }
         Some("winRate") | Some("win_rate") => format!("win_rate {dir_sql}, wins DESC, rank ASC"),
         _ => format!("avg_rating {dir_sql}, wins DESC, id ASC"),
     };
@@ -882,7 +904,10 @@ pub async fn list_nations(
         FROM ranked ORDER BY ",
     );
     qb.push(order_sql);
-    qb.push(" LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
+    qb.push(" LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
 
     let rows = qb.build().fetch_all(pool).await?;
     let items = rows
@@ -1158,11 +1183,16 @@ mod tests {
     async fn ingest_is_idempotent_and_replay_produces_identical_ratings() {
         let pool = init_pool("sqlite::memory:").await.unwrap();
 
-        let m1 = openfront::parse_game_detail(&sample_game_json("g1", 1793491270407, true), None).unwrap();
-        let m2 = openfront::parse_game_detail(&sample_game_json("g2", 1793492270407, false), None).unwrap();
+        let m1 = openfront::parse_game_detail(&sample_game_json("g1", 1793491270407, true), None)
+            .unwrap();
+        let m2 = openfront::parse_game_detail(&sample_game_json("g2", 1793492270407, false), None)
+            .unwrap();
 
         assert!(ingest_match(&pool, &m1).await.unwrap());
-        assert!(!ingest_match(&pool, &m1).await.unwrap(), "duplicate match must be ignored");
+        assert!(
+            !ingest_match(&pool, &m1).await.unwrap(),
+            "duplicate match must be ignored"
+        );
         assert!(ingest_match(&pool, &m2).await.unwrap());
 
         let known = known_external_ids(&pool, &["g1".into(), "g2".into(), "g3".into()])
@@ -1172,17 +1202,29 @@ mod tests {
         assert!(known.contains("g2"));
         assert!(!known.contains("g3"));
 
-        let before_players = list_players(&pool, &PlayersFilter { limit: 50, ..Default::default() })
-            .await
-            .unwrap();
+        let before_players = list_players(
+            &pool,
+            &PlayersFilter {
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(before_players.total, 2);
 
         let replayed = replay_all_matches(&pool).await.unwrap();
         assert_eq!(replayed, 2);
 
-        let after_players = list_players(&pool, &PlayersFilter { limit: 50, ..Default::default() })
-            .await
-            .unwrap();
+        let after_players = list_players(
+            &pool,
+            &PlayersFilter {
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(before_players.items.len(), after_players.items.len());
         for (a, b) in before_players.items.iter().zip(after_players.items.iter()) {
             assert_eq!(a.external_id, b.external_id);

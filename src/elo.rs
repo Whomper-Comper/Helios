@@ -237,7 +237,11 @@ mod tests {
         let updates = evaluate_match("Hard", &input);
         assert_eq!(updates.len(), 1);
         let u = &updates[0];
-        assert!(u.delta > 16.0, "underdog win vs 1550 should gain > 16, got {}", u.delta);
+        assert!(
+            u.delta > 16.0,
+            "underdog win vs 1550 should gain > 16, got {}",
+            u.delta
+        );
         assert_eq!(u.wins_after, 1);
         assert_eq!(u.losses_after, 0);
         assert_eq!(u.streak_after, 1);
@@ -247,8 +251,20 @@ mod tests {
     #[test]
     fn upset_win_against_impossible_rewards_more_than_easy() {
         let p = PlayerRatingState::new("p1");
-        let easy = evaluate_match("Easy", &[MatchParticipantInput { state: p.clone(), won: true }]);
-        let imp = evaluate_match("Impossible", &[MatchParticipantInput { state: p, won: true }]);
+        let easy = evaluate_match(
+            "Easy",
+            &[MatchParticipantInput {
+                state: p.clone(),
+                won: true,
+            }],
+        );
+        let imp = evaluate_match(
+            "Impossible",
+            &[MatchParticipantInput {
+                state: p,
+                won: true,
+            }],
+        );
         assert!(imp[0].delta > easy[0].delta);
     }
 
@@ -262,8 +278,14 @@ mod tests {
         let u = evaluate_match(
             "Hard",
             &[
-                MatchParticipantInput { state: prov, won: true },
-                MatchParticipantInput { state: est, won: true },
+                MatchParticipantInput {
+                    state: prov,
+                    won: true,
+                },
+                MatchParticipantInput {
+                    state: est,
+                    won: true,
+                },
             ],
         );
         assert!(u[0].delta > u[1].delta);
@@ -294,7 +316,13 @@ mod tests {
     fn rating_respects_floor_at_100() {
         let mut low = PlayerRatingState::new("floor");
         low.rating = 102.0;
-        let u = evaluate_match("Easy", &[MatchParticipantInput { state: low, won: false }]);
+        let u = evaluate_match(
+            "Easy",
+            &[MatchParticipantInput {
+                state: low,
+                won: false,
+            }],
+        );
         assert!(u[0].rating_after >= MIN_RATING);
     }
 
@@ -302,8 +330,19 @@ mod tests {
     fn replay_sequence_is_deterministic() {
         let run = || {
             let mut state = PlayerRatingState::new("p1");
-            for (diff, won) in [("Hard", true), ("Hard", false), ("Impossible", true), ("Medium", true)] {
-                let upd = &evaluate_match(diff, &[MatchParticipantInput { state: state.clone(), won }])[0];
+            for (diff, won) in [
+                ("Hard", true),
+                ("Hard", false),
+                ("Impossible", true),
+                ("Medium", true),
+            ] {
+                let upd = &evaluate_match(
+                    diff,
+                    &[MatchParticipantInput {
+                        state: state.clone(),
+                        won,
+                    }],
+                )[0];
                 state.rating = upd.rating_after;
                 state.rd = upd.rd_after;
                 state.wins = upd.wins_after;

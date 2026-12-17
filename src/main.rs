@@ -162,28 +162,34 @@ mod tests {
         // GET /api/players
         let res = app
             .clone()
-            .oneshot(Request::builder().uri("/api/players?sort=rating&dir=desc").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/players?sort=rating&dir=desc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let players_json: serde_json::Value = serde_json::from_slice(
-            &res.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let players_json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(players_json["total"], 2);
         assert_eq!(players_json["items"][0]["name"], "Galway");
 
         // GET /api/players/pub1
         let res = app
             .clone()
-            .oneshot(Request::builder().uri("/api/players/pub1").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/players/pub1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let detail_json: serde_json::Value = serde_json::from_slice(
-            &res.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let detail_json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(detail_json["player"]["externalId"], "pub1");
         assert_eq!(detail_json["recentMatches"].as_array().unwrap().len(), 1);
         assert_eq!(detail_json["ratingHistory"].as_array().unwrap().len(), 1);
@@ -191,39 +197,48 @@ mod tests {
         // GET /api/nations + /api/nations/JK
         let res = app
             .clone()
-            .oneshot(Request::builder().uri("/api/nations").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nations")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let nations_json: serde_json::Value = serde_json::from_slice(
-            &res.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let nations_json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(nations_json["total"], 2);
 
         let res = app
             .clone()
-            .oneshot(Request::builder().uri("/api/nations/JK").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/nations/JK")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let nation_detail: serde_json::Value = serde_json::from_slice(
-            &res.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let nation_detail: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(nation_detail["nation"]["tag"], "JK");
         assert_eq!(nation_detail["topRoster"].as_array().unwrap().len(), 1);
 
         // GET /api/matches
         let res = app
-            .oneshot(Request::builder().uri("/api/matches?limit=10").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/matches?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let matches_json: serde_json::Value = serde_json::from_slice(
-            &res.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let matches_json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(matches_json["total"], 1);
         assert_eq!(matches_json["items"][0]["externalId"], "gApi1");
     }
@@ -261,11 +276,17 @@ mod tests {
 
             assert_eq!(response.status(), StatusCode::OK, "route {route} failed");
             assert_eq!(
-                response.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+                response
+                    .headers()
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
                 Some("nosniff")
             );
             assert_eq!(
-                response.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+                response
+                    .headers()
+                    .get("referrer-policy")
+                    .and_then(|v| v.to_str().ok()),
                 Some("strict-origin-when-cross-origin")
             );
             assert!(
