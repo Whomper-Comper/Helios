@@ -11,8 +11,8 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-echo "==> Installing build dependencies..."
-dnf install -y gcc git curl
+echo "==> Installing build and runtime dependencies..."
+dnf install -y gcc git curl sqlite
 
 if ! id -u "$APP_USER" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /sbin/nologin "$APP_USER"

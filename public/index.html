@@ -51,7 +51,7 @@
     <div id="search-overlay" class="search-overlay hidden">
       <div class="search-bar">
         <span class="material-symbols-outlined" style="font-size:20px;color:var(--text-muted)">search</span>
-        <input type="text" id="search-input" placeholder="Filter players, nations, or matches…" autocomplete="off" />
+        <input type="text" id="search-input" placeholder="Filter visible players, nations, or matches…" autocomplete="off" />
         <kbd class="search-kbd" style="cursor:pointer" id="search-close">ESC</kbd>
       </div>
     </div>
@@ -61,16 +61,22 @@
       <section id="panel-home" class="tab-panel active">
         <div class="hero-container">
           <div class="hero-content">
-            <div class="hero-tag">
-              <span class="material-symbols-outlined" style="font-size:14px">science</span>
-              Phase 1 Preview · Mock Data Only
+            <div class="hero-tag" id="hero-sync-tag">
+              <span class="hero-tag-dot" id="hero-sync-dot"></span>
+              <span id="hero-sync-text">Connecting to Live HvN Feed…</span>
             </div>
             <h1 class="hero-title">HvN Elo</h1>
             <p class="hero-subtitle">
-              Community Human vs Nation leaderboard, nation standings, and match telemetry.
+              Community Human vs Nation leaderboard, clan/nation standings, and live match telemetry ingested from OpenFront.io's public API.
             </p>
+            <div class="live-stats-strip" id="live-stats-strip">
+              <span class="live-stat-pill">Matches: <strong id="stat-matches">—</strong></span>
+              <span class="live-stat-pill">Players: <strong id="stat-players">—</strong></span>
+              <span class="live-stat-pill">Nations: <strong id="stat-nations">—</strong></span>
+              <span class="live-stat-pill">Formula: <strong id="stat-elo">temp-win-v1</strong></span>
+            </div>
             <div class="hero-disclaimer">
-              <strong>Unofficial Community Site:</strong> HvN Elo is an independent fan project and is not affiliated with, endorsed by, or connected to OpenFront. All numbers shown are Phase 1 mock placeholders.
+              <strong>Unofficial Community Site:</strong> HvN Elo is an independent fan project and is not affiliated with, endorsed by, or connected to OpenFront. Ratings currently use a temporary win-based Elo (<code>temp-win-v1</code>) for testing; raw match payloads are preserved for deterministic replay once the final formula is finalized.
             </div>
             <div class="hero-buttons">
               <button class="btn-hero btn-hero-primary" data-route="/players">Player Rankings</button>
@@ -93,28 +99,32 @@
               <span class="material-symbols-outlined">leaderboard</span>
             </div>
             <h3>Player Leaderboard</h3>
-            <p>Sortable Human vs Nation standings with tier badges, favorites, and handle highlighting.</p>
+            <p>Live Human vs Nation player rankings with search, sortable columns, rating history charts, and handle tracking.</p>
+            <div class="feature-card-meta" id="card-players-meta">Loading live roster…</div>
           </div>
           <div class="feature-card" data-route="/nations">
             <div class="feature-icon-wrap" style="color:var(--accent-purp)">
               <span class="material-symbols-outlined">flag</span>
             </div>
             <h3>Nation Standings</h3>
-            <p>Aggregate nation ratings, active rosters, and win rates across recent cycles.</p>
+            <p>Aggregate clan/nation ratings, active rosters, win rates, and member breakdowns across HvN matches.</p>
+            <div class="feature-card-meta" id="card-nations-meta">Loading active nations…</div>
           </div>
           <div class="feature-card" data-route="/matches">
             <div class="feature-icon-wrap" style="color:var(--gold)">
               <span class="material-symbols-outlined">history</span>
             </div>
             <h3>Recent Matches</h3>
-            <p>Preview feed of completed HvN lobbies, maps, durations, and sample rating swings.</p>
+            <p>Completed public Humans vs Nations lobbies, maps, difficulties, durations, and rating swings.</p>
+            <div class="feature-card-meta" id="card-matches-meta">Loading match feed…</div>
           </div>
-          <div class="feature-card disabled">
+          <div class="feature-card" id="live-sync-card" data-route="/matches">
             <div class="feature-icon-wrap" style="color:#9d4edd">
               <span class="material-symbols-outlined">auto_awesome</span>
             </div>
-            <h3>Live API Sync (Phase 2)</h3>
-            <p>Automated match ingestion and finalized Elo math will arrive in Phase 2.</p>
+            <h3>Live API Sync</h3>
+            <p id="live-sync-desc">Rate-limited OpenFront.io poller (<200 req / 10 s) syncing public HvN matches from Nov 1, 2026 onward.</p>
+            <div class="feature-card-meta" id="card-sync-meta">Checking sync status…</div>
           </div>
         </div>
       </section>
@@ -124,24 +134,31 @@
         <div class="panel-header">
           <div class="panel-title-area">
             <h2><span class="material-symbols-outlined panel-icon" style="color:var(--accent-blue)">leaderboard</span> Player Leaderboard</h2>
-            <div class="panel-meta">Phase 1 Mock Dataset · Click headers to sort · Double-click a row for details</div>
+            <div class="panel-meta" id="players-meta">Loading live player rankings…</div>
           </div>
           <div class="panel-controls">
+            <div class="control-pair">
+              <label for="players-search-input">Find:</label>
+              <input type="search" id="players-search-input" class="compact-input" style="width:170px" placeholder="Handle, ID, or tag…" />
+            </div>
             <div class="control-pair">
               <label for="player-region-filter">Region:</label>
               <select id="player-region-filter" class="styled-select">
                 <option value="ALL">All Regions</option>
+                <option value="GLOBAL">GLOBAL</option>
                 <option value="EU">EU</option>
                 <option value="NA">NA</option>
                 <option value="SA">SA</option>
                 <option value="AP">AP</option>
               </select>
             </div>
-            <button class="refresh-btn" title="Refresh table">
+            <button class="refresh-btn" data-refresh="players" title="Refresh players">
               <span class="material-symbols-outlined">refresh</span>
             </button>
           </div>
         </div>
+
+        <div id="players-status" class="status-bar error hidden"></div>
 
         <div class="table-container sleek-card">
           <table>
@@ -151,17 +168,18 @@
                 <th class="sortable th-center" data-table="players" data-key="rank" style="width:68px">Rank</th>
                 <th class="sortable th-left" data-table="players" data-key="name">Player</th>
                 <th class="sortable th-left col-divider" data-table="players" data-key="nation">Nation</th>
-                <th class="sortable th-center col-divider" data-table="players" data-key="tier" style="width:72px">Tier</th>
-                <th class="sortable th-right col-divider" data-table="players" data-key="rating" style="width:105px">Rating</th>
+                <th class="th-center col-divider" style="width:72px">Tier</th>
+                <th class="sortable th-right col-divider sorted-desc" data-table="players" data-key="rating" style="width:105px">Rating</th>
                 <th class="sortable th-right col-divider" data-table="players" data-key="delta" style="width:88px">Delta</th>
-                <th class="th-right col-divider" style="width:100px">W-L</th>
+                <th class="sortable th-right col-divider" data-table="players" data-key="wins" style="width:100px">W-L</th>
                 <th class="sortable th-right col-divider" data-table="players" data-key="winRate" style="width:95px">Win %</th>
-                <th class="th-center col-divider" style="width:80px">Region</th>
+                <th class="th-center col-divider" style="width:80px">Streak</th>
               </tr>
             </thead>
             <tbody id="players-tbody"></tbody>
           </table>
-          <p class="table-hint">Double-click any player row to inspect preview details · Press Ctrl+F to filter</p>
+          <div class="pagination-bar" id="players-pagination"></div>
+          <p class="table-hint">Double-click any player row to inspect rating trend & match history · Press Ctrl+F to filter visible rows</p>
         </div>
       </section>
 
@@ -170,14 +188,16 @@
         <div class="panel-header">
           <div class="panel-title-area">
             <h2><span class="material-symbols-outlined panel-icon" style="color:var(--accent-purp)">flag</span> Nation Standings</h2>
-            <div class="panel-meta">Phase 1 Mock Dataset · Aggregate preview metrics</div>
+            <div class="panel-meta" id="nations-meta">Loading live nation standings…</div>
           </div>
           <div class="panel-controls">
-            <button class="refresh-btn" title="Refresh table">
+            <button class="refresh-btn" data-refresh="nations" title="Refresh nations">
               <span class="material-symbols-outlined">refresh</span>
             </button>
           </div>
         </div>
+
+        <div id="nations-status" class="status-bar error hidden"></div>
 
         <div class="table-container sleek-card">
           <table>
@@ -185,8 +205,8 @@
               <tr>
                 <th class="th-center" style="width:44px">★</th>
                 <th class="sortable th-center" data-table="nations" data-key="rank" style="width:68px">Rank</th>
-                <th class="sortable th-left" data-table="nations" data-key="name">Nation</th>
-                <th class="sortable th-right col-divider" data-table="nations" data-key="avgRating" style="width:120px">Avg Rating</th>
+                <th class="sortable th-left" data-table="nations" data-key="name">Nation / Clan</th>
+                <th class="sortable th-right col-divider sorted-desc" data-table="nations" data-key="avgRating" style="width:120px">Avg Rating</th>
                 <th class="sortable th-right col-divider" data-table="nations" data-key="delta" style="width:95px">Delta</th>
                 <th class="sortable th-right col-divider" data-table="nations" data-key="activePlayers" style="width:110px">Players</th>
                 <th class="th-right col-divider" style="width:110px">W-L</th>
@@ -195,7 +215,8 @@
             </thead>
             <tbody id="nations-tbody"></tbody>
           </table>
-          <p class="table-hint">Double-click any nation row to inspect preview details</p>
+          <div class="pagination-bar" id="nations-pagination"></div>
+          <p class="table-hint">Double-click any nation row to inspect top roster & rating breakdown</p>
         </div>
       </section>
 
@@ -204,32 +225,35 @@
         <div class="panel-header">
           <div class="panel-title-area">
             <h2><span class="material-symbols-outlined panel-icon" style="color:var(--gold)">history</span> Recent Matches</h2>
-            <div class="panel-meta">Phase 1 Mock Feed · Sample completed HvN lobbies</div>
+            <div class="panel-meta" id="matches-meta">Loading recent HvN matches…</div>
           </div>
           <div class="panel-controls">
-            <button class="refresh-btn" title="Refresh table">
+            <button class="refresh-btn" data-refresh="matches" title="Refresh matches">
               <span class="material-symbols-outlined">refresh</span>
             </button>
           </div>
         </div>
 
+        <div id="matches-status" class="status-bar error hidden"></div>
+
         <div class="table-container sleek-card">
           <table>
             <thead>
               <tr>
-                <th class="th-left" style="width:88px">Match</th>
+                <th class="th-left" style="width:110px">Match</th>
                 <th class="th-left col-divider">Map</th>
                 <th class="th-center col-divider" style="width:105px">Mode</th>
                 <th class="th-left col-divider">Winner</th>
                 <th class="th-left col-divider">Runner-Up</th>
-                <th class="th-right col-divider" style="width:100px">Duration</th>
-                <th class="th-right col-divider" style="width:110px">Swing</th>
-                <th class="th-right col-divider" style="width:95px">Ended</th>
+                <th class="th-right col-divider" style="width:96px">Duration</th>
+                <th class="th-right col-divider" style="width:104px">Swing</th>
+                <th class="th-right col-divider" style="width:96px">Ended</th>
               </tr>
             </thead>
             <tbody id="matches-tbody"></tbody>
           </table>
-          <p class="table-hint">Mock match telemetry · Live ingestion deferred to Phase 2</p>
+          <div class="pagination-bar" id="matches-pagination"></div>
+          <p class="table-hint">Live OpenFront.io public Humans vs Nations match feed · Temporary Elo (temp-win-v1)</p>
         </div>
       </section>
 
@@ -238,7 +262,7 @@
         <div class="panel-header">
           <div class="panel-title-area">
             <h2><span class="material-symbols-outlined panel-icon" style="color:var(--accent-blue)">gavel</span> Legal, Disclaimer & Cookies</h2>
-            <div class="panel-meta">Basic terms, unofficial notice, and local browser storage information</div>
+            <div class="panel-meta">Unofficial notice, cached public API data details, and browser storage policy</div>
           </div>
           <div class="panel-controls">
             <button class="btn-hero btn-hero-secondary" data-route="/">Back to Home</button>
@@ -249,7 +273,7 @@
           <article class="legal-card sleek-card">
             <h3><span class="material-symbols-outlined" style="color:var(--accent-blue)">info</span> Unofficial Community Project</h3>
             <p><strong>HvN Elo</strong> is an independent, fan-built Human vs Nation leaderboard and statistics interface. It is <strong>not affiliated with, endorsed by, sponsored by, or officially connected to OpenFront</strong> or its developers.</p>
-            <p>All game names, trademarks, and references belong to their respective owners. During Phase 1, all player rankings, nation stats, and match records displayed on this site are mocked placeholder data.</p>
+            <p>All game names, trademarks, and references belong to their respective owners. Ratings currently use an experimental win-based Elo (<code>temp-win-v1</code>) and will be recalculated once the final community formula is finalized.</p>
           </article>
 
           <article class="legal-card sleek-card">
@@ -265,9 +289,9 @@
           </article>
 
           <article class="legal-card sleek-card">
-            <h3><span class="material-symbols-outlined" style="color:var(--accent-purp)">shield</span> Privacy & Data</h3>
-            <p>No user accounts, passwords, or personal data are collected or stored on our servers in Phase 1. All interactions happen locally in your browser.</p>
-            <p>No warranty is provided regarding uptime or accuracy of preview metrics. Content is provided "as is" for informational and community purposes.</p>
+            <h3><span class="material-symbols-outlined" style="color:var(--accent-purp)">shield</span> Public API Caching & Privacy</h3>
+            <p>HvN Elo caches public Humans vs Nations match summaries, clan tags, and aggregate leaderboard statistics fetched from OpenFront.io's public API within their rate-limit guidelines (<200 requests / 10 s).</p>
+            <p>No user accounts, passwords, emails, or personal tracking profiles are collected. Content is provided "as is" without warranty regarding uptime or rating accuracy.</p>
           </article>
 
           <article class="legal-card sleek-card">
@@ -299,7 +323,7 @@
           <span class="footer-sep">·</span>
           <button type="button" id="cookie-prefs-btn" class="footer-link-btn">Cookie Notice</button>
           <span class="footer-sep">·</span>
-          <span>Phase 1 (UI Only · Mock Data)</span>
+          <span id="footer-sync-badge">Live API Sync · Temp Elo (temp-win-v1)</span>
         </div>
       </div>
     </footer>
@@ -323,12 +347,17 @@
       <h3 id="modal-title" class="modal-title">Details</h3>
       <div id="modal-summary" class="modal-summary"></div>
       <div id="modal-body" class="modal-body"></div>
-      <div class="modal-footer">HvN Elo · Unofficial preview data · Press ESC to close</div>
+      <div class="modal-footer">
+        <div class="modal-actions-row">
+          <span>HvN Elo · Unofficial tracker · Press ESC to close</span>
+          <button type="button" id="modal-copy-link" class="page-btn">Copy Share Link</button>
+        </div>
+      </div>
     </div>
   </div>
 
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="/js/ambient-shader.js"></script>
-  <script src="/js/mock-data.js"></script>
   <script src="/js/ui.js"></script>
 </body>
 </html>

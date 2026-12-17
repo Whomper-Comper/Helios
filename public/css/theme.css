@@ -838,6 +838,187 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
   .cookie-banner-actions { display: flex; justify-content: flex-end; }
 }
 
+/* ── Phase 3: Live Sync, Loading Skeletons, Charts & Paging ── */
+.hero-tag-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 8px var(--green);
+  display: inline-block;
+}
+.hero-tag-dot.backfill {
+  background: var(--gold);
+  box-shadow: 0 0 8px var(--gold);
+}
+
+.live-stats-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
+}
+.live-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 4px 12px;
+}
+.live-stat-pill strong {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.feature-card-meta {
+  margin-top: auto;
+  padding-top: 8px;
+  font-size: 11px;
+  color: var(--accent-blue);
+  border-top: 1px solid var(--border);
+}
+
+.table-status-row td {
+  text-align: center;
+  padding: 28px 16px;
+  color: var(--text-muted);
+  cursor: default;
+}
+.table-status-row:hover { background: transparent; }
+
+.skeleton-bar {
+  height: 12px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, rgba(116, 235, 213, 0.06), rgba(159, 172, 230, 0.16), rgba(116, 235, 213, 0.06));
+  background-size: 200% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+@keyframes shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+}
+.pagination-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.page-btn {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all var(--transition);
+}
+.page-btn:hover:not(:disabled) {
+  border-color: var(--accent-blue);
+  color: var(--accent-blue);
+}
+.page-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.status-bar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.chart-card {
+  background: rgba(11, 13, 23, 0.55);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+.chart-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.chart-card-header strong { color: var(--text); font-family: var(--font-heading); font-size: 14px; }
+.chart-wrap {
+  position: relative;
+  height: 210px;
+  width: 100%;
+}
+
+.modal-section-title {
+  font-family: var(--font-heading);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  margin-top: 4px;
+}
+.modal-mini-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(11, 13, 23, 0.45);
+}
+.modal-mini-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  table-layout: auto;
+  min-width: 480px;
+}
+.modal-mini-table th,
+.modal-mini-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.modal-mini-table th {
+  position: static;
+  background: rgba(22, 25, 43, 0.7);
+  font-size: 10px;
+}
+.modal-mini-table tr:last-child td { border-bottom: none; }
+.modal-mini-table tr.clickable-row { cursor: pointer; }
+.modal-mini-table tr.clickable-row:hover { background: var(--card-bg-h); }
+
+.modal-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.badge-tier-c {
+  background: rgba(160, 160, 160, 0.14);
+  color: var(--text-muted);
+  border-color: rgba(160, 160, 160, 0.25);
+}
+
+.refresh-btn.spinning .material-symbols-outlined {
+  animation: spin 0.8s linear infinite;
+}
+
 /* Touch optimization */
 button, a, .feature-card, .search-pill, tbody tr {
   touch-action: manipulation;

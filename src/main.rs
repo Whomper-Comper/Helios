@@ -244,8 +244,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spa_routes_fallback_to_index_html() {
-        for route in ["/players", "/nations", "/matches", "/legal"] {
+    async fn spa_routes_and_deep_links_fallback_with_security_headers() {
+        for route in [
+            "/players",
+            "/players/pub1",
+            "/nations",
+            "/nations/JK",
+            "/matches",
+            "/legal",
+        ] {
             let (app, _pool) = test_app().await;
             let response = app
                 .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())
@@ -253,6 +260,18 @@ mod tests {
                 .unwrap();
 
             assert_eq!(response.status(), StatusCode::OK, "route {route} failed");
+            assert_eq!(
+                response.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                response.headers().get("referrer-policy").and_then(|v| v.to_str().ok()),
+                Some("strict-origin-when-cross-origin")
+            );
+            assert!(
+                response.headers().contains_key("content-security-policy"),
+                "missing CSP header on {route}"
+            );
             let body = response.into_body().collect().await.unwrap().to_bytes();
             let html = String::from_utf8_lossy(&body);
             assert!(html.contains("HvN Elo"));

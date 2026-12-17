@@ -4,11 +4,12 @@
 * **Global `AGENTS.md` Rule 15 (flat square black, no glow) is EXPLICITLY OVERRIDDEN for this project.**
 * This project uses the **Midnight Liquid-Glass & Balatro Shader** aesthetic (`#0b0d17` base, translucent indigo glass cards, `1px` mint-cyan hairline borders, WebGL swirling cosine liquid shader, floating dual-glow hero emblem, and `Outfit` + `Inter` typography).
 
-## Phase 2 Scope (Backend Data Layer, Temporary Elo & Poller)
-* Phase 2 is **greenlit**: SQLite (`sqlx`) persistence, rate-limited OpenFront.io background poller (`src/ingest.rs`) running alongside the Axum web server, **temporary win-based Elo** (`src/elo.rs`, `temp-win-v1` — testing only, raw JSON stored for future replay), and read-only `/api/*` endpoints (`src/api.rs`).
-* Hard ingestion start floor: `2026-11-01T00:00:00Z` (chronological backfill → continuous live loop).
-* Poller must strictly respect OpenFront.io's `~200 requests / 10 s` guideline via a shared 10-second sliding-window rate limiter (default `150 req / 10 s`, hard ceiling `180 req / 10 s`) and pre-filter known `external_id`s against SQLite.
-* Frontend live wiring (`public/js/ui.js`) is tracked as Phase 3.
+## Active Production Architecture (Phases 2–4 Complete)
+* **Backend (`src/`):** Axum 0.8 server + SQLite (`sqlx`) persistence + background OpenFront.io poller (`src/ingest.rs`) + read-only `/api/*` endpoints (`src/api.rs`) with 10s TTL caching and security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Content-Security-Policy`).
+* **Temporary Elo (`src/elo.rs`):** Currently running `temp-win-v1` (win-based placeholder for testing only). Full raw `/public/game/{id}?turns=false` JSON is persisted in `matches.raw_json` with deterministic `db::replay_all_matches` ready for the finalized HvN formula.
+* **Poller Floor & Rate Limit:** Hard start floor `2026-11-01T00:00:00Z` (chronological backfill → live loop), pre-filtering known `external_id`s against SQLite, enforcing OpenFront.io's `~200 requests / 10 s` guideline via a shared 10-second sliding-window limiter (default `150 req / 10 s`, hard ceiling `180 req / 10 s`).
+* **Frontend (`public/`):** Live `/api/*` data wiring, pagination, loading skeletons, retryable error states, Chart.js trend charts, and shareable deep links (`/players/:id`, `/nations/:id`).
+* **Ops (`deploy/`):** Daily online SQLite backups via `hvn-elo-backup.timer` (14-day retention in `/var/backups/hvn-elo/`).
 
 ## Mandatory OpenFront.io Guidelines
 1. **Unofficial Notice:** Clearly state the site is unofficial and not affiliated with OpenFront in both the hero and footer.

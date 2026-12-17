@@ -1,28 +1,896 @@
 (() => {
-  const data = window.HVN_MOCK_DATA;
+  const PAGE_SIZE = 50;
   const favorites = new Set(JSON.parse(localStorage.getItem('hvn_favorites') || '[]'));
   let trackedHandle = localStorage.getItem('hvn_tracked_handle') || '';
 
-  const sortState = {
-    players: { key: 'rank', dir: 'asc' },
-    nations: { key: 'rank', dir: 'asc' }
+  const state = {
+    health: null,
+    players: {
+      items: [],
+      total: 0,
+      offset: 0,
+      limit: PAGE_SIZE,
+      sort: 'rating',
+      dir: 'desc',
+      region: 'ALL',
+      q: '',
+      lastSyncAt: null,
+      eloVersion: 'temp-win-v1',
+      loading: false,
+      loaded: false,
+      error: null
+    },
+    nations: {
+      items: [],
+      total: 0,
+      offset: 0,
+      limit: PAGE_SIZE,
+      sort: 'avgRating',
+      dir: 'desc',
+      lastSyncAt: null,
+      eloVersion: 'temp-win-v1',
+      loading: false,
+      loaded: false,
+      error: null
+    },
+    matches: {
+      items: [],
+      total: 0,
+      offset: 0,
+      limit: PAGE_SIZE,
+      lastSyncAt: null,
+      eloVersion: 'temp-win-v1',
+      loading: false,
+      loaded: false,
+      error: null
+    },
+    modal: {
+      open: false,
+      type: null,
+      id: null,
+      returnPath: '/players',
+      chart: null
+    }
   };
+
+  // ── Formatting & Sanitization Helpers ───────────────────────────
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
 
   function saveFavorites() {
     localStorage.setItem('hvn_favorites', JSON.stringify([...favorites]));
   }
 
+  function formatInt(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return '—';
+    return Math.round(n).toLocaleString();
+  }
+
+  function formatRating(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return '—';
+    return n.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  }
+
   function formatDelta(val) {
-    if (val > 0) return `<span class="val-pos">+${val}</span>`;
-    if (val < 0) return `<span class="val-neg">${val}</span>`;
-    return `<span class="val-zero">0</span>`;
+    const n = Number(val);
+    if (!Number.isFinite(n) || Math.abs(n) < 0.05) return '<span class="val-zero">0.0</span>';
+    if (n > 0) return `<span class="val-pos">+${n.toFixed(1)}</span>`;
+    return `<span class="val-neg">${n.toFixed(1)}</span>`;
+  }
+
+  function formatDuration(secs) {
+    const total = Math.max(0, Math.round(Number(secs) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+    return `${m}m ${String(s).padStart(2, '0')}s`;
+  }
+
+  function formatRelativeTime(iso) {
+    if (!iso) return 'pending';
+    const ts = Date.parse(iso);
+    if (Number.isNaN(ts)) return iso;
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 10) return 'just now';
+    if (diffSec < 60) return `${diffSec}s ago`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}h ago`;
+    const diffDay = Math.floor(diffHr / 24);
+    if (diffDay < 30) return `${diffDay}d ago`;
+    return new Date(ts).toLocaleDateString();
+  }
+
+  function formatShortDate(iso) {
+    const ts = Date.parse(iso || '');
+    if (Number.isNaN(ts)) return '';
+    const d = new Date(ts);
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
   }
 
   function tierBadge(tier) {
-    const cls = tier === 'S' ? 'badge-tier-s' : tier === 'A' ? 'badge-tier-a' : 'badge-tier-b';
-    return `<span class="badge ${cls}">${tier}</span>`;
+    const t = String(tier || 'C').toUpperCase();
+    const cls =
+      t === 'S' ? 'badge-tier-s' :
+      t === 'A' ? 'badge-tier-a' :
+      t === 'B' ? 'badge-tier-b' : 'badge-tier-c';
+    return `<span class="badge ${cls}">${escapeHtml(t)}</span>`;
   }
 
+  function streakBadge(streak) {
+    const s = String(streak || '—');
+    if (s.startsWith('W')) return `<span class="val-pos">${escapeHtml(s)}</span>`;
+    if (s.startsWith('L')) return `<span class="val-neg">${escapeHtml(s)}</span>`;
+    return `<span class="val-zero">${escapeHtml(s)}</span>`;
+  }
+
+  async function fetchJson(url) {
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!res.ok) {
+      let msg = `Request failed (${res.status})`;
+      try {
+        const body = await res.json();
+        if (body && body.error) msg = body.error;
+      } catch (_) {
+        // ignore JSON parse errors on non-JSON responses
+      }
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
+    return res.json();
+  }
+
+  // ── Skeleton & Error Helpers ────────────────────────────────────
+  function renderSkeletonRows(tbody, colCount, rowCount = 8) {
+    const widths = ['32%', '60%', '78%', '54%', '46%', '64%', '48%', '58%', '44%', '40%'];
+    let html = '';
+    for (let r = 0; r < rowCount; r++) {
+      html += '<tr class="table-status-row">';
+      for (let c = 0; c < colCount; c++) {
+        const w = widths[(r + c) % widths.length];
+        html += `<td><div class="skeleton-bar" style="width:${w};margin:0 auto"></div></td>`;
+      }
+      html += '</tr>';
+    }
+    tbody.innerHTML = html;
+  }
+
+  function setStatusError(elId, message, onRetry) {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    if (!message) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+    el.classList.remove('hidden');
+    el.innerHTML = `
+      <div class="status-bar-row">
+        <span>${escapeHtml(message)}</span>
+        <button type="button" class="page-btn retry-btn">Retry</button>
+      </div>
+    `;
+    const btn = el.querySelector('.retry-btn');
+    if (btn && onRetry) btn.addEventListener('click', onRetry);
+  }
+
+  function setRefreshSpinning(key, spinning) {
+    const btn = document.querySelector(`.refresh-btn[data-refresh="${key}"]`);
+    if (btn) btn.classList.toggle('spinning', Boolean(spinning));
+  }
+
+  function renderPagination(containerId, pageState, onChange) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    const { total, offset, limit, items, loading } = pageState;
+    if (!total) {
+      el.innerHTML = '<span>0 entries</span><div class="pagination-actions"></div>';
+      return;
+    }
+    const start = offset + 1;
+    const end = Math.min(offset + items.length, total);
+    const page = Math.floor(offset / limit) + 1;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const hasPrev = offset > 0;
+    const hasNext = offset + limit < total;
+
+    el.innerHTML = `
+      <span>Showing <strong>${start.toLocaleString()}–${end.toLocaleString()}</strong> of <strong>${total.toLocaleString()}</strong> (Page ${page.toLocaleString()} / ${totalPages.toLocaleString()})</span>
+      <div class="pagination-actions">
+        <button type="button" class="page-btn" data-page="prev" ${!hasPrev || loading ? 'disabled' : ''}>Prev</button>
+        <button type="button" class="page-btn" data-page="next" ${!hasNext || loading ? 'disabled' : ''}>Next</button>
+      </div>
+    `;
+    const prevBtn = el.querySelector('[data-page="prev"]');
+    const nextBtn = el.querySelector('[data-page="next"]');
+    if (prevBtn) {
+      prevBtn.addEventListener('click', () => {
+        if (pageState.offset > 0) onChange(Math.max(0, pageState.offset - pageState.limit));
+      });
+    }
+    if (nextBtn) {
+      nextBtn.addEventListener('click', () => {
+        if (pageState.offset + pageState.limit < pageState.total) onChange(pageState.offset + pageState.limit);
+      });
+    }
+  }
+
+  // ── Health & Hero Live Stats ────────────────────────────────────
+  function renderHealth() {
+    const h = state.health;
+    if (!h) return;
+
+    const dot = document.getElementById('hero-sync-dot');
+    const syncText = document.getElementById('hero-sync-text');
+    const isBackfill = h.ingest_mode === 'backfill';
+    if (dot) dot.classList.toggle('backfill', isBackfill);
+    if (syncText) {
+      const rel = formatRelativeTime(h.last_sync_at);
+      if (isBackfill) {
+        const cursor = h.backfill_cursor ? h.backfill_cursor.slice(0, 10) : 'Nov 2026';
+        syncText.textContent = `Backfilling HvN History (${cursor}) · Synced ${rel}`;
+      } else {
+        syncText.textContent = `Live HvN Feed · Synced ${rel}`;
+      }
+    }
+
+    const statMatches = document.getElementById('stat-matches');
+    const statPlayers = document.getElementById('stat-players');
+    const statNations = document.getElementById('stat-nations');
+    const statElo = document.getElementById('stat-elo');
+    if (statMatches) statMatches.textContent = formatInt(h.tracked_matches);
+    if (statPlayers) statPlayers.textContent = formatInt(h.tracked_players);
+    if (statNations) statNations.textContent = formatInt(h.tracked_nations);
+    if (statElo) statElo.textContent = h.elo_version || 'temp-win-v1';
+
+    const cardPlayers = document.getElementById('card-players-meta');
+    const cardNations = document.getElementById('card-nations-meta');
+    const cardMatches = document.getElementById('card-matches-meta');
+    const cardSync = document.getElementById('card-sync-meta');
+    const footerBadge = document.getElementById('footer-sync-badge');
+    const syncedRel = formatRelativeTime(h.last_sync_at);
+
+    if (cardPlayers) cardPlayers.textContent = `${formatInt(h.tracked_players)} ranked players`;
+    if (cardNations) cardNations.textContent = `${formatInt(h.tracked_nations)} active nations/clans`;
+    if (cardMatches) cardMatches.textContent = `${formatInt(h.tracked_matches)} indexed HvN matches`;
+    if (cardSync) {
+      cardSync.textContent = isBackfill
+        ? `Mode: Backfill (${(h.backfill_cursor || '').slice(0, 10) || 'active'}) · Synced ${syncedRel}`
+        : `Mode: Live · Last synced ${syncedRel}`;
+    }
+    if (footerBadge) {
+      footerBadge.textContent = `Synced ${syncedRel} · Temp Elo (${h.elo_version || 'temp-win-v1'})`;
+    }
+  }
+
+  async function loadHealth() {
+    try {
+      state.health = await fetchJson('/api/health');
+      renderHealth();
+    } catch (err) {
+      const syncText = document.getElementById('hero-sync-text');
+      if (syncText) syncText.textContent = 'Live feed unreachable — retrying…';
+      console.warn('Health check failed:', err);
+    }
+  }
+
+  // ── Players Table ───────────────────────────────────────────────
+  function renderPlayers() {
+    const tbody = document.getElementById('players-tbody');
+    const meta = document.getElementById('players-meta');
+    const pState = state.players;
+
+    if (meta && pState.loaded) {
+      const syncText = pState.lastSyncAt ? `Last synced: ${formatRelativeTime(pState.lastSyncAt)}` : 'Syncing…';
+      meta.textContent = `${formatInt(pState.total)} players · ${syncText} · ${pState.eloVersion}`;
+    }
+
+    if (pState.loading && !pState.items.length) {
+      renderSkeletonRows(tbody, 10, 10);
+      return;
+    }
+
+    if (!pState.items.length) {
+      tbody.innerHTML = '<tr class="table-status-row"><td colspan="10">No players match your current filter.</td></tr>';
+      renderPagination('players-pagination', pState, offset => {
+        pState.offset = offset;
+        loadPlayers();
+      });
+      return;
+    }
+
+    tbody.innerHTML = pState.items.map((p, idx) => {
+      const favKey = `p:${p.externalId}`;
+      const isFav = favorites.has(favKey) || favorites.has(p.externalId);
+      const isTracked = trackedHandle && p.name.toLowerCase() === trackedHandle.toLowerCase();
+      const nationBadge = p.nation && p.nation !== 'Independent'
+        ? `<span class="badge">${escapeHtml(p.nation)}</span>`
+        : '<span style="color:var(--text-dim)">Independent</span>';
+      return `
+        <tr class="animated-row ${isFav ? 'is-favorited' : ''} ${isTracked ? 'is-tracked' : ''}" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="player" data-id="${escapeHtml(p.externalId)}">
+          <td class="td-center"><button class="fav-btn ${isFav ? 'favorited' : ''}" data-fav="${escapeHtml(favKey)}" title="Favorite">★</button></td>
+          <td class="td-center">#${p.rank.toLocaleString()}</td>
+          <td class="td-left"><strong>${escapeHtml(p.name)}</strong></td>
+          <td class="td-left col-divider">${nationBadge}</td>
+          <td class="td-center col-divider">${tierBadge(p.tier)}</td>
+          <td class="td-right col-divider">${formatRating(p.rating)}</td>
+          <td class="td-right col-divider">${formatDelta(p.delta)}</td>
+          <td class="td-right col-divider">${p.wins}-${p.losses}</td>
+          <td class="td-right col-divider">${Number(p.winRate || 0).toFixed(1)}%</td>
+          <td class="td-center col-divider">${streakBadge(p.streak)}</td>
+        </tr>
+      `;
+    }).join('');
+
+    renderPagination('players-pagination', pState, offset => {
+      pState.offset = offset;
+      loadPlayers();
+    });
+  }
+
+  let playersReqId = 0;
+  async function loadPlayers() {
+    const reqId = ++playersReqId;
+    const pState = state.players;
+    pState.loading = true;
+    pState.error = null;
+    setStatusError('players-status', null);
+    setRefreshSpinning('players', true);
+    if (!pState.items.length) renderPlayers();
+
+    const params = new URLSearchParams({
+      sort: pState.sort,
+      dir: pState.dir,
+      limit: String(pState.limit),
+      offset: String(pState.offset)
+    });
+    if (pState.region && pState.region !== 'ALL') params.set('region', pState.region);
+    if (pState.q) params.set('q', pState.q);
+
+    try {
+      const data = await fetchJson(`/api/players?${params.toString()}`);
+      if (reqId !== playersReqId) return;
+      pState.items = data.items || [];
+      pState.total = data.total || 0;
+      pState.lastSyncAt = data.lastSyncAt || null;
+      pState.eloVersion = data.eloVersion || 'temp-win-v1';
+      pState.loaded = true;
+    } catch (err) {
+      if (reqId !== playersReqId) return;
+      pState.error = err.message || 'Failed to load players.';
+      setStatusError('players-status', `Could not load player rankings: ${pState.error}`, loadPlayers);
+    } finally {
+      if (reqId === playersReqId) {
+        pState.loading = false;
+        setRefreshSpinning('players', false);
+        renderPlayers();
+      }
+    }
+  }
+
+  // ── Nations Table ───────────────────────────────────────────────
+  function renderNations() {
+    const tbody = document.getElementById('nations-tbody');
+    const meta = document.getElementById('nations-meta');
+    const nState = state.nations;
+
+    if (meta && nState.loaded) {
+      const syncText = nState.lastSyncAt ? `Last synced: ${formatRelativeTime(nState.lastSyncAt)}` : 'Syncing…';
+      meta.textContent = `${formatInt(nState.total)} active nations · ${syncText} · ${nState.eloVersion}`;
+    }
+
+    if (nState.loading && !nState.items.length) {
+      renderSkeletonRows(tbody, 8, 10);
+      return;
+    }
+
+    if (!nState.items.length) {
+      tbody.innerHTML = '<tr class="table-status-row"><td colspan="8">No active nations indexed yet.</td></tr>';
+      renderPagination('nations-pagination', nState, offset => {
+        nState.offset = offset;
+        loadNations();
+      });
+      return;
+    }
+
+    tbody.innerHTML = nState.items.map((n, idx) => {
+      const favKey = `n:${n.tag}`;
+      const isFav = favorites.has(favKey) || favorites.has(n.tag);
+      return `
+        <tr class="animated-row ${isFav ? 'is-favorited' : ''}" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="nation" data-id="${escapeHtml(n.tag)}">
+          <td class="td-center"><button class="fav-btn ${isFav ? 'favorited' : ''}" data-fav="${escapeHtml(favKey)}" title="Favorite">★</button></td>
+          <td class="td-center">#${n.rank.toLocaleString()}</td>
+          <td class="td-left"><strong>${escapeHtml(n.name)}</strong> <span class="badge">${escapeHtml(n.tag)}</span></td>
+          <td class="td-right col-divider">${formatRating(n.avgRating)}</td>
+          <td class="td-right col-divider">${formatDelta(n.delta)}</td>
+          <td class="td-right col-divider">${formatInt(n.activePlayers)}</td>
+          <td class="td-right col-divider">${n.wins}-${n.losses}</td>
+          <td class="td-right col-divider">${Number(n.winRate || 0).toFixed(1)}%</td>
+        </tr>
+      `;
+    }).join('');
+
+    renderPagination('nations-pagination', nState, offset => {
+      nState.offset = offset;
+      loadNations();
+    });
+  }
+
+  let nationsReqId = 0;
+  async function loadNations() {
+    const reqId = ++nationsReqId;
+    const nState = state.nations;
+    nState.loading = true;
+    nState.error = null;
+    setStatusError('nations-status', null);
+    setRefreshSpinning('nations', true);
+    if (!nState.items.length) renderNations();
+
+    const params = new URLSearchParams({
+      sort: nState.sort,
+      dir: nState.dir,
+      limit: String(nState.limit),
+      offset: String(nState.offset)
+    });
+
+    try {
+      const data = await fetchJson(`/api/nations?${params.toString()}`);
+      if (reqId !== nationsReqId) return;
+      nState.items = data.items || [];
+      nState.total = data.total || 0;
+      nState.lastSyncAt = data.lastSyncAt || null;
+      nState.eloVersion = data.eloVersion || 'temp-win-v1';
+      nState.loaded = true;
+    } catch (err) {
+      if (reqId !== nationsReqId) return;
+      nState.error = err.message || 'Failed to load nations.';
+      setStatusError('nations-status', `Could not load nation standings: ${nState.error}`, loadNations);
+    } finally {
+      if (reqId === nationsReqId) {
+        nState.loading = false;
+        setRefreshSpinning('nations', false);
+        renderNations();
+      }
+    }
+  }
+
+  // ── Matches Table ───────────────────────────────────────────────
+  function renderMatches() {
+    const tbody = document.getElementById('matches-tbody');
+    const meta = document.getElementById('matches-meta');
+    const mState = state.matches;
+
+    if (meta && mState.loaded) {
+      const syncText = mState.lastSyncAt ? `Last synced: ${formatRelativeTime(mState.lastSyncAt)}` : 'Syncing…';
+      meta.textContent = `${formatInt(mState.total)} matches · ${syncText} · ${mState.eloVersion}`;
+    }
+
+    if (mState.loading && !mState.items.length) {
+      renderSkeletonRows(tbody, 8, 10);
+      return;
+    }
+
+    if (!mState.items.length) {
+      tbody.innerHTML = '<tr class="table-status-row"><td colspan="8">No HvN matches indexed yet.</td></tr>';
+      renderPagination('matches-pagination', mState, offset => {
+        mState.offset = offset;
+        loadMatches();
+      });
+      return;
+    }
+
+    tbody.innerHTML = mState.items.map((m, idx) => {
+      const winnerCls = m.humansWon ? 'val-pos' : 'val-neg';
+      const shortId = (m.externalId || String(m.id)).slice(0, 10);
+      return `
+        <tr class="animated-row" style="animation-delay:${Math.min(idx, 20) * 18}ms">
+          <td class="td-left"><span class="badge" title="${escapeHtml(m.externalId)}">${escapeHtml(shortId)}</span></td>
+          <td class="td-left col-divider"><strong>${escapeHtml(m.map)}</strong></td>
+          <td class="td-center col-divider">${escapeHtml(m.mode)}</td>
+          <td class="td-left col-divider ${winnerCls}">${escapeHtml(m.winner)}</td>
+          <td class="td-left col-divider">${escapeHtml(m.runnerUp)}</td>
+          <td class="td-right col-divider">${formatDuration(m.durationSecs)}</td>
+          <td class="td-right col-divider">${escapeHtml(m.ratingSwing || '—')}</td>
+          <td class="td-right col-divider" title="${escapeHtml(m.endedAt)}">${formatRelativeTime(m.endedAt)}</td>
+        </tr>
+      `;
+    }).join('');
+
+    renderPagination('matches-pagination', mState, offset => {
+      mState.offset = offset;
+      loadMatches();
+    });
+  }
+
+  let matchesReqId = 0;
+  async function loadMatches() {
+    const reqId = ++matchesReqId;
+    const mState = state.matches;
+    mState.loading = true;
+    mState.error = null;
+    setStatusError('matches-status', null);
+    setRefreshSpinning('matches', true);
+    if (!mState.items.length) renderMatches();
+
+    const params = new URLSearchParams({
+      limit: String(mState.limit),
+      offset: String(mState.offset)
+    });
+
+    try {
+      const data = await fetchJson(`/api/matches?${params.toString()}`);
+      if (reqId !== matchesReqId) return;
+      mState.items = data.items || [];
+      mState.total = data.total || 0;
+      mState.lastSyncAt = data.lastSyncAt || null;
+      mState.eloVersion = data.eloVersion || 'temp-win-v1';
+      mState.loaded = true;
+    } catch (err) {
+      if (reqId !== matchesReqId) return;
+      mState.error = err.message || 'Failed to load matches.';
+      setStatusError('matches-status', `Could not load recent matches: ${mState.error}`, loadMatches);
+    } finally {
+      if (reqId === matchesReqId) {
+        mState.loading = false;
+        setRefreshSpinning('matches', false);
+        renderMatches();
+      }
+    }
+  }
+
+  // ── Detail Modal, Charts & Deep Links ───────────────────────────
+  const modalOverlay = document.getElementById('detail-modal-overlay');
+  const modalTitle = document.getElementById('modal-title');
+  const modalSummary = document.getElementById('modal-summary');
+  const modalBody = document.getElementById('modal-body');
+  const modalCopyBtn = document.getElementById('modal-copy-link');
+
+  function destroyModalChart() {
+    if (state.modal.chart) {
+      state.modal.chart.destroy();
+      state.modal.chart = null;
+    }
+  }
+
+  function renderPlayerChart(canvas, history) {
+    if (!canvas || typeof window.Chart === 'undefined' || !history || history.length === 0) return;
+    const ctx = canvas.getContext('2d');
+    const gradient = ctx.createLinearGradient(0, 0, 0, 210);
+    gradient.addColorStop(0, 'rgba(116, 235, 213, 0.34)');
+    gradient.addColorStop(1, 'rgba(116, 235, 213, 0.01)');
+
+    const labels = history.map((pt, i) => formatShortDate(pt.recordedAt) || `#${i + 1}`);
+    const values = history.map(pt => Number(pt.rating));
+
+    state.modal.chart = new window.Chart(ctx, {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [{
+          label: 'Rating',
+          data: values,
+          borderColor: '#74ebd5',
+          backgroundColor: gradient,
+          borderWidth: 2,
+          fill: true,
+          tension: 0.25,
+          pointRadius: history.length > 40 ? 0 : 2.5,
+          pointHoverRadius: 5,
+          pointBackgroundColor: '#74ebd5'
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: 'rgba(11, 13, 23, 0.94)',
+            borderColor: 'rgba(116, 235, 213, 0.35)',
+            borderWidth: 1,
+            titleColor: '#e8ecf8',
+            bodyColor: '#74ebd5',
+            callbacks: {
+              label: item => {
+                const pt = history[item.dataIndex];
+                const d = pt ? Number(pt.delta) : 0;
+                const sign = d > 0 ? '+' : '';
+                return `Rating: ${Number(item.raw).toFixed(1)} (${sign}${d.toFixed(1)})`;
+              }
+            }
+          }
+        },
+        scales: {
+          x: {
+            ticks: { color: '#8f9bb3', maxTicksLimit: 7, font: { size: 11 } },
+            grid: { color: 'rgba(159, 172, 230, 0.08)' }
+          },
+          y: {
+            ticks: { color: '#8f9bb3', font: { size: 11 } },
+            grid: { color: 'rgba(159, 172, 230, 0.1)' }
+          }
+        }
+      }
+    });
+  }
+
+  function renderNationChart(canvas, roster) {
+    if (!canvas || typeof window.Chart === 'undefined' || !roster || roster.length === 0) return;
+    const top = roster.slice(0, 10);
+    const ctx = canvas.getContext('2d');
+
+    state.modal.chart = new window.Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels: top.map(p => p.name.length > 14 ? `${p.name.slice(0, 13)}…` : p.name),
+        datasets: [{
+          label: 'Rating',
+          data: top.map(p => Number(p.rating)),
+          backgroundColor: 'rgba(159, 172, 230, 0.45)',
+          borderColor: '#74ebd5',
+          borderWidth: 1,
+          borderRadius: 6
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: 'rgba(11, 13, 23, 0.94)',
+            borderColor: 'rgba(116, 235, 213, 0.35)',
+            borderWidth: 1,
+            titleColor: '#e8ecf8',
+            bodyColor: '#74ebd5',
+            callbacks: {
+              label: item => {
+                const p = top[item.dataIndex];
+                return `Rating: ${Number(item.raw).toFixed(1)} · ${p.wins}W-${p.losses}L`;
+              }
+            }
+          }
+        },
+        scales: {
+          x: {
+            ticks: { color: '#8f9bb3', font: { size: 11 } },
+            grid: { display: false }
+          },
+          y: {
+            ticks: { color: '#8f9bb3', font: { size: 11 } },
+            grid: { color: 'rgba(159, 172, 230, 0.1)' }
+          }
+        }
+      }
+    });
+  }
+
+  let modalReqId = 0;
+  async function openModal(type, id, pushUrl = true) {
+    const reqId = ++modalReqId;
+    destroyModalChart();
+
+    const normalizedId = String(id || '').trim();
+    if (!normalizedId) return;
+
+    state.modal.open = true;
+    state.modal.type = type;
+    state.modal.id = normalizedId;
+    state.modal.returnPath = type === 'nation' ? '/nations' : '/players';
+
+    const targetPath = `/${type === 'nation' ? 'nations' : 'players'}/${encodeURIComponent(normalizedId)}`;
+    if (pushUrl && window.location.pathname !== targetPath) {
+      window.history.pushState({ path: targetPath }, '', targetPath);
+    }
+
+    modalTitle.textContent = type === 'nation' ? `Loading Nation [${normalizedId}]…` : 'Loading Player Profile…';
+    modalSummary.innerHTML = '<div class="skeleton-bar" style="width:260px"></div>';
+    modalBody.innerHTML = `
+      <div class="chart-card">
+        <div class="skeleton-bar" style="width:40%;margin-bottom:12px"></div>
+        <div class="skeleton-bar" style="height:180px;width:100%"></div>
+      </div>
+    `;
+    modalOverlay.classList.remove('hidden');
+    document.body.style.overflow = 'hidden';
+
+    try {
+      if (type === 'player') {
+        const detail = await fetchJson(`/api/players/${encodeURIComponent(normalizedId)}`);
+        if (reqId !== modalReqId) return;
+        const p = detail.player;
+        const history = detail.ratingHistory || [];
+        const recent = detail.recentMatches || [];
+        document.title = `${p.name} — Player Profile — HvN Elo`;
+        modalTitle.textContent = `${p.name} · ${p.nation}`;
+        modalSummary.innerHTML = `
+          <span>Rank: <strong>#${p.rank.toLocaleString()}</strong></span>
+          <span>Rating: <strong>${formatRating(p.rating)}</strong> (${tierBadge(p.tier)})</span>
+          <span>Record: <strong>${p.wins}W-${p.losses}L (${Number(p.winRate || 0).toFixed(1)}%)</strong></span>
+          <span>Streak: <strong>${streakBadge(p.streak)}</strong></span>
+          <span>Delta: ${formatDelta(p.delta)}</span>
+        `;
+
+        const matchesHtml = recent.length
+          ? `
+            <div class="modal-section-title">Recent Matches (${recent.length})</div>
+            <div class="modal-mini-table-wrap">
+              <table class="modal-mini-table">
+                <thead>
+                  <tr>
+                    <th class="th-left">Map</th>
+                    <th class="th-center">Difficulty</th>
+                    <th class="th-center">Result</th>
+                    <th class="th-right">Rating</th>
+                    <th class="th-right">Delta</th>
+                    <th class="th-right">Ended</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${recent.map(m => `
+                    <tr>
+                      <td class="td-left"><strong>${escapeHtml(m.map)}</strong> <span style="color:var(--text-dim)">(${escapeHtml(m.mode)})</span></td>
+                      <td class="td-center">${escapeHtml(m.difficulty)}</td>
+                      <td class="td-center ${m.won ? 'val-pos' : 'val-neg'}">${m.won ? 'WIN' : 'LOSS'}</td>
+                      <td class="td-right">${formatRating(m.ratingAfter)}</td>
+                      <td class="td-right">${formatDelta(m.delta)}</td>
+                      <td class="td-right" title="${escapeHtml(m.endedAt)}">${formatRelativeTime(m.endedAt)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `
+          : '<div class="status-bar info">No recent match history recorded for this player yet.</div>';
+
+        modalBody.innerHTML = `
+          <div class="chart-card">
+            <div class="chart-card-header">
+              <strong>Rating Progression</strong>
+              <span>${history.length} match points · ${escapeHtml(detail.eloVersion || 'temp-win-v1')}</span>
+            </div>
+            ${history.length > 0
+              ? '<div class="chart-wrap"><canvas id="modal-trend-chart"></canvas></div>'
+              : '<p style="color:var(--text-muted);font-size:12px;">Not enough matches to plot rating history yet.</p>'}
+          </div>
+          ${matchesHtml}
+        `;
+        renderPlayerChart(document.getElementById('modal-trend-chart'), history);
+      } else if (type === 'nation') {
+        const detail = await fetchJson(`/api/nations/${encodeURIComponent(normalizedId)}`);
+        if (reqId !== modalReqId) return;
+        const n = detail.nation;
+        const roster = detail.topRoster || [];
+        document.title = `${n.name} [${n.tag}] — Nation — HvN Elo`;
+        modalTitle.textContent = `${n.name} [${n.tag}]`;
+        modalSummary.innerHTML = `
+          <span>Rank: <strong>#${n.rank.toLocaleString()}</strong></span>
+          <span>Avg Rating: <strong>${formatRating(n.avgRating)}</strong></span>
+          <span>Players: <strong>${formatInt(n.activePlayers)}</strong></span>
+          <span>Record: <strong>${n.wins}W-${n.losses}L (${Number(n.winRate || 0).toFixed(1)}%)</strong></span>
+          <span>Delta: ${formatDelta(n.delta)}</span>
+        `;
+
+        const rosterHtml = roster.length
+          ? `
+            <div class="modal-section-title">Top Roster (${roster.length})</div>
+            <div class="modal-mini-table-wrap">
+              <table class="modal-mini-table">
+                <thead>
+                  <tr>
+                    <th class="th-center">Global</th>
+                    <th class="th-left">Player</th>
+                    <th class="th-center">Tier</th>
+                    <th class="th-right">Rating</th>
+                    <th class="th-right">W-L</th>
+                    <th class="th-right">Win %</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${roster.map(p => `
+                    <tr class="clickable-row" data-open-player="${escapeHtml(p.externalId)}">
+                      <td class="td-center">#${p.rank.toLocaleString()}</td>
+                      <td class="td-left"><strong>${escapeHtml(p.name)}</strong></td>
+                      <td class="td-center">${tierBadge(p.tier)}</td>
+                      <td class="td-right">${formatRating(p.rating)}</td>
+                      <td class="td-right">${p.wins}-${p.losses}</td>
+                      <td class="td-right">${Number(p.winRate || 0).toFixed(1)}%</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `
+          : '<div class="status-bar info">No active roster members recorded for this nation.</div>';
+
+        modalBody.innerHTML = `
+          <div class="chart-card">
+            <div class="chart-card-header">
+              <strong>Top Roster Ratings</strong>
+              <span>Top ${Math.min(10, roster.length)} players · ${escapeHtml(detail.eloVersion || 'temp-win-v1')}</span>
+            </div>
+            ${roster.length > 0
+              ? '<div class="chart-wrap"><canvas id="modal-trend-chart"></canvas></div>'
+              : '<p style="color:var(--text-muted);font-size:12px;">No roster rating data available.</p>'}
+          </div>
+          ${rosterHtml}
+        `;
+        renderNationChart(document.getElementById('modal-trend-chart'), roster);
+
+        modalBody.querySelectorAll('tr[data-open-player]').forEach(row => {
+          row.addEventListener('click', () => {
+            openModal('player', row.dataset.openPlayer, true);
+          });
+        });
+      }
+    } catch (err) {
+      if (reqId !== modalReqId) return;
+      modalTitle.textContent = err.status === 404 ? 'Not Found' : 'Error Loading Details';
+      modalSummary.innerHTML = '';
+      modalBody.innerHTML = `
+        <div class="status-bar error">
+          <div class="status-bar-row">
+            <span>${escapeHtml(err.message || 'Could not load details.')}</span>
+            <button type="button" class="page-btn" id="modal-retry-btn">Retry</button>
+          </div>
+        </div>
+      `;
+      const retryBtn = document.getElementById('modal-retry-btn');
+      if (retryBtn) retryBtn.addEventListener('click', () => openModal(type, normalizedId, false));
+    }
+  }
+
+  function closeModal(updateUrl = true) {
+    if (!state.modal.open) return;
+    modalReqId++;
+    destroyModalChart();
+    const returnPath = state.modal.returnPath || '/players';
+    state.modal.open = false;
+    state.modal.type = null;
+    state.modal.id = null;
+    modalOverlay.classList.add('hidden');
+    document.body.style.overflow = '';
+    if (updateUrl && /^\/(players|nations)\/[^/]+/.test(window.location.pathname)) {
+      window.navigateTo(returnPath, true);
+    }
+  }
+
+  if (modalCopyBtn) {
+    modalCopyBtn.addEventListener('click', async () => {
+      const url = window.location.href;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(url);
+        } else {
+          const tmp = document.createElement('input');
+          tmp.value = url;
+          document.body.appendChild(tmp);
+          tmp.select();
+          document.execCommand('copy');
+          document.body.removeChild(tmp);
+        }
+        modalCopyBtn.textContent = 'Copied!';
+        setTimeout(() => { modalCopyBtn.textContent = 'Copy Share Link'; }, 1600);
+      } catch (_) {
+        modalCopyBtn.textContent = 'Copy Failed';
+        setTimeout(() => { modalCopyBtn.textContent = 'Copy Share Link'; }, 1600);
+      }
+    });
+  }
+
+  // ── Client-Side Path Routing & Deep Links ───────────────────────
   const ROUTES = {
     '/': { panel: 'home', title: 'HvN Elo — Unofficial Human vs Nation Tracker' },
     '/players': { panel: 'players', title: 'Player Leaderboard — HvN Elo' },
@@ -42,20 +910,48 @@
     });
   }
 
+  function activatePanel(panelId) {
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+    const target = document.getElementById('panel-' + panelId);
+    if (target) target.classList.add('active');
+  }
+
   function renderRoute(path) {
     const normalized = normalizePath(path);
+    const playerMatch = normalized.match(/^\/players\/([^/]+)$/);
+    const nationMatch = normalized.match(/^\/nations\/([^/]+)$/);
+
+    if (playerMatch) {
+      activatePanel('players');
+      updateActiveNav('/players');
+      if (!state.players.loaded) loadPlayers();
+      openModal('player', decodeURIComponent(playerMatch[1]), false);
+      clearSearch();
+      return;
+    }
+
+    if (nationMatch) {
+      activatePanel('nations');
+      updateActiveNav('/nations');
+      if (!state.nations.loaded) loadNations();
+      openModal('nation', decodeURIComponent(nationMatch[1]), false);
+      clearSearch();
+      return;
+    }
+
+    closeModal(false);
     const route = ROUTES[normalized];
-    document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
     if (route) {
-      const target = document.getElementById('panel-' + route.panel);
-      if (target) target.classList.add('active');
+      activatePanel(route.panel);
       document.title = route.title;
       updateActiveNav(normalized);
+      if (route.panel === 'players' && !state.players.loaded) loadPlayers();
+      if (route.panel === 'nations' && !state.nations.loaded) loadNations();
+      if (route.panel === 'matches' && !state.matches.loaded) loadMatches();
     } else {
-      const notFound = document.getElementById('panel-not-found');
+      activatePanel('not-found');
       const pathEl = document.getElementById('not-found-path');
       if (pathEl) pathEl.textContent = normalized;
-      if (notFound) notFound.classList.add('active');
       document.title = '404 Not Found — HvN Elo';
       updateActiveNav('');
     }
@@ -83,113 +979,27 @@
     renderRoute(window.location.pathname);
   });
 
-  function renderPlayers() {
-    const tbody = document.getElementById('players-tbody');
-    const region = document.getElementById('player-region-filter').value;
-    const { key, dir } = sortState.players;
-
-    const rows = data.players
-      .filter(p => region === 'ALL' || p.region === region)
-      .sort((a, b) => {
-        const av = a[key];
-        const bv = b[key];
-        if (typeof av === 'number' && typeof bv === 'number') {
-          return dir === 'asc' ? av - bv : bv - av;
-        }
-        return dir === 'asc'
-          ? String(av).localeCompare(String(bv))
-          : String(bv).localeCompare(String(av));
-      });
-
-    tbody.innerHTML = rows.map((p, idx) => {
-      const isFav = favorites.has(p.id);
-      const isTracked = trackedHandle && p.name.toLowerCase() === trackedHandle.toLowerCase();
-      return `
-        <tr class="animated-row ${isFav ? 'is-favorited' : ''} ${isTracked ? 'is-tracked' : ''}" style="animation-delay:${idx * 25}ms" data-type="player" data-id="${p.id}">
-          <td class="td-center"><button class="fav-btn ${isFav ? 'favorited' : ''}" data-fav="${p.id}" title="Favorite">★</button></td>
-          <td class="td-center">#${p.rank}</td>
-          <td class="td-left"><strong>${p.name}</strong></td>
-          <td class="td-left col-divider">${p.nation}</td>
-          <td class="td-center col-divider">${tierBadge(p.tier)}</td>
-          <td class="td-right col-divider">${p.rating.toLocaleString()}</td>
-          <td class="td-right col-divider">${formatDelta(p.delta)}</td>
-          <td class="td-right col-divider">${p.wins}-${p.losses}</td>
-          <td class="td-right col-divider">${p.winRate.toFixed(1)}%</td>
-          <td class="td-center col-divider"><span class="badge">${p.region}</span></td>
-        </tr>
-      `;
-    }).join('');
-  }
-
-  function renderNations() {
-    const tbody = document.getElementById('nations-tbody');
-    const { key, dir } = sortState.nations;
-
-    const rows = [...data.nations].sort((a, b) => {
-      const av = a[key];
-      const bv = b[key];
-      if (typeof av === 'number' && typeof bv === 'number') {
-        return dir === 'asc' ? av - bv : bv - av;
-      }
-      return dir === 'asc'
-        ? String(av).localeCompare(String(bv))
-        : String(bv).localeCompare(String(av));
-    });
-
-    tbody.innerHTML = rows.map((n, idx) => {
-      const isFav = favorites.has(n.id);
-      return `
-        <tr class="animated-row ${isFav ? 'is-favorited' : ''}" style="animation-delay:${idx * 25}ms" data-type="nation" data-id="${n.id}">
-          <td class="td-center"><button class="fav-btn ${isFav ? 'favorited' : ''}" data-fav="${n.id}" title="Favorite">★</button></td>
-          <td class="td-center">#${n.rank}</td>
-          <td class="td-left"><strong>${n.name}</strong> <span class="badge">${n.tag}</span></td>
-          <td class="td-right col-divider">${n.avgRating.toLocaleString()}</td>
-          <td class="td-right col-divider">${formatDelta(n.delta)}</td>
-          <td class="td-right col-divider">${n.activePlayers}</td>
-          <td class="td-right col-divider">${n.wins}-${n.losses}</td>
-          <td class="td-right col-divider">${n.winRate.toFixed(1)}%</td>
-        </tr>
-      `;
-    }).join('');
-  }
-
-  function renderMatches() {
-    const tbody = document.getElementById('matches-tbody');
-    tbody.innerHTML = data.matches.map((m, idx) => `
-      <tr class="animated-row" style="animation-delay:${idx * 25}ms">
-        <td class="td-left"><span class="badge">${m.id.toUpperCase()}</span></td>
-        <td class="td-left col-divider"><strong>${m.map}</strong></td>
-        <td class="td-center col-divider">${m.mode}</td>
-        <td class="td-left col-divider val-pos">${m.winner}</td>
-        <td class="td-left col-divider">${m.runnerUp}</td>
-        <td class="td-right col-divider">${m.duration}</td>
-        <td class="td-right col-divider">${m.ratingSwing}</td>
-        <td class="td-right col-divider">${m.ended}</td>
-      </tr>
-    `).join('');
-  }
-
-  // Sorting
+  // ── Sorting, Filters, Refresh & Favorites ───────────────────────
   document.querySelectorAll('thead th.sortable').forEach(th => {
     th.addEventListener('click', () => {
       const table = th.dataset.table;
       const key = th.dataset.key;
-      const state = sortState[table];
-      if (!state) return;
-      if (state.key === key) {
-        state.dir = state.dir === 'asc' ? 'desc' : 'asc';
+      const target = state[table];
+      if (!target) return;
+      if (target.sort === key) {
+        target.dir = target.dir === 'asc' ? 'desc' : 'asc';
       } else {
-        state.key = key;
-        state.dir = key === 'rank' || key === 'name' ? 'asc' : 'desc';
+        target.sort = key;
+        target.dir = key === 'rank' || key === 'name' ? 'asc' : 'desc';
       }
+      target.offset = 0;
       th.closest('tr').querySelectorAll('th').forEach(h => h.classList.remove('sorted-asc', 'sorted-desc'));
-      th.classList.add(state.dir === 'asc' ? 'sorted-asc' : 'sorted-desc');
-      if (table === 'players') renderPlayers();
-      if (table === 'nations') renderNations();
+      th.classList.add(target.dir === 'asc' ? 'sorted-asc' : 'sorted-desc');
+      if (table === 'players') loadPlayers();
+      if (table === 'nations') loadNations();
     });
   });
 
-  // Favorite toggle + Row double-click modal
   document.addEventListener('click', e => {
     const favBtn = e.target.closest('.fav-btn');
     if (!favBtn) return;
@@ -198,78 +1008,33 @@
     if (favorites.has(id)) favorites.delete(id);
     else favorites.add(id);
     saveFavorites();
-    renderPlayers();
-    renderNations();
+    if (state.players.loaded) renderPlayers();
+    if (state.nations.loaded) renderNations();
   });
-
-  const modalOverlay = document.getElementById('detail-modal-overlay');
-  const modalTitle = document.getElementById('modal-title');
-  const modalSummary = document.getElementById('modal-summary');
-  const modalBody = document.getElementById('modal-body');
-
-  function openModal(type, id) {
-    if (type === 'player') {
-      const p = data.players.find(item => item.id === id);
-      if (!p) return;
-      modalTitle.textContent = `${p.name} — ${p.nation}`;
-      modalSummary.innerHTML = `
-        <span>Rank: <strong>#${p.rank}</strong></span>
-        <span>Preview Rating: <strong>${p.rating}</strong></span>
-        <span>Record: <strong>${p.wins}W-${p.losses}L (${p.winRate.toFixed(1)}%)</strong></span>
-        <span>Streak: <strong>${p.streak}</strong></span>
-      `;
-      modalBody.innerHTML = `
-        <div class="status-bar info">Phase 1 Preview: Match history charts and live Elo calculations will be connected in Phase 2.</div>
-        <p style="color:var(--text-muted);font-size:13px;">Region: <strong>${p.region}</strong> · Tier: <strong>${p.tier}</strong> · Recent Delta: ${formatDelta(p.delta)}</p>
-      `;
-    } else if (type === 'nation') {
-      const n = data.nations.find(item => item.id === id);
-      if (!n) return;
-      modalTitle.textContent = `${n.name} [${n.tag}]`;
-      modalSummary.innerHTML = `
-        <span>Rank: <strong>#${n.rank}</strong></span>
-        <span>Avg Rating: <strong>${n.avgRating}</strong></span>
-        <span>Active Players: <strong>${n.activePlayers}</strong></span>
-        <span>Win Rate: <strong>${n.winRate.toFixed(1)}%</strong></span>
-      `;
-      modalBody.innerHTML = `
-        <div class="status-bar info">Phase 1 Preview: Nation-level aggregates are mocked until Phase 2 ingestion is enabled.</div>
-        <p style="color:var(--text-muted);font-size:13px;">Combined Record: <strong>${n.wins}W-${n.losses}L</strong> · Recent Delta: ${formatDelta(n.delta)}</p>
-      `;
-    }
-    modalOverlay.classList.remove('hidden');
-    document.body.style.overflow = 'hidden';
-  }
-
-  function closeModal() {
-    modalOverlay.classList.add('hidden');
-    document.body.style.overflow = '';
-  }
 
   document.addEventListener('dblclick', e => {
     const tr = e.target.closest('tbody tr[data-id]');
     if (!tr) return;
-    openModal(tr.dataset.type, tr.dataset.id);
+    openModal(tr.dataset.type, tr.dataset.id, true);
   });
 
-  // On touch / coarse-pointer devices, single tap opens the detail modal
   const isTouchDevice = window.matchMedia('(pointer: coarse)').matches;
   if (isTouchDevice) {
     document.addEventListener('click', e => {
       if (e.target.closest('.fav-btn')) return;
       const tr = e.target.closest('tbody tr[data-id]');
       if (!tr) return;
-      openModal(tr.dataset.type, tr.dataset.id);
+      openModal(tr.dataset.type, tr.dataset.id, true);
     });
     document.querySelectorAll('.table-hint').forEach(el => {
       el.textContent = el.textContent
         .replace('Double-click', 'Tap')
-        .replace(' · Press Ctrl+F to filter', ' · Swipe table horizontally');
+        .replace(' · Press Ctrl+F to filter visible rows', ' · Swipe table horizontally');
     });
   }
 
-  document.getElementById('modal-close').addEventListener('click', closeModal);
-  modalOverlay.addEventListener('click', e => { if (e.target === modalOverlay) closeModal(); });
+  document.getElementById('modal-close').addEventListener('click', () => closeModal(true));
+  modalOverlay.addEventListener('click', e => { if (e.target === modalOverlay) closeModal(true); });
 
   // Tracked handle input
   const profileInput = document.getElementById('profile-input');
@@ -278,20 +1043,49 @@
   profileSaveBtn.addEventListener('click', () => {
     trackedHandle = profileInput.value.trim();
     localStorage.setItem('hvn_tracked_handle', trackedHandle);
-    renderPlayers();
+    if (state.players.loaded) renderPlayers();
   });
 
-  // Region filter & refresh buttons
-  document.getElementById('player-region-filter').addEventListener('change', renderPlayers);
+  // Server-side Players search & region filter
+  const playersSearchInput = document.getElementById('players-search-input');
+  let searchDebounce = null;
+  if (playersSearchInput) {
+    playersSearchInput.addEventListener('input', e => {
+      clearTimeout(searchDebounce);
+      const val = e.target.value.trim();
+      searchDebounce = setTimeout(() => {
+        state.players.q = val;
+        state.players.offset = 0;
+        loadPlayers();
+      }, 260);
+    });
+  }
+
+  const regionSelect = document.getElementById('player-region-filter');
+  if (regionSelect) {
+    regionSelect.addEventListener('change', e => {
+      state.players.region = e.target.value;
+      state.players.offset = 0;
+      loadPlayers();
+    });
+  }
+
   document.querySelectorAll('.refresh-btn').forEach(btn => {
     btn.addEventListener('click', () => {
-      renderPlayers();
-      renderNations();
-      renderMatches();
+      const target = btn.dataset.refresh;
+      loadHealth();
+      if (target === 'players') loadPlayers();
+      else if (target === 'nations') loadNations();
+      else if (target === 'matches') loadMatches();
+      else {
+        loadPlayers();
+        loadNations();
+        loadMatches();
+      }
     });
   });
 
-  // Ctrl+F Search Overlay + Live Row Dim/Highlight
+  // ── Ctrl+F Search Overlay + Live Row Dim/Highlight ──────────────
   const overlay = document.getElementById('search-overlay');
   const input = document.getElementById('search-input');
 
@@ -308,7 +1102,7 @@
 
   document.addEventListener('keydown', e => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); openSearch(); }
-    if (e.key === 'Escape') { closeSearch(); closeModal(); }
+    if (e.key === 'Escape') { closeSearch(); closeModal(true); }
   });
 
   input.addEventListener('input', e => {
@@ -318,6 +1112,7 @@
     if (!tbody) return;
     let first = null;
     tbody.querySelectorAll('tr').forEach(tr => {
+      if (tr.classList.contains('table-status-row')) return;
       const hit = tr.textContent.toLowerCase().includes(q);
       tr.classList.toggle('search-highlight', hit);
       tr.classList.toggle('search-dim', !hit);
@@ -326,7 +1121,7 @@
     if (first) first.scrollIntoView({ behavior: 'smooth', block: 'center' });
   });
 
-  // Cookie / Local Storage Notice
+  // ── Cookie / Local Storage Notice ───────────────────────────────
   const cookieBanner = document.getElementById('cookie-banner');
   const cookieAcceptBtn = document.getElementById('cookie-accept-btn');
   const cookiePrefsBtn = document.getElementById('cookie-prefs-btn');
@@ -353,15 +1148,14 @@
       favorites.clear();
       trackedHandle = '';
       profileInput.value = '';
-      renderPlayers();
-      renderNations();
+      if (state.players.loaded) renderPlayers();
+      if (state.nations.loaded) renderNations();
       cookieBanner.classList.remove('hidden');
     });
   }
 
-  // Initial render + route resolution
-  renderPlayers();
-  renderNations();
-  renderMatches();
+  // ── Initial Boot & Periodic Health Refresh ──────────────────────
+  loadHealth();
   renderRoute(window.location.pathname);
+  setInterval(loadHealth, 30000);
 })();

@@ -40,16 +40,36 @@ fi
 mv "$APP_DIR/public.new" "$APP_DIR/public"
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
 
+mkdir -p /var/lib/hvn-elo /var/backups/hvn-elo
+chown -R "$APP_USER:$APP_USER" /var/lib/hvn-elo
+
+if ! command -v sqlite3 >/dev/null 2>&1; then
+  echo "==> Installing sqlite3 for online backups..."
+  dnf install -y sqlite
+fi
+
+if [[ -f deploy/hvn-elo-backup.sh ]]; then
+  install -m 0755 deploy/hvn-elo-backup.sh "$APP_DIR/bin/hvn-elo-backup.sh"
+fi
+
 if [[ -f deploy/hvn-elo.service ]]; then
   install -m 0644 deploy/hvn-elo.service /etc/systemd/system/hvn-elo.service
-  systemctl daemon-reload
+fi
+if [[ -f deploy/hvn-elo-backup.service && -f deploy/hvn-elo-backup.timer ]]; then
+  install -m 0644 deploy/hvn-elo-backup.service /etc/systemd/system/hvn-elo-backup.service
+  install -m 0644 deploy/hvn-elo-backup.timer /etc/systemd/system/hvn-elo-backup.timer
+fi
+systemctl daemon-reload
+if [[ -f /etc/systemd/system/hvn-elo-backup.timer ]]; then
+  systemctl enable --now hvn-elo-backup.timer
 fi
 
 echo "==> Restarting hvn-elo.service..."
 systemctl restart hvn-elo.service
 
 sleep 2
-if curl -fsS http://127.0.0.1/api/health >/dev/null; then
+HEALTH_JSON="$(curl -fsS http://127.0.0.1/api/health || true)"
+if [[ "$HEALTH_JSON" == *'"status":"ok"'* && "$HEALTH_JSON" == *'"db_ok":true'* ]]; then
   echo "==> Healthcheck passed!"
   rm -f "$BACKUP_PATH"
   rm -rf "$APP_DIR/public.prev"

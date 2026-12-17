@@ -1,0 +1,9 @@
+[Unit]
+Description=HvN Elo — Daily Online SQLite Backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/hvn-elo/bin/hvn-elo-backup.sh
+Nice=10
+IOSchedulingClass=idle
