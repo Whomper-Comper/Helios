@@ -340,7 +340,7 @@
         hold -= dt;
       } else {
         progress += (dt / opts.durationMs) * dir;
-        if (progress >= 1) {
+        if (dir > 0 && progress >= 1) {
           progress = 1;
           if (opts.pingPong) {
             dir = -1;
@@ -350,7 +350,7 @@
             setTimeout(destroy, opts.holdMs);
             return;
           }
-        } else if (progress <= 0) {
+        } else if (dir < 0 && progress <= 0) {
           progress = 0;
           draw(0);
           destroy();
