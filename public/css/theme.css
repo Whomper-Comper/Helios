@@ -6,10 +6,12 @@
 
 :root {
   --bg-color:     #0b0d17;
-  --card-bg:      rgba(22, 25, 43, 0.45);
-  --card-bg-h:    rgba(32, 35, 53, 0.55);
-  --border:       rgba(116, 235, 213, 0.1);
-  --border-h:     rgba(116, 235, 213, 0.2);
+  --surface-bar:  #0f1220;
+  --card-bg:      #131728;
+  --card-bg-h:    #1a1f36;
+  --modal-bg:     #121626;
+  --border:       rgba(116, 235, 213, 0.14);
+  --border-h:     rgba(116, 235, 213, 0.28);
   --col-divider:  rgba(116, 235, 213, 0.08);
 
   --accent-blue:  #74ebd5;
@@ -78,8 +80,7 @@ body {
 }
 
 .app-header {
-  background: rgba(11, 13, 23, 0.85);
-  backdrop-filter: blur(12px);
+  background: var(--surface-bar);
   border-bottom: 1px solid var(--border);
   padding: 12px 32px;
   position: sticky;
@@ -102,6 +103,7 @@ body {
 /* Header Nav Links */
 .header-nav { display: flex; align-items: center; gap: 6px; }
 .nav-link {
+  position: relative;
   color: var(--text-muted);
   text-decoration: none;
   font-size: 13px;
@@ -116,10 +118,19 @@ body {
   background: var(--card-bg);
   border-color: var(--border);
 }
-.nav-link.active {
+.nav-link.active,
+.nav-link[aria-current="page"] {
   color: var(--accent-blue);
-  background: rgba(116, 235, 213, 0.1);
-  border-color: rgba(116, 235, 213, 0.25);
+  background: #14262e;
+  border-color: rgba(116, 235, 213, 0.3);
+}
+.nav-link[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 2px;
+  border-bottom: 2px solid var(--accent-blue);
 }
 
 .not-found-card {
@@ -261,8 +272,20 @@ body {
   transition: all var(--transition);
 }
 .compact-btn:hover { border-color: var(--accent-blue); color: var(--accent-blue); }
+.bg-toggle-btn {
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-family: var(--font-data);
+  white-space: nowrap;
+}
+.bg-toggle-btn[aria-pressed="true"] {
+  border-color: rgba(116, 235, 213, 0.35);
+  color: var(--accent-blue);
+  background: #14262e;
+}
 
-/* ── Search Overlay (Ctrl+F) ──────────────────────────────── */
+/* ── Quick Filter Overlay (/) ─────────────────────────────── */
 .search-overlay {
   position: fixed;
   top: 0; left: 0; right: 0;
@@ -270,21 +293,20 @@ body {
   display: flex;
   justify-content: center;
   padding-top: 80px;
-  background: rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(4px);
+  background: rgba(0, 0, 0, 0.65);
   animation: fadeIn 0.15s ease;
 }
 .search-bar {
   display: flex;
   align-items: center;
   gap: 12px;
-  background: rgba(22, 25, 43, 0.95);
+  background: var(--modal-bg);
   border: 1px solid var(--border-h);
   border-radius: 12px;
   padding: 12px 20px;
   width: 100%;
   max-width: 520px;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
 }
 .search-bar input {
   flex: 1;
@@ -362,7 +384,7 @@ body {
 .hero-disclaimer {
   font-size: 12px;
   color: var(--text-muted);
-  background: rgba(116, 235, 213, 0.06);
+  background: var(--card-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 8px 12px;
@@ -589,26 +611,30 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
   border-top: 1px solid var(--border);
 }
 
-/* ── Modal Overlay ────────────────────────────────────────── */
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.8);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 900;
-  padding: 20px;
-  animation: fadeIn 0.2s ease forwards;
-}
-.modal {
-  width: 100%;
+/* ── Native Detail Modal (<dialog>) ───────────────────────── */
+dialog.modal {
+  margin: auto;
+  width: calc(100% - 32px);
   max-width: 700px;
   max-height: 85vh;
+  background: var(--modal-bg);
+  color: var(--text);
+  border: 1px solid var(--border-h);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
+  overflow: hidden;
+  padding: 0;
+  overscroll-behavior: contain;
+}
+dialog.modal[open] {
   display: flex;
   flex-direction: column;
-  position: relative;
+  animation: fadeIn 0.2s ease forwards;
+}
+dialog.modal::backdrop {
+  background: rgba(5, 7, 14, 0.8);
   overflow: hidden;
+  overscroll-behavior: contain;
 }
 .modal-close {
   position: absolute;
@@ -679,21 +705,25 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
   flex-direction: column;
   gap: 6px;
 }
-.legal-card code,
-.cookie-banner code {
+.legal-card code {
   font-family: ui-monospace, monospace;
   font-size: 11px;
-  background: rgba(11, 13, 23, 0.8);
+  background: #0b0d17;
   border: 1px solid var(--border);
   padding: 1px 5px;
   border-radius: 4px;
   color: var(--accent-blue);
 }
+.inline-link {
+  color: var(--accent-blue);
+  text-decoration: underline;
+}
+.inline-link:hover { opacity: 0.85; }
 
-/* ── Footer & Cookie Banner ───────────────────────────────── */
+/* ── Footer ───────────────────────────────────────────────── */
 .app-footer {
   border-top: 1px solid var(--border);
-  background: rgba(11, 13, 23, 0.75);
+  background: var(--surface-bar);
   padding: 20px 32px;
   font-size: 12px;
   color: var(--text-muted);
@@ -727,34 +757,6 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
 .footer-links a:hover,
 .footer-link-btn:hover { opacity: 0.8; text-decoration: underline; }
 .footer-sep { color: var(--text-dim); }
-
-.cookie-banner {
-  position: fixed;
-  bottom: 20px;
-  right: 20px;
-  left: 20px;
-  max-width: 560px;
-  margin-left: auto;
-  z-index: 300;
-  padding: 14px 18px;
-  background: rgba(22, 25, 43, 0.92);
-  backdrop-filter: blur(12px);
-  border-color: var(--border-h);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
-  animation: fadeIn 0.2s ease forwards;
-}
-.cookie-banner-text {
-  font-size: 12px;
-  color: var(--text-muted);
-  line-height: 1.5;
-}
-.cookie-banner-text strong { color: var(--text); }
-.cookie-banner-text a { color: var(--accent-blue); text-decoration: underline; margin-left: 4px; }
-.cookie-banner-actions { flex-shrink: 0; }
 
 /* ── Keyframes & Scrollbar ────────────────────────────────── */
 @keyframes float {
@@ -824,8 +826,7 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
   .search-bar { padding: 10px 14px; }
   .search-bar input { font-size: 16px; }
 
-  .modal-overlay { padding: 12px; }
-  .modal { max-height: 90dvh; }
+  dialog.modal { width: calc(100% - 24px); max-height: 90dvh; }
   .modal-title { padding: 20px 44px 8px 18px; font-size: 18px; }
   .modal-summary { padding: 0 18px 14px; gap: 10px; }
   .modal-body { padding: 14px 18px; }
@@ -843,15 +844,6 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
   .feature-card { padding: 18px; }
   .legal-grid { grid-template-columns: 1fr; }
   .legal-card { padding: 18px; }
-  .cookie-banner {
-    flex-direction: column;
-    align-items: stretch;
-    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-    left: 12px;
-    right: 12px;
-    gap: 10px;
-  }
-  .cookie-banner-actions { display: flex; justify-content: flex-end; }
 }
 
 /* ── Phase 3: Live Sync, Loading Skeletons, Charts & Paging ── */
@@ -962,7 +954,7 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
 }
 
 .chart-card {
-  background: rgba(11, 13, 23, 0.55);
+  background: #0e111e;
   border: 1px solid var(--border);
   border-radius: 12px;
   padding: 14px 16px;
@@ -994,7 +986,7 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
   overflow-x: auto;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: rgba(11, 13, 23, 0.45);
+  background: #0e111e;
 }
 .modal-mini-table {
   width: 100%;
@@ -1010,7 +1002,7 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
 }
 .modal-mini-table th {
   position: static;
-  background: rgba(22, 25, 43, 0.7);
+  background: #171b2f;
   font-size: 10px;
 }
 .modal-mini-table tr:last-child td { border-bottom: none; }

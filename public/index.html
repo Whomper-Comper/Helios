@@ -22,36 +22,37 @@
             <span class="logo-text">HvN Elo</span>
           </a>
           <nav class="header-nav" aria-label="Primary navigation">
+            <a class="nav-link" href="/" data-route="/">Overview</a>
             <a class="nav-link" href="/players" data-route="/players">Players</a>
             <a class="nav-link" href="/nations" data-route="/nations">Nations</a>
             <a class="nav-link" href="/matches" data-route="/matches">Matches</a>
-            <a class="nav-link" href="/legal" data-route="/legal">Legal</a>
           </nav>
-          <div class="search-pill" id="search-pill" tabindex="0" role="button" aria-label="Search tables">
-            <span class="material-symbols-outlined" style="font-size:16px">search</span>
-            <span>Search</span>
-            <kbd class="search-kbd">Ctrl F</kbd>
-          </div>
+          <button type="button" class="search-pill" id="search-pill" aria-label="Filter visible table rows">
+            <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">search</span>
+            <span>Filter</span>
+            <kbd class="search-kbd">/</kbd>
+          </button>
         </div>
         <div class="top-bar-right">
-          <button class="home-btn" data-route="/" title="Home" aria-label="Home">
-            <span class="material-symbols-outlined">home</span>
+          <button type="button" id="bg-toggle-btn" class="compact-btn bg-toggle-btn" aria-pressed="false" title="Toggle animated background">
+            <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">blur_off</span>
+            <span id="bg-toggle-label">BG: Solid</span>
           </button>
           <div class="inline-input-group">
-            <input type="text" id="profile-input" class="compact-input" placeholder="Track handle" />
-            <button id="profile-save-btn" class="compact-btn" title="Highlight handle">
-              <span class="material-symbols-outlined" style="font-size:16px">person_pin</span>
+            <input type="text" id="profile-input" class="compact-input" placeholder="Track handle" aria-label="Track handle" />
+            <button type="button" id="profile-save-btn" class="compact-btn" title="Highlight handle" aria-label="Highlight handle">
+              <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">person_pin</span>
             </button>
           </div>
         </div>
       </div>
     </header>
 
-    <!-- Search Overlay (Ctrl+F) -->
+    <!-- Quick Filter Overlay (/) -->
     <div id="search-overlay" class="search-overlay hidden">
       <div class="search-bar">
-        <span class="material-symbols-outlined" style="font-size:20px;color:var(--text-muted)">search</span>
-        <input type="text" id="search-input" placeholder="Filter visible players, nations, or matches…" autocomplete="off" />
+        <span class="material-symbols-outlined" style="font-size:20px;color:var(--text-muted)" aria-hidden="true">search</span>
+        <input type="text" id="search-input" placeholder="Filter visible players, nations, or matches…" autocomplete="off" aria-label="Filter visible table rows" />
         <kbd class="search-kbd" style="cursor:pointer" id="search-close">ESC</kbd>
       </div>
     </div>
@@ -179,7 +180,7 @@
             <tbody id="players-tbody"></tbody>
           </table>
           <div class="pagination-bar" id="players-pagination"></div>
-          <p class="table-hint">Double-click any player row to inspect rating trend & match history · Press Ctrl+F to filter visible rows</p>
+          <p class="table-hint">Click any player row to inspect rating trend &amp; match history</p>
         </div>
       </section>
 
@@ -216,7 +217,7 @@
             <tbody id="nations-tbody"></tbody>
           </table>
           <div class="pagination-bar" id="nations-pagination"></div>
-          <p class="table-hint">Double-click any nation row to inspect top roster & rating breakdown</p>
+          <p class="table-hint">Click any nation row to inspect top roster &amp; rating breakdown</p>
         </div>
       </section>
 
@@ -277,15 +278,9 @@
           </article>
 
           <article class="legal-card sleek-card">
-            <h3><span class="material-symbols-outlined" style="color:var(--gold)">cookie</span> Cookies & Local Storage</h3>
+            <h3><span class="material-symbols-outlined" style="color:var(--gold)" aria-hidden="true">cookie</span> Cookies &amp; Local Storage</h3>
             <p>This site does <strong>not</strong> use advertising cookies, cross-site trackers, or third-party analytics.</p>
-            <p>We only use your browser's essential <code>localStorage</code> to remember your local UI preferences:</p>
-            <ul>
-              <li><code>hvn_favorites</code> — Starred players and nations.</li>
-              <li><code>hvn_tracked_handle</code> — Optional handle you choose to highlight.</li>
-              <li><code>hvn_cookie_notice_ack</code> — Whether you dismissed the storage notice.</li>
-            </ul>
-            <button id="clear-storage-btn" class="btn-hero btn-hero-secondary" style="align-self:flex-start;margin-top:8px;">Clear Local Preferences</button>
+            <p>We only use essential browser storage to remember your local preferences (starred favorites, tracked handle, and background display setting). See the <a href="/cookies" data-route="/cookies" class="inline-link">Cookies &amp; Storage</a> page for more details or to reset your preferences.</p>
           </article>
 
           <article class="legal-card sleek-card">
@@ -297,6 +292,36 @@
           <article class="legal-card sleek-card">
             <h3><span class="material-symbols-outlined" style="color:var(--green)">verified_user</span> Fair Use & No Gambling</h3>
             <p>HvN Elo strictly prohibits betting, wagers, odds, staking, or any form of gambling. This site is solely for community match tracking and leaderboard visualization.</p>
+          </article>
+        </div>
+      </section>
+
+      <!-- Cookies & Storage Page -->
+      <section id="panel-cookies" class="tab-panel">
+        <div class="panel-header">
+          <div class="panel-title-area">
+            <h2><span class="material-symbols-outlined panel-icon" style="color:var(--gold)" aria-hidden="true">cookie</span> Cookies &amp; Storage</h2>
+            <div class="panel-meta">How HvN Elo uses essential browser storage</div>
+          </div>
+          <div class="panel-controls">
+            <button type="button" class="btn-hero btn-hero-secondary" data-route="/">Back to Overview</button>
+          </div>
+        </div>
+
+        <div class="legal-grid">
+          <article class="legal-card sleek-card">
+            <h3><span class="material-symbols-outlined" style="color:var(--gold)" aria-hidden="true">cookie</span> No Tracking or Ad Cookies</h3>
+            <p>HvN Elo does <strong>not</strong> use advertising cookies, cross-site trackers, or third-party analytics.</p>
+            <p>Essential browser storage is used strictly on your device to remember your local preferences, such as starred players and nations, your optional tracked handle, and your background display setting.</p>
+            <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:8px;">
+              <button type="button" id="clear-storage-btn" class="btn-hero btn-hero-secondary">Clear Local Preferences</button>
+              <span id="clear-storage-status" class="panel-meta" aria-live="polite"></span>
+            </div>
+          </article>
+
+          <article class="legal-card sleek-card">
+            <h3><span class="material-symbols-outlined" style="color:var(--accent-blue)" aria-hidden="true">gavel</span> Legal &amp; Disclaimer</h3>
+            <p>Looking for the unofficial project disclaimer and public API caching policy? View the full <a href="/legal" data-route="/legal" class="inline-link">Legal &amp; Disclaimer</a> page.</p>
           </article>
         </div>
       </section>
@@ -319,42 +344,29 @@
       <div class="footer-inner">
         <span><strong>HvN Elo</strong> — Unofficial community tracker. Not affiliated with or endorsed by OpenFront.</span>
         <div class="footer-links">
-          <a href="/legal" data-route="/legal">Disclaimer & Legal</a>
+          <a href="/legal" data-route="/legal">Disclaimer &amp; Legal</a>
           <span class="footer-sep">·</span>
-          <button type="button" id="cookie-prefs-btn" class="footer-link-btn">Cookie Notice</button>
+          <a href="/cookies" data-route="/cookies">Cookies &amp; Storage</a>
           <span class="footer-sep">·</span>
           <span id="footer-sync-badge">Live API Sync · Temp Elo (temp-win-v1)</span>
         </div>
       </div>
     </footer>
-
-    <!-- Cookie / Local Storage Notice Banner -->
-    <div id="cookie-banner" class="cookie-banner sleek-card hidden" role="dialog" aria-label="Cookie and storage notice">
-      <div class="cookie-banner-text">
-        <strong>Essential Storage Only:</strong> HvN Elo uses browser <code>localStorage</code> for favorites and UI settings—no tracking or ad cookies.
-        <a href="/legal" data-route="/legal">Learn more</a>
-      </div>
-      <div class="cookie-banner-actions">
-        <button type="button" id="cookie-accept-btn" class="btn-hero btn-hero-primary" style="padding:6px 14px;font-size:12px;">Got it</button>
-      </div>
-    </div>
   </div>
 
   <!-- Detail Modal -->
-  <div id="detail-modal-overlay" class="modal-overlay hidden">
-    <div class="modal sleek-card">
-      <button id="modal-close" class="modal-close" aria-label="Close">✕</button>
-      <h3 id="modal-title" class="modal-title">Details</h3>
-      <div id="modal-summary" class="modal-summary"></div>
-      <div id="modal-body" class="modal-body"></div>
-      <div class="modal-footer">
-        <div class="modal-actions-row">
-          <span>HvN Elo · Unofficial tracker · Press ESC to close</span>
-          <button type="button" id="modal-copy-link" class="page-btn">Copy Share Link</button>
-        </div>
+  <dialog id="detail-modal" class="modal sleek-card" aria-labelledby="modal-title" closedby="any">
+    <button type="button" id="modal-close" class="modal-close" aria-label="Close">✕</button>
+    <h1 id="modal-title" class="modal-title">Details</h1>
+    <div id="modal-summary" class="modal-summary"></div>
+    <div id="modal-body" class="modal-body"></div>
+    <div class="modal-footer">
+      <div class="modal-actions-row">
+        <span>HvN Elo · Unofficial tracker · Press ESC to close</span>
+        <button type="button" id="modal-copy-link" class="page-btn">Copy Share Link</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="/js/ambient-shader.js"></script>

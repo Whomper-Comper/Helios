@@ -550,7 +550,7 @@
   }
 
   // ── Detail Modal, Charts & Deep Links ───────────────────────────
-  const modalOverlay = document.getElementById('detail-modal-overlay');
+  const detailDialog = document.getElementById('detail-modal');
   const modalTitle = document.getElementById('modal-title');
   const modalSummary = document.getElementById('modal-summary');
   const modalBody = document.getElementById('modal-body');
@@ -703,8 +703,9 @@
         <div class="skeleton-bar" style="height:180px;width:100%"></div>
       </div>
     `;
-    modalOverlay.classList.remove('hidden');
-    document.body.style.overflow = 'hidden';
+    if (!detailDialog.open) {
+      detailDialog.showModal();
+    }
 
     try {
       if (type === 'player') {
@@ -853,18 +854,43 @@
   }
 
   function closeModal(updateUrl = true) {
-    if (!state.modal.open) return;
+    if (!state.modal.open && !detailDialog.open) return;
     modalReqId++;
     destroyModalChart();
     const returnPath = state.modal.returnPath || '/players';
     state.modal.open = false;
     state.modal.type = null;
     state.modal.id = null;
-    modalOverlay.classList.add('hidden');
-    document.body.style.overflow = '';
+    if (detailDialog.open) {
+      detailDialog.close();
+    }
     if (updateUrl && /^\/(players|nations)\/[^/]+/.test(window.location.pathname)) {
       window.navigateTo(returnPath, true);
     }
+  }
+
+  detailDialog.addEventListener('close', () => {
+    detailDialog.returnValue = '';
+    if (state.modal.open) {
+      closeModal(true);
+    }
+  });
+
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const outsideDialog = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    detailDialog.addEventListener('pointerdown', e => {
+      pressedOutside = outsideDialog(e, detailDialog);
+    });
+    detailDialog.addEventListener('pointerup', e => {
+      if (pressedOutside && outsideDialog(e, detailDialog)) {
+        closeModal(true);
+      }
+      pressedOutside = false;
+    });
   }
 
   if (modalCopyBtn) {
@@ -896,7 +922,8 @@
     '/players': { panel: 'players', title: 'Player Leaderboard — HvN Elo' },
     '/nations': { panel: 'nations', title: 'Nation Standings — HvN Elo' },
     '/matches': { panel: 'matches', title: 'Recent Matches — HvN Elo' },
-    '/legal': { panel: 'legal', title: 'Legal & Disclaimer — HvN Elo' }
+    '/legal': { panel: 'legal', title: 'Legal & Disclaimer — HvN Elo' },
+    '/cookies': { panel: 'cookies', title: 'Cookies & Storage — HvN Elo' }
   };
 
   function normalizePath(path) {
@@ -906,7 +933,10 @@
 
   function updateActiveNav(path) {
     document.querySelectorAll('.header-nav .nav-link').forEach(link => {
-      link.classList.toggle('active', link.dataset.route === path);
+      const isCurrent = link.dataset.route === path;
+      link.classList.toggle('active', isCurrent);
+      if (isCurrent) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
     });
   }
 
@@ -1012,29 +1042,14 @@
     if (state.nations.loaded) renderNations();
   });
 
-  document.addEventListener('dblclick', e => {
+  document.addEventListener('click', e => {
+    if (e.target.closest('.fav-btn, a, button')) return;
     const tr = e.target.closest('tbody tr[data-id]');
     if (!tr) return;
     openModal(tr.dataset.type, tr.dataset.id, true);
   });
 
-  const isTouchDevice = window.matchMedia('(pointer: coarse)').matches;
-  if (isTouchDevice) {
-    document.addEventListener('click', e => {
-      if (e.target.closest('.fav-btn')) return;
-      const tr = e.target.closest('tbody tr[data-id]');
-      if (!tr) return;
-      openModal(tr.dataset.type, tr.dataset.id, true);
-    });
-    document.querySelectorAll('.table-hint').forEach(el => {
-      el.textContent = el.textContent
-        .replace('Double-click', 'Tap')
-        .replace(' · Press Ctrl+F to filter visible rows', ' · Swipe table horizontally');
-    });
-  }
-
   document.getElementById('modal-close').addEventListener('click', () => closeModal(true));
-  modalOverlay.addEventListener('click', e => { if (e.target === modalOverlay) closeModal(true); });
 
   // Tracked handle input
   const profileInput = document.getElementById('profile-input');
@@ -1085,7 +1100,7 @@
     });
   });
 
-  // ── Ctrl+F Search Overlay + Live Row Dim/Highlight ──────────────
+  // ── Quick Filter Overlay (/) + Live Row Dim/Highlight ───────────
   const overlay = document.getElementById('search-overlay');
   const input = document.getElementById('search-input');
 
@@ -1101,8 +1116,15 @@
   overlay.addEventListener('click', e => { if (e.target === overlay) closeSearch(); });
 
   document.addEventListener('keydown', e => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); openSearch(); }
-    if (e.key === 'Escape') { closeSearch(); closeModal(true); }
+    const tag = (e.target && e.target.tagName) || '';
+    const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable && !detailDialog.open) {
+      e.preventDefault();
+      openSearch();
+    }
+    if (e.key === 'Escape') {
+      closeSearch();
+    }
   });
 
   input.addEventListener('input', e => {
@@ -1121,36 +1143,54 @@
     if (first) first.scrollIntoView({ behavior: 'smooth', block: 'center' });
   });
 
-  // ── Cookie / Local Storage Notice ───────────────────────────────
-  const cookieBanner = document.getElementById('cookie-banner');
-  const cookieAcceptBtn = document.getElementById('cookie-accept-btn');
-  const cookiePrefsBtn = document.getElementById('cookie-prefs-btn');
-  const clearStorageBtn = document.getElementById('clear-storage-btn');
+  // ── Background FX Toggle & Local Storage Preferences ────────────
+  const bgToggleBtn = document.getElementById('bg-toggle-btn');
+  const bgToggleLabel = document.getElementById('bg-toggle-label');
+  const bgToggleIcon = bgToggleBtn ? bgToggleBtn.querySelector('.material-symbols-outlined') : null;
 
-  if (!localStorage.getItem('hvn_cookie_notice_ack')) {
-    cookieBanner.classList.remove('hidden');
+  function syncBgToggleUi(enabled) {
+    if (!bgToggleBtn) return;
+    bgToggleBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    if (bgToggleLabel) bgToggleLabel.textContent = enabled ? 'BG: Shader' : 'BG: Solid';
+    if (bgToggleIcon) bgToggleIcon.textContent = enabled ? 'blur_on' : 'blur_off';
   }
 
-  cookieAcceptBtn.addEventListener('click', () => {
-    localStorage.setItem('hvn_cookie_notice_ack', '1');
-    cookieBanner.classList.add('hidden');
-  });
+  let bgFxEnabled = localStorage.getItem('hvn_bg_fx') === 'on';
+  syncBgToggleUi(bgFxEnabled);
 
-  cookiePrefsBtn.addEventListener('click', () => {
-    cookieBanner.classList.remove('hidden');
-  });
+  if (bgToggleBtn) {
+    bgToggleBtn.addEventListener('click', () => {
+      bgFxEnabled = !bgFxEnabled;
+      localStorage.setItem('hvn_bg_fx', bgFxEnabled ? 'on' : 'off');
+      syncBgToggleUi(bgFxEnabled);
+      if (typeof window.setAmbientBgEnabled === 'function') {
+        window.setAmbientBgEnabled(bgFxEnabled);
+      }
+    });
+  }
+
+  const clearStorageBtn = document.getElementById('clear-storage-btn');
+  const clearStorageStatus = document.getElementById('clear-storage-status');
 
   if (clearStorageBtn) {
     clearStorageBtn.addEventListener('click', () => {
       localStorage.removeItem('hvn_favorites');
       localStorage.removeItem('hvn_tracked_handle');
-      localStorage.removeItem('hvn_cookie_notice_ack');
+      localStorage.removeItem('hvn_bg_fx');
       favorites.clear();
       trackedHandle = '';
       profileInput.value = '';
+      bgFxEnabled = false;
+      syncBgToggleUi(false);
+      if (typeof window.setAmbientBgEnabled === 'function') {
+        window.setAmbientBgEnabled(false);
+      }
       if (state.players.loaded) renderPlayers();
       if (state.nations.loaded) renderNations();
-      cookieBanner.classList.remove('hidden');
+      if (clearStorageStatus) {
+        clearStorageStatus.textContent = 'Local preferences cleared.';
+        setTimeout(() => { clearStorageStatus.textContent = ''; }, 2500);
+      }
     });
   }
 

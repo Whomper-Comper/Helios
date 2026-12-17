@@ -111,6 +111,7 @@
 
   const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   let rafId = null;
+  let enabled = localStorage.getItem('hvn_bg_fx') === 'on';
 
   function drawFrame(ms) {
     gl.uniform2f(resLoc, canvas.width, canvas.height);
@@ -119,6 +120,10 @@
   }
 
   function render(ms) {
+    if (!enabled) {
+      rafId = null;
+      return;
+    }
     drawFrame(ms);
     if (!prefersReducedMotion && !document.hidden) {
       rafId = requestAnimationFrame(render);
@@ -127,15 +132,33 @@
     }
   }
 
+  function applyEnabledState() {
+    canvas.style.display = enabled ? '' : 'none';
+    if (!enabled) {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      return;
+    }
+    resize();
+    if (prefersReducedMotion) {
+      drawFrame(0);
+    } else if (!document.hidden && rafId === null) {
+      rafId = requestAnimationFrame(render);
+    }
+  }
+
+  window.setAmbientBgEnabled = function setAmbientBgEnabled(next) {
+    enabled = Boolean(next);
+    applyEnabledState();
+  };
+
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && !prefersReducedMotion && rafId === null) {
+    if (enabled && !document.hidden && !prefersReducedMotion && rafId === null) {
       rafId = requestAnimationFrame(render);
     }
   });
 
-  if (prefersReducedMotion) {
-    drawFrame(0);
-  } else {
-    rafId = requestAnimationFrame(render);
-  }
+  applyEnabledState();
 })();
