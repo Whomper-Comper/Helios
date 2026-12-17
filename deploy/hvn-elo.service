@@ -1,0 +1,26 @@
+[Unit]
+Description=HvN Elo — Unofficial Human vs Nation Tracker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hvn-elo
+Group=hvn-elo
+WorkingDirectory=/opt/hvn-elo
+Environment=HOST=0.0.0.0
+Environment=PORT=80
+Environment=PUBLIC_DIR=/opt/hvn-elo/public
+ExecStart=/opt/hvn-elo/bin/hvn-elo
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/hvn-elo
+
+[Install]
+WantedBy=multi-user.target
