@@ -480,7 +480,7 @@
   window.triggerGeminifyBg = runGeminifyBackground;
 
   const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const bgFxEnabled = localStorage.getItem('hvn_bg_fx') === 'on';
+  const bgFxEnabled = localStorage.getItem('hvn_bg_fx') !== 'off';
   const forceTrigger = new URLSearchParams(window.location.search).get('geminify') === '1';
 
   if (!prefersReducedMotion && (forceTrigger || (bgFxEnabled && Math.random() < TRIGGER_CHANCE))) {

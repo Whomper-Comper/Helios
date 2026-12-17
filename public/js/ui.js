@@ -25,6 +25,19 @@
       total: 0,
       offset: 0,
       limit: PAGE_SIZE,
+      sort: 'rating',
+      dir: 'desc',
+      lastSyncAt: null,
+      eloVersion: 'temp-win-v1',
+      loading: false,
+      loaded: false,
+      error: null
+    },
+    clans: {
+      items: [],
+      total: 0,
+      offset: 0,
+      limit: PAGE_SIZE,
       sort: 'avgRating',
       dir: 'desc',
       lastSyncAt: null,
@@ -256,13 +269,15 @@
 
     const cardPlayers = document.getElementById('card-players-meta');
     const cardNations = document.getElementById('card-nations-meta');
+    const cardClans = document.getElementById('card-clans-meta');
     const cardMatches = document.getElementById('card-matches-meta');
     const cardSync = document.getElementById('card-sync-meta');
     const footerBadge = document.getElementById('footer-sync-badge');
     const syncedRel = formatRelativeTime(h.last_sync_at);
 
     if (cardPlayers) cardPlayers.textContent = `${formatInt(h.tracked_players)} ranked players`;
-    if (cardNations) cardNations.textContent = `${formatInt(h.tracked_nations)} active nations/clans`;
+    if (cardNations) cardNations.textContent = 'AI Nations by difficulty tier';
+    if (cardClans) cardClans.textContent = `${formatInt(h.tracked_nations)} active clans`;
     if (cardMatches) cardMatches.textContent = `${formatInt(h.tracked_matches)} indexed HvN matches`;
     if (cardSync) {
       cardSync.textContent = isBackfill
@@ -379,7 +394,7 @@
     }
   }
 
-  // ── Nations Table ───────────────────────────────────────────────
+  // ── Nations Table (AI Nations) ──────────────────────────────────
   function renderNations() {
     const tbody = document.getElementById('nations-tbody');
     const meta = document.getElementById('nations-meta');
@@ -387,16 +402,16 @@
 
     if (meta && nState.loaded) {
       const syncText = nState.lastSyncAt ? `Last synced: ${formatRelativeTime(nState.lastSyncAt)}` : 'Syncing…';
-      meta.textContent = `${formatInt(nState.total)} active nations · ${syncText} · ${nState.eloVersion}`;
+      meta.textContent = `${formatInt(nState.total)} AI nation tiers · ${syncText} · ${nState.eloVersion}`;
     }
 
     if (nState.loading && !nState.items.length) {
-      renderSkeletonRows(tbody, 8, 10);
+      renderSkeletonRows(tbody, 7, 5);
       return;
     }
 
     if (!nState.items.length) {
-      tbody.innerHTML = '<tr class="table-status-row"><td colspan="8">No active nations indexed yet.</td></tr>';
+      tbody.innerHTML = '<tr class="table-status-row"><td colspan="7">No AI nation match data indexed yet.</td></tr>';
       renderPagination('nations-pagination', nState, offset => {
         nState.offset = offset;
         loadNations();
@@ -404,22 +419,17 @@
       return;
     }
 
-    tbody.innerHTML = nState.items.map((n, idx) => {
-      const favKey = `n:${n.tag}`;
-      const isFav = favorites.has(favKey) || favorites.has(n.tag);
-      return `
-        <tr class="animated-row ${isFav ? 'is-favorited' : ''}" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="nation" data-id="${escapeHtml(n.tag)}">
-          <td class="td-center"><button class="fav-btn ${isFav ? 'favorited' : ''}" data-fav="${escapeHtml(favKey)}" title="Favorite">★</button></td>
-          <td class="td-center">#${n.rank.toLocaleString()}</td>
-          <td class="td-left"><strong>${escapeHtml(n.name)}</strong> <span class="badge">${escapeHtml(n.tag)}</span></td>
-          <td class="td-right col-divider">${formatRating(n.avgRating)}</td>
-          <td class="td-right col-divider">${formatDelta(n.delta)}</td>
-          <td class="td-right col-divider">${formatInt(n.activePlayers)}</td>
-          <td class="td-right col-divider">${n.wins}-${n.losses}</td>
-          <td class="td-right col-divider">${Number(n.winRate || 0).toFixed(1)}%</td>
-        </tr>
-      `;
-    }).join('');
+    tbody.innerHTML = nState.items.map((n, idx) => `
+      <tr class="animated-row" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="nation" data-id="${escapeHtml(n.tag)}">
+        <td class="td-center">#${n.rank.toLocaleString()}</td>
+        <td class="td-left"><strong>${escapeHtml(n.name)}</strong> <span class="badge">${escapeHtml(n.tag)}</span></td>
+        <td class="td-right col-divider">${formatRating(n.rating)}</td>
+        <td class="td-right col-divider">${formatInt(n.matches)}</td>
+        <td class="td-right col-divider">${n.wins}-${n.losses}</td>
+        <td class="td-right col-divider">${Number(n.winRate || 0).toFixed(1)}%</td>
+        <td class="td-right col-divider">${formatDuration(n.avgDurationSecs)}</td>
+      </tr>
+    `).join('');
 
     renderPagination('nations-pagination', nState, offset => {
       nState.offset = offset;
@@ -465,6 +475,92 @@
     }
   }
 
+  // ── Clans Table ─────────────────────────────────────────────────
+  function renderClans() {
+    const tbody = document.getElementById('clans-tbody');
+    const meta = document.getElementById('clans-meta');
+    const cState = state.clans;
+
+    if (meta && cState.loaded) {
+      const syncText = cState.lastSyncAt ? `Last synced: ${formatRelativeTime(cState.lastSyncAt)}` : 'Syncing…';
+      meta.textContent = `${formatInt(cState.total)} active clans · ${syncText} · ${cState.eloVersion}`;
+    }
+
+    if (cState.loading && !cState.items.length) {
+      renderSkeletonRows(tbody, 8, 10);
+      return;
+    }
+
+    if (!cState.items.length) {
+      tbody.innerHTML = '<tr class="table-status-row"><td colspan="8">No active clans indexed yet.</td></tr>';
+      renderPagination('clans-pagination', cState, offset => {
+        cState.offset = offset;
+        loadClans();
+      });
+      return;
+    }
+
+    tbody.innerHTML = cState.items.map((c, idx) => {
+      const favKey = `n:${c.tag}`;
+      const isFav = favorites.has(favKey) || favorites.has(c.tag);
+      return `
+        <tr class="animated-row ${isFav ? 'is-favorited' : ''}" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="clan" data-id="${escapeHtml(c.tag)}">
+          <td class="td-center"><button class="fav-btn ${isFav ? 'favorited' : ''}" data-fav="${escapeHtml(favKey)}" title="Favorite">★</button></td>
+          <td class="td-center">#${c.rank.toLocaleString()}</td>
+          <td class="td-left"><strong>${escapeHtml(c.name)}</strong> <span class="badge">${escapeHtml(c.tag)}</span></td>
+          <td class="td-right col-divider">${formatRating(c.avgRating)}</td>
+          <td class="td-right col-divider">${formatDelta(c.delta)}</td>
+          <td class="td-right col-divider">${formatInt(c.activePlayers)}</td>
+          <td class="td-right col-divider">${c.wins}-${c.losses}</td>
+          <td class="td-right col-divider">${Number(c.winRate || 0).toFixed(1)}%</td>
+        </tr>
+      `;
+    }).join('');
+
+    renderPagination('clans-pagination', cState, offset => {
+      cState.offset = offset;
+      loadClans();
+    });
+  }
+
+  let clansReqId = 0;
+  async function loadClans() {
+    const reqId = ++clansReqId;
+    const cState = state.clans;
+    cState.loading = true;
+    cState.error = null;
+    setStatusError('clans-status', null);
+    setRefreshSpinning('clans', true);
+    if (!cState.items.length) renderClans();
+
+    const params = new URLSearchParams({
+      sort: cState.sort,
+      dir: cState.dir,
+      limit: String(cState.limit),
+      offset: String(cState.offset)
+    });
+
+    try {
+      const data = await fetchJson(`/api/clans?${params.toString()}`);
+      if (reqId !== clansReqId) return;
+      cState.items = data.items || [];
+      cState.total = data.total || 0;
+      cState.lastSyncAt = data.lastSyncAt || null;
+      cState.eloVersion = data.eloVersion || 'temp-win-v1';
+      cState.loaded = true;
+    } catch (err) {
+      if (reqId !== clansReqId) return;
+      cState.error = err.message || 'Failed to load clans.';
+      setStatusError('clans-status', `Could not load clan standings: ${cState.error}`, loadClans);
+    } finally {
+      if (reqId === clansReqId) {
+        cState.loading = false;
+        setRefreshSpinning('clans', false);
+        renderClans();
+      }
+    }
+  }
+
   // ── Matches Table ───────────────────────────────────────────────
   function renderMatches() {
     const tbody = document.getElementById('matches-tbody');
@@ -502,7 +598,7 @@
           <td class="td-left col-divider">${escapeHtml(m.runnerUp)}</td>
           <td class="td-right col-divider">${formatDuration(m.durationSecs)}</td>
           <td class="td-right col-divider">${escapeHtml(m.ratingSwing || '—')}</td>
-          <td class="td-right col-divider" title="${escapeHtml(m.endedAt)}">${formatRelativeTime(m.endedAt)}</td>
+          <td class="td-right col-divider" title="${escapeHtml(m.endedAt)}" data-rel-iso="${escapeHtml(m.endedAt)}">${formatRelativeTime(m.endedAt)}</td>
         </tr>
       `;
     }).join('');
@@ -688,14 +784,19 @@
     state.modal.open = true;
     state.modal.type = type;
     state.modal.id = normalizedId;
-    state.modal.returnPath = type === 'nation' ? '/nations' : '/players';
+    state.modal.returnPath = type === 'nation' ? '/nations' : type === 'clan' ? '/clans' : '/players';
 
-    const targetPath = `/${type === 'nation' ? 'nations' : 'players'}/${encodeURIComponent(normalizedId)}`;
+    const segment = type === 'nation' ? 'nations' : type === 'clan' ? 'clans' : 'players';
+    const targetPath = `/${segment}/${encodeURIComponent(normalizedId)}`;
     if (pushUrl && window.location.pathname !== targetPath) {
       window.history.pushState({ path: targetPath }, '', targetPath);
     }
 
-    modalTitle.textContent = type === 'nation' ? `Loading Nation [${normalizedId}]…` : 'Loading Player Profile…';
+    modalTitle.textContent = type === 'nation'
+      ? `Loading AI Nation [${normalizedId}]…`
+      : type === 'clan'
+        ? `Loading Clan [${normalizedId}]…`
+        : 'Loading Player Profile…';
     modalSummary.innerHTML = '<div class="skeleton-bar" style="width:260px"></div>';
     modalBody.innerHTML = `
       <div class="chart-card">
@@ -773,15 +874,61 @@
         const detail = await fetchJson(`/api/nations/${encodeURIComponent(normalizedId)}`);
         if (reqId !== modalReqId) return;
         const n = detail.nation;
-        const roster = detail.topRoster || [];
-        document.title = `${n.name} [${n.tag}] — Nation — HvN Elo`;
-        modalTitle.textContent = `${n.name} [${n.tag}]`;
+        const recent = detail.recentMatches || [];
+        document.title = `${n.name} — Nation — HvN Elo`;
+        modalTitle.textContent = `${n.name}`;
         modalSummary.innerHTML = `
           <span>Rank: <strong>#${n.rank.toLocaleString()}</strong></span>
-          <span>Avg Rating: <strong>${formatRating(n.avgRating)}</strong></span>
-          <span>Players: <strong>${formatInt(n.activePlayers)}</strong></span>
+          <span>Benchmark: <strong>${formatRating(n.rating)}</strong></span>
+          <span>Matches: <strong>${formatInt(n.matches)}</strong></span>
           <span>Record: <strong>${n.wins}W-${n.losses}L (${Number(n.winRate || 0).toFixed(1)}%)</strong></span>
-          <span>Delta: ${formatDelta(n.delta)}</span>
+          <span>Avg Duration: <strong>${formatDuration(n.avgDurationSecs)}</strong></span>
+        `;
+
+        const matchesHtml = recent.length
+          ? `
+            <div class="modal-section-title">Recent Matches (${recent.length})</div>
+            <div class="modal-mini-table-wrap">
+              <table class="modal-mini-table">
+                <thead>
+                  <tr>
+                    <th class="th-left">Map</th>
+                    <th class="th-center">Mode</th>
+                    <th class="th-center">Result</th>
+                    <th class="th-right">Duration</th>
+                    <th class="th-right">Ended</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${recent.map(m => `
+                    <tr>
+                      <td class="td-left"><strong>${escapeHtml(m.map)}</strong></td>
+                      <td class="td-center">${escapeHtml(m.mode)}</td>
+                      <td class="td-center ${!m.humansWon ? 'val-pos' : 'val-neg'}">${!m.humansWon ? 'NATIONS WIN' : 'HUMANS WIN'}</td>
+                      <td class="td-right">${formatDuration(m.durationSecs)}</td>
+                      <td class="td-right" title="${escapeHtml(m.endedAt)}" data-rel-iso="${escapeHtml(m.endedAt)}">${formatRelativeTime(m.endedAt)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `
+          : '<div class="status-bar info">No recent matches recorded for this AI nation tier yet.</div>';
+
+        modalBody.innerHTML = matchesHtml;
+      } else if (type === 'clan') {
+        const detail = await fetchJson(`/api/clans/${encodeURIComponent(normalizedId)}`);
+        if (reqId !== modalReqId) return;
+        const c = detail.clan;
+        const roster = detail.topRoster || [];
+        document.title = `${c.name} [${c.tag}] — Clan — HvN Elo`;
+        modalTitle.textContent = `${c.name} [${c.tag}]`;
+        modalSummary.innerHTML = `
+          <span>Rank: <strong>#${c.rank.toLocaleString()}</strong></span>
+          <span>Avg Rating: <strong>${formatRating(c.avgRating)}</strong></span>
+          <span>Players: <strong>${formatInt(c.activePlayers)}</strong></span>
+          <span>Record: <strong>${c.wins}W-${c.losses}L (${Number(c.winRate || 0).toFixed(1)}%)</strong></span>
+          <span>Delta: ${formatDelta(c.delta)}</span>
         `;
 
         const rosterHtml = roster.length
@@ -814,7 +961,7 @@
               </table>
             </div>
           `
-          : '<div class="status-bar info">No active roster members recorded for this nation.</div>';
+          : '<div class="status-bar info">No active roster members recorded for this clan.</div>';
 
         modalBody.innerHTML = `
           <div class="chart-card">
@@ -864,7 +1011,7 @@
     if (detailDialog.open) {
       detailDialog.close();
     }
-    if (updateUrl && /^\/(players|nations)\/[^/]+/.test(window.location.pathname)) {
+    if (updateUrl && /^\/(players|nations|clans)\/[^/]+/.test(window.location.pathname)) {
       window.navigateTo(returnPath, true);
     }
   }
@@ -921,6 +1068,7 @@
     '/': { panel: 'home', title: 'HvN Elo — Unofficial Human vs Nation Tracker' },
     '/players': { panel: 'players', title: 'Player Leaderboard — HvN Elo' },
     '/nations': { panel: 'nations', title: 'Nation Standings — HvN Elo' },
+    '/clans': { panel: 'clans', title: 'Clan Standings — HvN Elo' },
     '/matches': { panel: 'matches', title: 'Recent Matches — HvN Elo' },
     '/legal': { panel: 'legal', title: 'Legal & Disclaimer — HvN Elo' },
     '/cookies': { panel: 'cookies', title: 'Cookies & Storage — HvN Elo' }
@@ -950,6 +1098,7 @@
     const normalized = normalizePath(path);
     const playerMatch = normalized.match(/^\/players\/([^/]+)$/);
     const nationMatch = normalized.match(/^\/nations\/([^/]+)$/);
+    const clanMatch = normalized.match(/^\/clans\/([^/]+)$/);
 
     if (playerMatch) {
       activatePanel('players');
@@ -969,6 +1118,15 @@
       return;
     }
 
+    if (clanMatch) {
+      activatePanel('clans');
+      updateActiveNav('/clans');
+      if (!state.clans.loaded) loadClans();
+      openModal('clan', decodeURIComponent(clanMatch[1]), false);
+      clearSearch();
+      return;
+    }
+
     closeModal(false);
     const route = ROUTES[normalized];
     if (route) {
@@ -977,6 +1135,7 @@
       updateActiveNav(normalized);
       if (route.panel === 'players' && !state.players.loaded) loadPlayers();
       if (route.panel === 'nations' && !state.nations.loaded) loadNations();
+      if (route.panel === 'clans' && !state.clans.loaded) loadClans();
       if (route.panel === 'matches' && !state.matches.loaded) loadMatches();
     } else {
       activatePanel('not-found');
@@ -1027,6 +1186,7 @@
       th.classList.add(target.dir === 'asc' ? 'sorted-asc' : 'sorted-desc');
       if (table === 'players') loadPlayers();
       if (table === 'nations') loadNations();
+      if (table === 'clans') loadClans();
     });
   });
 
@@ -1039,7 +1199,7 @@
     else favorites.add(id);
     saveFavorites();
     if (state.players.loaded) renderPlayers();
-    if (state.nations.loaded) renderNations();
+    if (state.clans.loaded) renderClans();
   });
 
   document.addEventListener('click', e => {
@@ -1091,10 +1251,12 @@
       loadHealth();
       if (target === 'players') loadPlayers();
       else if (target === 'nations') loadNations();
+      else if (target === 'clans') loadClans();
       else if (target === 'matches') loadMatches();
       else {
         loadPlayers();
         loadNations();
+        loadClans();
         loadMatches();
       }
     });
@@ -1155,7 +1317,7 @@
     if (bgToggleIcon) bgToggleIcon.textContent = enabled ? 'blur_on' : 'blur_off';
   }
 
-  let bgFxEnabled = localStorage.getItem('hvn_bg_fx') === 'on';
+  let bgFxEnabled = localStorage.getItem('hvn_bg_fx') !== 'off';
   syncBgToggleUi(bgFxEnabled);
 
   if (bgToggleBtn) {
@@ -1180,10 +1342,10 @@
       favorites.clear();
       trackedHandle = '';
       profileInput.value = '';
-      bgFxEnabled = false;
-      syncBgToggleUi(false);
+      bgFxEnabled = true;
+      syncBgToggleUi(true);
       if (typeof window.setAmbientBgEnabled === 'function') {
-        window.setAmbientBgEnabled(false);
+        window.setAmbientBgEnabled(true);
       }
       if (state.players.loaded) renderPlayers();
       if (state.nations.loaded) renderNations();
@@ -1194,8 +1356,48 @@
     });
   }
 
+  // ── Live 1s Relative-Time Ticker ─────────────────────────────────
+  function tickLiveRelativeTimes() {
+    if (state.health) renderHealth();
+
+    if (state.players.loaded) {
+      const meta = document.getElementById('players-meta');
+      if (meta) {
+        const syncText = state.players.lastSyncAt ? `Last synced: ${formatRelativeTime(state.players.lastSyncAt)}` : 'Syncing…';
+        meta.textContent = `${formatInt(state.players.total)} players · ${syncText} · ${state.players.eloVersion}`;
+      }
+    }
+    if (state.nations.loaded) {
+      const meta = document.getElementById('nations-meta');
+      if (meta) {
+        const syncText = state.nations.lastSyncAt ? `Last synced: ${formatRelativeTime(state.nations.lastSyncAt)}` : 'Syncing…';
+        meta.textContent = `${formatInt(state.nations.total)} AI nation tiers · ${syncText} · ${state.nations.eloVersion}`;
+      }
+    }
+    if (state.clans.loaded) {
+      const meta = document.getElementById('clans-meta');
+      if (meta) {
+        const syncText = state.clans.lastSyncAt ? `Last synced: ${formatRelativeTime(state.clans.lastSyncAt)}` : 'Syncing…';
+        meta.textContent = `${formatInt(state.clans.total)} active clans · ${syncText} · ${state.clans.eloVersion}`;
+      }
+    }
+    if (state.matches.loaded) {
+      const meta = document.getElementById('matches-meta');
+      if (meta) {
+        const syncText = state.matches.lastSyncAt ? `Last synced: ${formatRelativeTime(state.matches.lastSyncAt)}` : 'Syncing…';
+        meta.textContent = `${formatInt(state.matches.total)} matches · ${syncText} · ${state.matches.eloVersion}`;
+      }
+    }
+
+    document.querySelectorAll('[data-rel-iso]').forEach(el => {
+      const iso = el.getAttribute('data-rel-iso');
+      if (iso) el.textContent = formatRelativeTime(iso);
+    });
+  }
+
   // ── Initial Boot & Periodic Health Refresh ──────────────────────
   loadHealth();
   renderRoute(window.location.pathname);
-  setInterval(loadHealth, 30000);
+  setInterval(loadHealth, 15000);
+  setInterval(tickLiveRelativeTimes, 1000);
 })();

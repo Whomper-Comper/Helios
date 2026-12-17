@@ -1,0 +1,76 @@
+name: Auto Deploy to Site
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Pack source archive
+        run: |
+          tar -czf /tmp/hvn-elo-src.tar.gz \
+            --exclude=target \
+            --exclude=.git \
+            --exclude=data \
+            .
+
+      - name: Configure SSH key
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "Missing DEPLOY_SSH_KEY repository secret." >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: Upload and run update.sh on VM
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          HOST="${DEPLOY_HOST:?Missing DEPLOY_HOST secret}"
+          USER="${DEPLOY_USER:-opc}"
+          PORT="${DEPLOY_PORT:-22}"
+          DEPLOY_DIR="/home/${USER}/hvn-elo"
+
+          scp -i ~/.ssh/deploy_key -P "$PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o BatchMode=yes \
+            -o ConnectTimeout=30 \
+            /tmp/hvn-elo-src.tar.gz "${USER}@${HOST}:/tmp/hvn-elo-src.tar.gz"
+
+          ssh -i ~/.ssh/deploy_key -p "$PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o BatchMode=yes \
+            -o ConnectTimeout=30 \
+            "${USER}@${HOST}" "bash -s -- '$DEPLOY_DIR'" <<'EOF'
+          set -euo pipefail
+          DEPLOY_DIR="$1"
+          mkdir -p "$DEPLOY_DIR"
+          tar -xzf /tmp/hvn-elo-src.tar.gz -C "$DEPLOY_DIR"
+          rm -f /tmp/hvn-elo-src.tar.gz
+          sed -i 's/\r$//' "$DEPLOY_DIR/deploy/"*.sh "$DEPLOY_DIR/deploy/hvn-elo.service"
+          sudo bash "$DEPLOY_DIR/deploy/update.sh" "$DEPLOY_DIR"
+          EOF
+
+      - name: Verify live healthcheck
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          curl -fsS "http://${DEPLOY_HOST}/api/health"
+          echo ""

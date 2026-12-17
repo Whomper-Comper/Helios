@@ -25,6 +25,7 @@
             <a class="nav-link" href="/" data-route="/">Overview</a>
             <a class="nav-link" href="/players" data-route="/players">Players</a>
             <a class="nav-link" href="/nations" data-route="/nations">Nations</a>
+            <a class="nav-link" href="/clans" data-route="/clans">Clans</a>
             <a class="nav-link" href="/matches" data-route="/matches">Matches</a>
           </nav>
           <button type="button" class="search-pill" id="search-pill" aria-label="Filter visible table rows">
@@ -34,9 +35,9 @@
           </button>
         </div>
         <div class="top-bar-right">
-          <button type="button" id="bg-toggle-btn" class="compact-btn bg-toggle-btn" aria-pressed="false" title="Toggle animated background">
-            <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">blur_off</span>
-            <span id="bg-toggle-label">BG: Solid</span>
+          <button type="button" id="bg-toggle-btn" class="compact-btn bg-toggle-btn" aria-pressed="true" title="Toggle solid or animated background">
+            <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">blur_on</span>
+            <span id="bg-toggle-label">BG: Shader</span>
           </button>
           <div class="inline-input-group">
             <input type="text" id="profile-input" class="compact-input" placeholder="Track handle" aria-label="Track handle" />
@@ -73,15 +74,16 @@
             <div class="live-stats-strip" id="live-stats-strip">
               <span class="live-stat-pill">Matches: <strong id="stat-matches">—</strong></span>
               <span class="live-stat-pill">Players: <strong id="stat-players">—</strong></span>
-              <span class="live-stat-pill">Nations: <strong id="stat-nations">—</strong></span>
+              <span class="live-stat-pill">Clans: <strong id="stat-nations">—</strong></span>
               <span class="live-stat-pill">Formula: <strong id="stat-elo">temp-win-v1</strong></span>
             </div>
             <div class="hero-disclaimer">
               <strong>Unofficial Community Site:</strong> HvN Elo is an independent fan project and is not affiliated with, endorsed by, or connected to OpenFront. Ratings currently use a temporary win-based Elo (<code>temp-win-v1</code>) for testing; raw match payloads are preserved for deterministic replay once the final formula is finalized.
             </div>
             <div class="hero-buttons">
-              <button class="btn-hero btn-hero-primary" data-route="/players">Player Rankings</button>
+              <button class="btn-hero btn-hero-secondary" data-route="/players">Player Rankings</button>
               <button class="btn-hero btn-hero-secondary" data-route="/nations">Nation Standings</button>
+              <button class="btn-hero btn-hero-secondary" data-route="/clans">Clan Standings</button>
               <button class="btn-hero btn-hero-secondary" data-route="/matches">Recent Matches</button>
             </div>
           </div>
@@ -108,8 +110,16 @@
               <span class="material-symbols-outlined">flag</span>
             </div>
             <h3>Nation Standings</h3>
-            <p>Aggregate clan/nation ratings, active rosters, win rates, and member breakdowns across HvN matches.</p>
-            <div class="feature-card-meta" id="card-nations-meta">Loading active nations…</div>
+            <p>AI Nations performance by difficulty tier, benchmark ratings, win rates, and match durations.</p>
+            <div class="feature-card-meta" id="card-nations-meta">Loading AI nations…</div>
+          </div>
+          <div class="feature-card" data-route="/clans">
+            <div class="feature-icon-wrap" style="color:var(--green)">
+              <span class="material-symbols-outlined">groups</span>
+            </div>
+            <h3>Clan Standings</h3>
+            <p>Aggregate human clan ratings, active rosters, win rates, and member breakdowns across HvN matches.</p>
+            <div class="feature-card-meta" id="card-clans-meta">Loading active clans…</div>
           </div>
           <div class="feature-card" data-route="/matches">
             <div class="feature-icon-wrap" style="color:var(--gold)">
@@ -168,7 +178,7 @@
                 <th class="th-center" style="width:44px">★</th>
                 <th class="sortable th-center" data-table="players" data-key="rank" style="width:68px">Rank</th>
                 <th class="sortable th-left" data-table="players" data-key="name">Player</th>
-                <th class="sortable th-left col-divider" data-table="players" data-key="nation">Nation</th>
+                <th class="sortable th-left col-divider" data-table="players" data-key="nation">Clan</th>
                 <th class="th-center col-divider" style="width:72px">Tier</th>
                 <th class="sortable th-right col-divider sorted-desc" data-table="players" data-key="rating" style="width:105px">Rating</th>
                 <th class="sortable th-right col-divider" data-table="players" data-key="delta" style="width:88px">Delta</th>
@@ -184,12 +194,12 @@
         </div>
       </section>
 
-      <!-- Nations Panel -->
+      <!-- Nations Panel (AI Nations) -->
       <section id="panel-nations" class="tab-panel">
         <div class="panel-header">
           <div class="panel-title-area">
             <h2><span class="material-symbols-outlined panel-icon" style="color:var(--accent-purp)">flag</span> Nation Standings</h2>
-            <div class="panel-meta" id="nations-meta">Loading live nation standings…</div>
+            <div class="panel-meta" id="nations-meta">Loading AI nation standings…</div>
           </div>
           <div class="panel-controls">
             <button class="refresh-btn" data-refresh="nations" title="Refresh nations">
@@ -204,20 +214,56 @@
           <table>
             <thead>
               <tr>
-                <th class="th-center" style="width:44px">★</th>
                 <th class="sortable th-center" data-table="nations" data-key="rank" style="width:68px">Rank</th>
-                <th class="sortable th-left" data-table="nations" data-key="name">Nation / Clan</th>
-                <th class="sortable th-right col-divider sorted-desc" data-table="nations" data-key="avgRating" style="width:120px">Avg Rating</th>
-                <th class="sortable th-right col-divider" data-table="nations" data-key="delta" style="width:95px">Delta</th>
-                <th class="sortable th-right col-divider" data-table="nations" data-key="activePlayers" style="width:110px">Players</th>
+                <th class="sortable th-left" data-table="nations" data-key="name">AI Nation</th>
+                <th class="sortable th-right col-divider sorted-desc" data-table="nations" data-key="rating" style="width:120px">Benchmark</th>
+                <th class="sortable th-right col-divider" data-table="nations" data-key="matches" style="width:105px">Matches</th>
                 <th class="th-right col-divider" style="width:110px">W-L</th>
                 <th class="sortable th-right col-divider" data-table="nations" data-key="winRate" style="width:100px">Win %</th>
+                <th class="sortable th-right col-divider" data-table="nations" data-key="avgDuration" style="width:120px">Avg Duration</th>
               </tr>
             </thead>
             <tbody id="nations-tbody"></tbody>
           </table>
           <div class="pagination-bar" id="nations-pagination"></div>
-          <p class="table-hint">Click any nation row to inspect top roster &amp; rating breakdown</p>
+          <p class="table-hint">Click any nation row to inspect recent HvN matches</p>
+        </div>
+      </section>
+
+      <!-- Clans Panel -->
+      <section id="panel-clans" class="tab-panel">
+        <div class="panel-header">
+          <div class="panel-title-area">
+            <h2><span class="material-symbols-outlined panel-icon" style="color:var(--green)">groups</span> Clan Standings</h2>
+            <div class="panel-meta" id="clans-meta">Loading live clan standings…</div>
+          </div>
+          <div class="panel-controls">
+            <button class="refresh-btn" data-refresh="clans" title="Refresh clans">
+              <span class="material-symbols-outlined">refresh</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="clans-status" class="status-bar error hidden"></div>
+
+        <div class="table-container sleek-card">
+          <table>
+            <thead>
+              <tr>
+                <th class="th-center" style="width:44px">★</th>
+                <th class="sortable th-center" data-table="clans" data-key="rank" style="width:68px">Rank</th>
+                <th class="sortable th-left" data-table="clans" data-key="name">Clan</th>
+                <th class="sortable th-right col-divider sorted-desc" data-table="clans" data-key="avgRating" style="width:120px">Avg Rating</th>
+                <th class="sortable th-right col-divider" data-table="clans" data-key="delta" style="width:95px">Delta</th>
+                <th class="sortable th-right col-divider" data-table="clans" data-key="activePlayers" style="width:110px">Players</th>
+                <th class="th-right col-divider" style="width:110px">W-L</th>
+                <th class="sortable th-right col-divider" data-table="clans" data-key="winRate" style="width:100px">Win %</th>
+              </tr>
+            </thead>
+            <tbody id="clans-tbody"></tbody>
+          </table>
+          <div class="pagination-bar" id="clans-pagination"></div>
+          <p class="table-hint">Click any clan row to inspect top roster &amp; rating breakdown</p>
         </div>
       </section>
 
