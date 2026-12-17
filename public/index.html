@@ -74,10 +74,10 @@
               <span class="live-stat-pill">Matches: <strong id="stat-matches">—</strong></span>
               <span class="live-stat-pill">Players: <strong id="stat-players">—</strong></span>
               <span class="live-stat-pill">Nations: <strong id="stat-nations">—</strong></span>
-              <span class="live-stat-pill">Formula: <strong id="stat-elo">temp-win-v1</strong></span>
+              <span class="live-stat-pill">Formula: <strong id="stat-elo">hvn-teammate-v1</strong></span>
             </div>
             <div class="hero-disclaimer">
-              <strong>Unofficial Community Site:</strong> HvN Elo is an independent fan project and is not affiliated with, endorsed by, or connected to OpenFront. Ratings currently use a temporary win-based Elo (<code>temp-win-v1</code>) for testing; raw match payloads are preserved for deterministic replay once the final formula is finalized.
+              <strong>Unofficial Community Site:</strong> HvN Elo is an independent fan project and is not affiliated with, endorsed by, or connected to OpenFront. Ratings use the HvN teammate-comparison Elo formula (<code>hvn-teammate-v1</code>) computed from public match statistics; raw match payloads are preserved for deterministic replay.
             </div>
             <div class="hero-buttons">
               <button class="btn-hero btn-hero-primary" data-route="/players">Player Rankings</button>
@@ -254,7 +254,7 @@
             <tbody id="matches-tbody"></tbody>
           </table>
           <div class="pagination-bar" id="matches-pagination"></div>
-          <p class="table-hint">Live OpenFront.io public Humans vs Nations match feed · Temporary Elo (temp-win-v1)</p>
+          <p class="table-hint">Live OpenFront.io public Humans vs Nations match feed · Teammate-Comparison Elo (hvn-teammate-v1)</p>
         </div>
       </section>
 
@@ -274,7 +274,7 @@
           <article class="legal-card sleek-card">
             <h3><span class="material-symbols-outlined" style="color:var(--accent-blue)">info</span> Unofficial Community Project</h3>
             <p><strong>HvN Elo</strong> is an independent, fan-built Human vs Nation leaderboard and statistics interface. It is <strong>not affiliated with, endorsed by, sponsored by, or officially connected to OpenFront</strong> or its developers.</p>
-            <p>All game names, trademarks, and references belong to their respective owners. Ratings currently use an experimental win-based Elo (<code>temp-win-v1</code>) and will be recalculated once the final community formula is finalized.</p>
+            <p>All game names, trademarks, and references belong to their respective owners. Ratings use a teammate-comparison Elo formula (<code>hvn-teammate-v1</code>) derived from public OpenFront.io match statistics.</p>
           </article>
 
           <article class="legal-card sleek-card">
@@ -348,7 +348,7 @@
           <span class="footer-sep">·</span>
           <a href="/cookies" data-route="/cookies">Cookies &amp; Storage</a>
           <span class="footer-sep">·</span>
-          <span id="footer-sync-badge">Live API Sync · Temp Elo (temp-win-v1)</span>
+          <span id="footer-sync-badge">Live API Sync · HvN Elo (hvn-teammate-v1)</span>
         </div>
       </div>
     </footer>

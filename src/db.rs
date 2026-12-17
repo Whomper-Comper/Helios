@@ -10,7 +10,7 @@ use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
-use crate::elo::{self, MatchParticipantInput, PlayerRatingState};
+use crate::elo::{self, MatchContext, MatchParticipantInput, PlayerRatingState};
 use crate::openfront::{self, ParsedMatch};
 
 /// Initialize the SQLite connection pool, configure pragmas, and run embedded migrations.
@@ -132,18 +132,78 @@ pub async fn ingest_match(pool: &SqlitePool, parsed: &ParsedMatch) -> Result<boo
     Ok(true)
 }
 
+/// Summary returned by `replay_all_matches`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaySummary {
+    pub total_matches: usize,
+    pub rated_matches: usize,
+    pub unrated_matches: usize,
+    pub players: usize,
+    pub nations: usize,
+}
+
+struct ReplayPlayer {
+    id: i64,
+    handle: String,
+    clan_tag: Option<String>,
+    nation_id: Option<i64>,
+    state: PlayerRatingState,
+    last_delta: f64,
+    updated_at: String,
+}
+
+struct PendingNewPlayer {
+    id: i64,
+    external_id: String,
+    handle: String,
+    clan_tag: Option<String>,
+    nation_id: Option<i64>,
+    updated_at: String,
+}
+
+struct PendingParticipantRow {
+    match_id: i64,
+    player_id: i64,
+    nation_id: Option<i64>,
+    client_id: String,
+    won: i64,
+    placement: i64,
+    final_tiles: Option<i64>,
+    killed_at_tick: Option<i64>,
+    rating_before: f64,
+    rating_after: f64,
+    delta: f64,
+}
+
+struct PendingHistoryRow {
+    player_id: i64,
+    match_id: i64,
+    rating: f64,
+    delta: f64,
+    recorded_at: String,
+}
+
 /// Deterministically wipe derived ratings/tables and replay all stored `matches.raw_json`
 /// in strict chronological order `(started_at ASC, external_id ASC)`.
 ///
-/// Useful whenever the temporary win-based Elo (`temp-win-v1`) is swapped for a new formula.
-pub async fn replay_all_matches(pool: &SqlitePool) -> Result<usize, sqlx::Error> {
+/// Streams raw match payloads in bounded chunks and batches derived table writes so
+/// replaying tens of thousands of stored matches completes quickly with low memory usage.
+pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let cfg = elo::active_config();
+    let elo_version = elo::active_elo_version();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
-    let stored = sqlx::query(
-        "SELECT id, openfront_numeric_id, raw_json FROM matches ORDER BY started_at ASC, external_id ASC",
+    let match_order = sqlx::query(
+        "SELECT id, openfront_numeric_id FROM matches ORDER BY started_at ASC, external_id ASC",
     )
     .fetch_all(&mut *tx)
     .await?;
+
+    let ordered_ids: Vec<(i64, Option<String>)> = match_order
+        .into_iter()
+        .map(|r| (r.get("id"), r.get("openfront_numeric_id")))
+        .collect();
 
     sqlx::query("DELETE FROM rating_history")
         .execute(&mut *tx)
@@ -154,21 +214,331 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<usize, sqlx::Error>
     sqlx::query("DELETE FROM players").execute(&mut *tx).await?;
     sqlx::query("DELETE FROM nations").execute(&mut *tx).await?;
 
-    let mut replayed = 0usize;
-    for row in stored {
-        let match_id: i64 = row.get("id");
-        let numeric_id: Option<String> = row.get("openfront_numeric_id");
-        let raw_json: String = row.get("raw_json");
+    let mut nations_by_tag: HashMap<String, i64> = HashMap::new();
+    let mut players_by_ext: HashMap<String, ReplayPlayer> = HashMap::new();
+    let mut next_nation_id: i64 = 1;
+    let mut next_player_id: i64 = 1;
 
-        if let Ok(mut parsed) = openfront::parse_game_detail(&raw_json, None) {
-            parsed.openfront_numeric_id = numeric_id;
-            apply_match_in_tx(&mut tx, &parsed, Some(match_id)).await?;
-            replayed += 1;
+    let mut total_matches = 0usize;
+    let mut rated_matches = 0usize;
+    let mut unrated_matches = 0usize;
+
+    for chunk in ordered_ids.chunks(200) {
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT id, raw_json FROM matches WHERE id IN (");
+        let mut sep = qb.separated(", ");
+        for (mid, _) in chunk {
+            sep.push_bind(*mid);
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        let mut raw_by_id: HashMap<i64, String> = HashMap::with_capacity(rows.len());
+        for row in rows {
+            raw_by_id.insert(row.get("id"), row.get("raw_json"));
+        }
+
+        let mut new_nations: Vec<(i64, String)> = Vec::new();
+        let mut new_players: Vec<PendingNewPlayer> = Vec::new();
+        let mut participant_rows: Vec<PendingParticipantRow> = Vec::new();
+        let mut history_rows: Vec<PendingHistoryRow> = Vec::new();
+
+        for (match_id, numeric_id) in chunk {
+            let Some(raw_json) = raw_by_id.remove(match_id) else {
+                continue;
+            };
+            let Ok(mut parsed) = openfront::parse_game_detail(&raw_json, None) else {
+                continue;
+            };
+            parsed.openfront_numeric_id = numeric_id.clone();
+            total_matches += 1;
+
+            let elo_inputs: Vec<MatchParticipantInput> = parsed
+                .participants
+                .iter()
+                .map(|p| {
+                    let state = players_by_ext
+                        .get(&p.external_id)
+                        .map(|rp| rp.state.clone())
+                        .unwrap_or_else(|| PlayerRatingState::with_config(&p.external_id, cfg));
+                    MatchParticipantInput {
+                        state,
+                        won: p.won,
+                        stats: p.active_stats.clone(),
+                    }
+                })
+                .collect();
+
+            let ctx = MatchContext {
+                duration_secs: parsed.duration_secs,
+                num_turns: parsed.num_turns,
+                is_modded_rules: parsed.is_modded_rules,
+            };
+            let eval = elo::evaluate_match_with_config(ctx, &elo_inputs, cfg);
+            let rating_swing = elo::format_rating_swing(&eval);
+
+            sqlx::query(
+                "UPDATE matches
+                 SET map = ?1, mode = ?2, difficulty = ?3, num_players = ?4, max_players = ?5,
+                     humans_won = ?6, winner_label = ?7, runner_up_label = ?8, rating_swing = ?9,
+                     elo_version = ?10
+                 WHERE id = ?11",
+            )
+            .bind(&parsed.map)
+            .bind(&parsed.mode)
+            .bind(&parsed.difficulty)
+            .bind(parsed.num_players)
+            .bind(parsed.max_players)
+            .bind(if parsed.humans_won { 1_i64 } else { 0_i64 })
+            .bind(&parsed.winner_label)
+            .bind(&parsed.runner_up_label)
+            .bind(&rating_swing)
+            .bind(elo_version)
+            .bind(*match_id)
+            .execute(&mut *tx)
+            .await?;
+
+            if !eval.rated {
+                unrated_matches += 1;
+                continue;
+            }
+            rated_matches += 1;
+
+            for (p, upd) in parsed.participants.iter().zip(eval.updates.iter()) {
+                if !upd.rated {
+                    continue;
+                }
+
+                let match_nation_id = p.clan_tag.as_ref().map(|tag| {
+                    if let Some(&nid) = nations_by_tag.get(tag) {
+                        nid
+                    } else {
+                        let nid = next_nation_id;
+                        next_nation_id += 1;
+                        nations_by_tag.insert(tag.clone(), nid);
+                        new_nations.push((nid, tag.clone()));
+                        nid
+                    }
+                });
+
+                let player_id = if let Some(existing) = players_by_ext.get_mut(&p.external_id) {
+                    existing.handle = p.handle.clone();
+                    if p.clan_tag.is_some() {
+                        existing.clan_tag = p.clan_tag.clone();
+                    }
+                    if match_nation_id.is_some() {
+                        existing.nation_id = match_nation_id;
+                    }
+                    existing.state.rating = upd.rating_after;
+                    existing.state.rd = upd.rd_after;
+                    existing.state.wins = upd.wins_after;
+                    existing.state.losses = upd.losses_after;
+                    existing.state.streak = upd.streak_after;
+                    existing.state.games_played = upd.games_played_after;
+                    existing.last_delta = upd.delta;
+                    existing.updated_at = parsed.ended_at.clone();
+                    existing.id
+                } else {
+                    let pid = next_player_id;
+                    next_player_id += 1;
+                    let mut st = PlayerRatingState::with_config(&p.external_id, cfg);
+                    st.rating = upd.rating_after;
+                    st.rd = upd.rd_after;
+                    st.wins = upd.wins_after;
+                    st.losses = upd.losses_after;
+                    st.streak = upd.streak_after;
+                    st.games_played = upd.games_played_after;
+                    new_players.push(PendingNewPlayer {
+                        id: pid,
+                        external_id: p.external_id.clone(),
+                        handle: p.handle.clone(),
+                        clan_tag: p.clan_tag.clone(),
+                        nation_id: match_nation_id,
+                        updated_at: parsed.ended_at.clone(),
+                    });
+                    players_by_ext.insert(
+                        p.external_id.clone(),
+                        ReplayPlayer {
+                            id: pid,
+                            handle: p.handle.clone(),
+                            clan_tag: p.clan_tag.clone(),
+                            nation_id: match_nation_id,
+                            state: st,
+                            last_delta: upd.delta,
+                            updated_at: parsed.ended_at.clone(),
+                        },
+                    );
+                    pid
+                };
+
+                participant_rows.push(PendingParticipantRow {
+                    match_id: *match_id,
+                    player_id,
+                    nation_id: match_nation_id,
+                    client_id: p.client_id.clone(),
+                    won: if p.won { 1 } else { 0 },
+                    placement: p.placement,
+                    final_tiles: p.final_tiles,
+                    killed_at_tick: p.killed_at_tick,
+                    rating_before: upd.rating_before,
+                    rating_after: upd.rating_after,
+                    delta: upd.delta,
+                });
+                history_rows.push(PendingHistoryRow {
+                    player_id,
+                    match_id: *match_id,
+                    rating: upd.rating_after,
+                    delta: upd.delta,
+                    recorded_at: parsed.ended_at.clone(),
+                });
+            }
+        }
+
+        // Flush newly discovered nations and players before referencing them via FKs.
+        for batch in new_nations.chunks(100) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO nations (id, name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at) ",
+            );
+            qb.push_values(batch, |mut b, (nid, tag)| {
+                b.push_bind(*nid)
+                    .push_bind(tag)
+                    .push_bind(tag)
+                    .push_bind(cfg.initial_rating)
+                    .push_bind(0.0_f64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(&now);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        for batch in new_players.chunks(80) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO players (id, external_id, handle, clan_tag, nation_id, region, rating, rd, last_delta, wins, losses, streak, games_played, updated_at) ",
+            );
+            qb.push_values(batch, |mut b, p| {
+                b.push_bind(p.id)
+                    .push_bind(&p.external_id)
+                    .push_bind(&p.handle)
+                    .push_bind(&p.clan_tag)
+                    .push_bind(p.nation_id)
+                    .push_bind("GLOBAL")
+                    .push_bind(cfg.initial_rating)
+                    .push_bind(cfg.initial_rd)
+                    .push_bind(0.0_f64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(&p.updated_at);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        for batch in participant_rows.chunks(80) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO match_participants (match_id, player_id, nation_id, client_id, won, placement, final_tiles, killed_at_tick, rating_before, rating_after, delta) ",
+            );
+            qb.push_values(batch, |mut b, r| {
+                b.push_bind(r.match_id)
+                    .push_bind(r.player_id)
+                    .push_bind(r.nation_id)
+                    .push_bind(&r.client_id)
+                    .push_bind(r.won)
+                    .push_bind(r.placement)
+                    .push_bind(r.final_tiles)
+                    .push_bind(r.killed_at_tick)
+                    .push_bind(r.rating_before)
+                    .push_bind(r.rating_after)
+                    .push_bind(r.delta);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        for batch in history_rows.chunks(150) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO rating_history (player_id, match_id, rating, delta, recorded_at) ",
+            );
+            qb.push_values(batch, |mut b, r| {
+                b.push_bind(r.player_id)
+                    .push_bind(r.match_id)
+                    .push_bind(r.rating)
+                    .push_bind(r.delta)
+                    .push_bind(&r.recorded_at);
+            });
+            qb.build().execute(&mut *tx).await?;
         }
     }
 
+    // Finalize all player standings in SQLite.
+    let mut nation_members: HashMap<i64, Vec<(f64, f64, i64, i64)>> = HashMap::new();
+    let mut nation_updated: HashMap<i64, String> = HashMap::new();
+    for rp in players_by_ext.values() {
+        sqlx::query(
+            "UPDATE players
+             SET handle = ?1, clan_tag = ?2, nation_id = ?3,
+                 rating = ?4, rd = ?5, last_delta = ?6, wins = ?7, losses = ?8,
+                 streak = ?9, games_played = ?10, updated_at = ?11
+             WHERE id = ?12",
+        )
+        .bind(&rp.handle)
+        .bind(&rp.clan_tag)
+        .bind(rp.nation_id)
+        .bind(rp.state.rating)
+        .bind(rp.state.rd)
+        .bind(rp.last_delta)
+        .bind(rp.state.wins)
+        .bind(rp.state.losses)
+        .bind(rp.state.streak)
+        .bind(rp.state.games_played)
+        .bind(&rp.updated_at)
+        .bind(rp.id)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(nid) = rp.nation_id {
+            nation_members.entry(nid).or_default().push((
+                rp.state.rating,
+                rp.last_delta,
+                rp.state.wins,
+                rp.state.losses,
+            ));
+            let entry = nation_updated
+                .entry(nid)
+                .or_insert_with(|| rp.updated_at.clone());
+            if rp.updated_at > *entry {
+                *entry = rp.updated_at.clone();
+            }
+        }
+    }
+
+    // Finalize all nation aggregates once.
+    for (&nid, members) in &nation_members {
+        let agg = elo::aggregate_nation(members);
+        let updated_at = nation_updated.get(&nid).map(String::as_str).unwrap_or(&now);
+        sqlx::query(
+            "UPDATE nations
+             SET avg_rating = ?1, last_delta = ?2, active_players = ?3, wins = ?4, losses = ?5, updated_at = ?6
+             WHERE id = ?7",
+        )
+        .bind(agg.avg_rating)
+        .bind(agg.last_delta)
+        .bind(agg.active_players)
+        .bind(agg.wins)
+        .bind(agg.losses)
+        .bind(updated_at)
+        .bind(nid)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     tx.commit().await?;
-    Ok(replayed)
+    Ok(ReplaySummary {
+        total_matches,
+        rated_matches,
+        unrated_matches,
+        players: players_by_ext.len(),
+        nations: nation_members.len(),
+    })
 }
 
 async fn apply_match_in_tx(
@@ -179,21 +549,14 @@ async fn apply_match_in_tx(
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut touched_nations: HashSet<i64> = HashSet::new();
 
-    // 1. Load existing player state and resolve nation IDs.
+    let elo_version = elo::active_elo_version();
+
+    // 1. Load existing player state for participants.
     let mut existing_ids: HashMap<String, (Option<i64>, Option<i64>, PlayerRatingState)> =
         HashMap::new();
-    let mut resolved_nations: HashMap<String, i64> = HashMap::new();
     let mut elo_inputs = Vec::with_capacity(parsed.participants.len());
 
     for p in &parsed.participants {
-        if let Some(tag) = &p.clan_tag
-            && !resolved_nations.contains_key(tag)
-        {
-            let nid = ensure_nation(tx, tag, &now).await?;
-            resolved_nations.insert(tag.clone(), nid);
-            touched_nations.insert(nid);
-        }
-
         let row = sqlx::query(
             "SELECT id, nation_id, rating, rd, wins, losses, streak, games_played
              FROM players WHERE external_id = ?1",
@@ -205,9 +568,6 @@ async fn apply_match_in_tx(
         let (player_id_opt, prev_nation_opt, state) = if let Some(r) = row {
             let pid: i64 = r.get("id");
             let prev_nation: Option<i64> = r.get("nation_id");
-            if let Some(pn) = prev_nation {
-                touched_nations.insert(pn);
-            }
             let st = PlayerRatingState {
                 external_id: p.external_id.clone(),
                 rating: r.get("rating"),
@@ -225,6 +585,7 @@ async fn apply_match_in_tx(
         elo_inputs.push(MatchParticipantInput {
             state: state.clone(),
             won: p.won,
+            stats: p.active_stats.clone(),
         });
         existing_ids.insert(
             p.external_id.clone(),
@@ -232,11 +593,16 @@ async fn apply_match_in_tx(
         );
     }
 
-    // 2. Run pure temporary win-based Elo calculation.
-    let updates = elo::evaluate_match(&parsed.difficulty, &elo_inputs);
-    let rating_swing = elo::format_rating_swing(&updates);
+    // 2. Run teammate-comparison pairwise Elo calculation.
+    let ctx = MatchContext {
+        duration_secs: parsed.duration_secs,
+        num_turns: parsed.num_turns,
+        is_modded_rules: parsed.is_modded_rules,
+    };
+    let eval = elo::evaluate_match(ctx, &elo_inputs);
+    let rating_swing = elo::format_rating_swing(&eval);
 
-    // 3. Insert or update `matches` row.
+    // 3. Insert or update `matches` row (always persisted with full raw_json for replay).
     let match_id = if let Some(mid) = existing_match_id {
         sqlx::query(
             "UPDATE matches
@@ -254,7 +620,7 @@ async fn apply_match_in_tx(
         .bind(&parsed.winner_label)
         .bind(&parsed.runner_up_label)
         .bind(&rating_swing)
-        .bind(elo::ELO_VERSION)
+        .bind(elo_version)
         .bind(mid)
         .execute(&mut **tx)
         .await?;
@@ -282,19 +648,38 @@ async fn apply_match_in_tx(
         .bind(&parsed.ended_at)
         .bind(parsed.duration_secs)
         .bind(&parsed.raw_json)
-        .bind(elo::ELO_VERSION)
+        .bind(elo_version)
         .bind(&now)
         .execute(&mut **tx)
         .await?;
         res.last_insert_rowid()
     };
 
-    // 4. Upsert players, match_participants, and rating_history.
-    for (p, upd) in parsed.participants.iter().zip(updates.iter()) {
+    if !eval.rated {
+        return Ok(());
+    }
+
+    // 4. Upsert rated players, nations, match_participants, and rating_history.
+    let mut resolved_nations: HashMap<String, i64> = HashMap::new();
+    for (p, upd) in parsed.participants.iter().zip(eval.updates.iter()) {
+        if !upd.rated {
+            continue;
+        }
+        if let Some(tag) = &p.clan_tag
+            && !resolved_nations.contains_key(tag)
+        {
+            let nid = ensure_nation(tx, tag, &now).await?;
+            resolved_nations.insert(tag.clone(), nid);
+            touched_nations.insert(nid);
+        }
+
         let (player_id_opt, prev_nation_opt, _) = existing_ids
             .get(&p.external_id)
             .cloned()
             .unwrap_or((None, None, PlayerRatingState::new(&p.external_id)));
+        if let Some(pn) = prev_nation_opt {
+            touched_nations.insert(pn);
+        }
 
         let match_nation_id = p
             .clan_tag
@@ -409,7 +794,7 @@ async fn ensure_nation(
     )
     .bind(tag)
     .bind(tag)
-    .bind(elo::INITIAL_RATING)
+    .bind(elo::active_config().initial_rating)
     .bind(now)
     .execute(&mut **tx)
     .await?;
@@ -675,7 +1060,7 @@ pub async fn list_players(
         total,
         limit: f.limit,
         offset: f.offset,
-        elo_version: elo::ELO_VERSION,
+        elo_version: elo::active_elo_version(),
         last_sync_at,
         items,
     })
@@ -827,7 +1212,7 @@ pub async fn get_player_detail(
 
     Ok(Some(PlayerDetailResponse {
         player,
-        elo_version: elo::ELO_VERSION,
+        elo_version: elo::active_elo_version(),
         recent_matches,
         rating_history,
     }))
@@ -936,7 +1321,7 @@ pub async fn list_nations(
         total,
         limit,
         offset,
-        elo_version: elo::ELO_VERSION,
+        elo_version: elo::active_elo_version(),
         last_sync_at,
         items,
     })
@@ -1045,7 +1430,7 @@ pub async fn get_nation_detail(
 
     Ok(Some(NationDetailResponse {
         nation,
-        elo_version: elo::ELO_VERSION,
+        elo_version: elo::active_elo_version(),
         top_roster,
     }))
 }
@@ -1128,7 +1513,7 @@ pub async fn list_matches(
         total,
         limit,
         offset,
-        elo_version: elo::ELO_VERSION,
+        elo_version: elo::active_elo_version(),
         last_sync_at,
         items,
     })
@@ -1140,7 +1525,7 @@ mod tests {
 
     fn sample_game_json(game_id: &str, start_ms: i64, humans_won: bool) -> String {
         let winner = if humans_won {
-            r#"["team","Humans","c1"]"#
+            r#"["team","Humans","c1","c2","c3"]"#
         } else {
             r#"["team","Nations"]"#
         };
@@ -1148,6 +1533,7 @@ mod tests {
             r#"{{
                 "info": {{
                     "gameID": "{game_id}",
+                    "num_turns": 4000,
                     "config": {{
                         "gameMap": "White Sea",
                         "difficulty": "Hard",
@@ -1158,15 +1544,83 @@ mod tests {
                             "clientID": "c1",
                             "username": "Galway",
                             "clanTag": "JK",
+                            "team": "Humans",
                             "publicID": "pub1",
-                            "stats": {{ "finalTiles": "50000" }}
+                            "stats": {{
+                                "attacks": ["900000", "400000", "0"],
+                                "conquests": ["0", "2", "8"],
+                                "tiles": ["60000"],
+                                "finalTiles": "50000",
+                                "peakTroops": "800000",
+                                "gold": ["300000", "200000", "500000", "0", "0", "0"],
+                                "units": {{ "city": ["6", "2", "1"] }}
+                            }}
                         }},
                         {{
                             "clientID": "c2",
                             "username": "Prussia",
                             "clanTag": "MARX",
+                            "team": "Humans",
                             "publicID": "pub2",
-                            "stats": {{ "killedAt": "900" }}
+                            "stats": {{
+                                "attacks": ["500000", "300000", "0"],
+                                "conquests": ["0", "1", "5"],
+                                "tiles": ["35000"],
+                                "finalTiles": "30000",
+                                "peakTroops": "500000",
+                                "gold": ["200000", "100000", "250000", "0", "0", "0"],
+                                "units": {{ "city": ["4", "1", "0"] }}
+                            }}
+                        }},
+                        {{
+                            "clientID": "c3",
+                            "username": "Iberia",
+                            "clanTag": "JK",
+                            "team": "Humans",
+                            "publicID": "pub3",
+                            "stats": {{
+                                "attacks": ["400000", "200000", "0"],
+                                "conquests": ["0", "1", "3"],
+                                "tiles": ["28000"],
+                                "finalTiles": "22000",
+                                "peakTroops": "400000",
+                                "gold": ["180000", "80000", "200000", "0", "0", "0"],
+                                "units": {{ "city": ["3", "1", "0"] }}
+                            }}
+                        }},
+                        {{
+                            "clientID": "c4",
+                            "username": "Normandy",
+                            "clanTag": null,
+                            "team": "Humans",
+                            "publicID": "pub4",
+                            "stats": {{
+                                "attacks": ["250000", "150000", "0"],
+                                "conquests": ["0", "0", "2"],
+                                "tiles": ["18000"],
+                                "finalTiles": "0",
+                                "peakTroops": "250000",
+                                "gold": ["120000", "50000", "100000", "0", "0", "0"],
+                                "units": {{ "city": ["2", "0", "0"] }},
+                                "killedAt": "2400"
+                            }}
+                        }},
+                        {{
+                            "clientID": "c5",
+                            "username": "Venice",
+                            "clanTag": "MARX",
+                            "team": "Humans",
+                            "publicID": "pub5",
+                            "stats": {{
+                                "attacks": ["100000", "80000", "0"],
+                                "conquests": ["0", "0", "1"],
+                                "tiles": ["9000"],
+                                "finalTiles": "0",
+                                "peakTroops": "120000",
+                                "gold": ["50000", "20000", "40000", "0", "0", "0"],
+                                "units": {{ "city": ["1", "0", "0"] }},
+                                "killedAt": "700"
+                            }}
                         }}
                     ],
                     "start": {start_ms},
@@ -1211,10 +1665,20 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(before_players.total, 2);
+        assert_eq!(before_players.total, 5);
+        // Top contributor Galway must outrank early-death lowest contributor Venice.
+        assert_eq!(before_players.items[0].external_id, "pub1");
+        assert_eq!(before_players.items[4].external_id, "pub5");
+        assert!(before_players.items[0].rating > before_players.items[4].rating);
 
-        let replayed = replay_all_matches(&pool).await.unwrap();
-        assert_eq!(replayed, 2);
+        let before_nations = list_nations(&pool, None, None, 50, 0).await.unwrap();
+
+        let summary = replay_all_matches(&pool).await.unwrap();
+        assert_eq!(summary.total_matches, 2);
+        assert_eq!(summary.rated_matches, 2);
+        assert_eq!(summary.unrated_matches, 0);
+        assert_eq!(summary.players, 5);
+        assert_eq!(summary.nations, 2);
 
         let after_players = list_players(
             &pool,
@@ -1229,8 +1693,19 @@ mod tests {
         for (a, b) in before_players.items.iter().zip(after_players.items.iter()) {
             assert_eq!(a.external_id, b.external_id);
             assert_eq!(a.rating, b.rating);
+            assert_eq!(a.delta, b.delta);
             assert_eq!(a.wins, b.wins);
             assert_eq!(a.losses, b.losses);
+            assert_eq!(a.streak, b.streak);
+        }
+
+        let after_nations = list_nations(&pool, None, None, 50, 0).await.unwrap();
+        assert_eq!(before_nations.items.len(), after_nations.items.len());
+        for (a, b) in before_nations.items.iter().zip(after_nations.items.iter()) {
+            assert_eq!(a.tag, b.tag);
+            assert_eq!(a.avg_rating, b.avg_rating);
+            assert_eq!(a.delta, b.delta);
+            assert_eq!(a.active_players, b.active_players);
         }
     }
 }

@@ -107,7 +107,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         status: if stats.db_ok { "ok" } else { "degraded" },
         service: "hvn-elo",
         phase: "2-live",
-        elo_version: elo::ELO_VERSION,
+        elo_version: elo::active_elo_version(),
         db_ok: stats.db_ok,
         ingest_mode: stats.ingest_mode,
         last_sync_at: stats.last_sync_at,

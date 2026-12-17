@@ -15,7 +15,7 @@
       region: 'ALL',
       q: '',
       lastSyncAt: null,
-      eloVersion: 'temp-win-v1',
+      eloVersion: 'hvn-teammate-v1',
       loading: false,
       loaded: false,
       error: null
@@ -28,7 +28,7 @@
       sort: 'avgRating',
       dir: 'desc',
       lastSyncAt: null,
-      eloVersion: 'temp-win-v1',
+      eloVersion: 'hvn-teammate-v1',
       loading: false,
       loaded: false,
       error: null
@@ -39,7 +39,7 @@
       offset: 0,
       limit: PAGE_SIZE,
       lastSyncAt: null,
-      eloVersion: 'temp-win-v1',
+      eloVersion: 'hvn-teammate-v1',
       loading: false,
       loaded: false,
       error: null
@@ -252,7 +252,7 @@
     if (statMatches) statMatches.textContent = formatInt(h.tracked_matches);
     if (statPlayers) statPlayers.textContent = formatInt(h.tracked_players);
     if (statNations) statNations.textContent = formatInt(h.tracked_nations);
-    if (statElo) statElo.textContent = h.elo_version || 'temp-win-v1';
+    if (statElo) statElo.textContent = h.elo_version || 'hvn-teammate-v1';
 
     const cardPlayers = document.getElementById('card-players-meta');
     const cardNations = document.getElementById('card-nations-meta');
@@ -270,7 +270,7 @@
         : `Mode: Live · Last synced ${syncedRel}`;
     }
     if (footerBadge) {
-      footerBadge.textContent = `Synced ${syncedRel} · Temp Elo (${h.elo_version || 'temp-win-v1'})`;
+      footerBadge.textContent = `Synced ${syncedRel} · HvN Elo (${h.elo_version || 'hvn-teammate-v1'})`;
     }
   }
 
@@ -364,7 +364,7 @@
       pState.items = data.items || [];
       pState.total = data.total || 0;
       pState.lastSyncAt = data.lastSyncAt || null;
-      pState.eloVersion = data.eloVersion || 'temp-win-v1';
+      pState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
       pState.loaded = true;
     } catch (err) {
       if (reqId !== playersReqId) return;
@@ -450,7 +450,7 @@
       nState.items = data.items || [];
       nState.total = data.total || 0;
       nState.lastSyncAt = data.lastSyncAt || null;
-      nState.eloVersion = data.eloVersion || 'temp-win-v1';
+      nState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
       nState.loaded = true;
     } catch (err) {
       if (reqId !== nationsReqId) return;
@@ -534,7 +534,7 @@
       mState.items = data.items || [];
       mState.total = data.total || 0;
       mState.lastSyncAt = data.lastSyncAt || null;
-      mState.eloVersion = data.eloVersion || 'temp-win-v1';
+      mState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
       mState.loaded = true;
     } catch (err) {
       if (reqId !== matchesReqId) return;
@@ -760,7 +760,7 @@
           <div class="chart-card">
             <div class="chart-card-header">
               <strong>Rating Progression</strong>
-              <span>${history.length} match points · ${escapeHtml(detail.eloVersion || 'temp-win-v1')}</span>
+              <span>${history.length} match points · ${escapeHtml(detail.eloVersion || 'hvn-teammate-v1')}</span>
             </div>
             ${history.length > 0
               ? '<div class="chart-wrap"><canvas id="modal-trend-chart"></canvas></div>'
@@ -820,7 +820,7 @@
           <div class="chart-card">
             <div class="chart-card-header">
               <strong>Top Roster Ratings</strong>
-              <span>Top ${Math.min(10, roster.length)} players · ${escapeHtml(detail.eloVersion || 'temp-win-v1')}</span>
+              <span>Top ${Math.min(10, roster.length)} players · ${escapeHtml(detail.eloVersion || 'hvn-teammate-v1')}</span>
             </div>
             ${roster.length > 0
               ? '<div class="chart-wrap"><canvas id="modal-trend-chart"></canvas></div>'

@@ -8,6 +8,7 @@ Type=simple
 User=hvn-elo
 Group=hvn-elo
 WorkingDirectory=/opt/hvn-elo
+EnvironmentFile=-/opt/hvn-elo/.env
 Environment=HOST=0.0.0.0
 Environment=PORT=80
 Environment=PUBLIC_DIR=/opt/hvn-elo/public

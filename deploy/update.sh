@@ -38,6 +38,9 @@ if [[ -d "$APP_DIR/public" ]]; then
   mv "$APP_DIR/public" "$APP_DIR/public.prev"
 fi
 mv "$APP_DIR/public.new" "$APP_DIR/public"
+if [[ -f .env ]]; then
+  install -m 0640 .env "$APP_DIR/.env"
+fi
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
 
 mkdir -p /var/lib/hvn-elo /var/backups/hvn-elo
