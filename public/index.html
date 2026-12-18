@@ -236,8 +236,16 @@
           <div class="panel-title-area">
             <h2><span class="material-symbols-outlined panel-icon" style="color:var(--green)">groups</span> Clan Standings</h2>
             <div class="panel-meta" id="clans-meta">Loading live clan standings…</div>
+            <div class="panel-subtitle" id="clans-threshold-note">Only clans with 11+ active players are ranked.</div>
           </div>
           <div class="panel-controls">
+            <div class="control-pair">
+              <label for="clans-search-input">Find:</label>
+              <span class="search-input-wrap">
+                <input type="search" id="clans-search-input" class="compact-input" style="width:170px" placeholder="Search clan tag…" autocomplete="off" />
+                <button type="button" id="clans-search-clear" class="search-clear-btn hidden" aria-label="Clear clan search" title="Clear (Esc)">×</button>
+              </span>
+            </div>
             <button class="refresh-btn" data-refresh="clans" title="Refresh clans">
               <span class="material-symbols-outlined">refresh</span>
             </button>

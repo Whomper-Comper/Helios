@@ -597,6 +597,52 @@ tbody tr.is-tracked         { box-shadow: inset 3px 0 0 var(--accent-purp); }
   border-radius: 4px;
   font-weight: 600;
 }
+/* Clickable clan tags (Players leaderboard, player profile) */
+.clan-tag-link {
+  font: inherit;
+  font-size: 10px;
+  background: var(--border);
+  color: var(--text);
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background var(--transition), border-color var(--transition), color var(--transition);
+}
+.clan-tag-link:hover {
+  background: var(--card-bg-h);
+  border-color: var(--accent-blue);
+  text-decoration: underline;
+}
+.clan-tag-link:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+.badge-unranked {
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--text-muted);
+}
+.panel-subtitle {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+.search-input-wrap { position: relative; display: inline-flex; align-items: center; }
+.search-input-wrap .compact-input { padding-right: 24px; }
+.search-clear-btn {
+  position: absolute;
+  right: 4px;
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.search-clear-btn:hover { color: var(--text); }
+.search-clear-btn:focus-visible { outline: 2px solid var(--accent-blue); border-radius: 3px; }
 .badge-tier-s { background: rgba(251, 191, 36, 0.15); color: var(--gold); }
 .badge-tier-a { background: rgba(116, 235, 213, 0.15); color: var(--accent-blue); }
 .badge-tier-b { background: rgba(159, 172, 230, 0.15); color: var(--accent-purp); }

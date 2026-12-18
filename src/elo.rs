@@ -47,6 +47,10 @@ pub struct EloConfig {
     pub placement_games: i64,
     pub k_placement: f64,
     pub k_normal: f64,
+
+    /// Minimum active players a human clan needs to appear on the ranked Clan Elo
+    /// leaderboard (`MIN_CLAN_PLAYERS`, default 11). Never applied to AI Nations.
+    pub min_clan_players: i64,
 }
 
 impl Default for EloConfig {
@@ -76,6 +80,8 @@ impl Default for EloConfig {
             placement_games: 15,
             k_placement: 36.0,
             k_normal: 20.0,
+
+            min_clan_players: DEFAULT_MIN_CLAN_PLAYERS,
         }
     }
 }
@@ -121,6 +127,16 @@ fn env_string(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+/// Default ranked-clan threshold: clans with 10 or fewer active players stay unranked.
+pub const DEFAULT_MIN_CLAN_PLAYERS: i64 = 11;
+
+/// Parse `MIN_CLAN_PLAYERS`, falling back to the default when unset, invalid, or non-positive.
+pub fn sanitize_min_clan_players(raw: Option<String>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MIN_CLAN_PLAYERS)
+}
+
 impl EloConfig {
     /// Load calculation parameters from environment variables (falling back to defaults).
     pub fn from_env() -> Self {
@@ -157,6 +173,8 @@ impl EloConfig {
             placement_games: env_i64("ELO_PLACEMENT_GAMES", d.placement_games).max(0),
             k_placement: env_f64("ELO_K_PLACEMENT", d.k_placement).max(0.0),
             k_normal: env_f64("ELO_K_NORMAL", d.k_normal).max(0.0),
+
+            min_clan_players: sanitize_min_clan_players(std::env::var("MIN_CLAN_PLAYERS").ok()),
         }
     }
 
@@ -645,6 +663,16 @@ pub fn format_streak(streak: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn min_clan_players_defaults_and_rejects_invalid_values() {
+        assert_eq!(sanitize_min_clan_players(None), 11);
+        assert_eq!(sanitize_min_clan_players(Some(" 15 ".into())), 15);
+        assert_eq!(sanitize_min_clan_players(Some("0".into())), 11);
+        assert_eq!(sanitize_min_clan_players(Some("-3".into())), 11);
+        assert_eq!(sanitize_min_clan_players(Some("abc".into())), 11);
+        assert_eq!(EloConfig::default().min_clan_players, 11);
+    }
 
     fn mk_stats(scale: f64) -> PlayerMatchStats {
         PlayerMatchStats {

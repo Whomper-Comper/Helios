@@ -278,7 +278,9 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let clans_json: serde_json::Value =
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(clans_json["total"], 2);
+        // Both sample clans have fewer than MIN_CLAN_PLAYERS (11) active players.
+        assert_eq!(clans_json["total"], 0);
+        assert_eq!(clans_json["minClanPlayers"], 11);
 
         let res = app
             .clone()
@@ -294,6 +296,9 @@ mod tests {
         let clan_detail: serde_json::Value =
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(clan_detail["clan"]["tag"], "JK");
+        // Unranked clans still resolve on direct lookup (clickable clan tags).
+        assert_eq!(clan_detail["clan"]["isRanked"], false);
+        assert!(clan_detail["clan"]["rank"].is_null());
         assert_eq!(clan_detail["topRoster"].as_array().unwrap().len(), 1);
 
         // GET /api/matches

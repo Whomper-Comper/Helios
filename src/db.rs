@@ -1222,7 +1222,9 @@ pub async fn get_player_detail(
 #[serde(rename_all = "camelCase")]
 pub struct ClanRow {
     pub id: i64,
-    pub rank: i64,
+    /// Global ranked position, or `None` for clans below `MIN_CLAN_PLAYERS`.
+    pub rank: Option<i64>,
+    pub is_ranked: bool,
     pub name: String,
     pub tag: String,
     pub avg_rating: f64,
@@ -1242,26 +1244,95 @@ pub struct ClansPage {
     pub offset: i64,
     pub elo_version: &'static str,
     pub last_sync_at: Option<String>,
+    /// Active-player threshold a clan needs to be ranked.
+    pub min_clan_players: i64,
     pub items: Vec<ClanRow>,
 }
 
-pub async fn list_clans(
+#[derive(Debug, Clone, Default)]
+pub struct ClansFilter {
+    pub q: Option<String>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+/// Escape SQLite `LIKE` wildcards (`%`, `_`) and the escape char itself so user
+/// input matches literally inside `LIKE ? ESCAPE '\'`, then wrap in `%...%`.
+pub fn like_contains_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for c in raw.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+/// Trim a search query and drop it when empty / whitespace-only.
+fn normalized_search(q: Option<&str>) -> Option<String> {
+    q.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect())
+}
+
+/// CTE assigning contiguous global ranks to clans that meet the active-player threshold.
+/// Ranks are computed BEFORE any search filter / pagination so they stay global.
+const RANKED_CLANS_CTE: &str = "WITH ranked_clans AS (
+            SELECT
+                id, name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at,
+                CASE WHEN (wins + losses) > 0 THEN (CAST(wins AS REAL) * 100.0 / (wins + losses)) ELSE 0.0 END AS win_rate,
+                ROW_NUMBER() OVER (ORDER BY avg_rating DESC, wins DESC, id ASC) AS rank
+            FROM nations
+            WHERE active_players >= ";
+
+fn clan_row_from(r: &sqlx::sqlite::SqliteRow) -> ClanRow {
+    let wr: f64 = r.get("win_rate");
+    let rank: Option<i64> = r.get("rank");
+    ClanRow {
+        id: r.get("id"),
+        rank,
+        is_ranked: rank.is_some(),
+        name: r.get("name"),
+        tag: r.get("tag"),
+        avg_rating: r.get("avg_rating"),
+        delta: r.get("last_delta"),
+        active_players: r.get("active_players"),
+        wins: r.get("wins"),
+        losses: r.get("losses"),
+        win_rate: (wr * 10.0).round() / 10.0,
+        updated_at: r.get("updated_at"),
+    }
+}
+
+/// Ranked Clan Elo leaderboard (human clans only), using `MIN_CLAN_PLAYERS` from config.
+pub async fn list_clans(pool: &SqlitePool, f: &ClansFilter) -> Result<ClansPage, sqlx::Error> {
+    list_clans_with_min(pool, f, elo::active_config().min_clan_players).await
+}
+
+/// Same as [`list_clans`] with an explicit active-player threshold.
+pub async fn list_clans_with_min(
     pool: &SqlitePool,
-    sort: Option<&str>,
-    dir: Option<&str>,
-    limit: i64,
-    offset: i64,
+    f: &ClansFilter,
+    min_clan_players: i64,
 ) -> Result<ClansPage, sqlx::Error> {
-    let dir_sql = match dir.map(|s| s.to_ascii_lowercase()).as_deref() {
+    let min_players = min_clan_players.max(1);
+    let search = normalized_search(f.q.as_deref()).map(|s| like_contains_pattern(&s));
+
+    let dir_sql = match f.dir.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("asc") => "ASC",
         Some("desc") => "DESC",
-        _ => match sort {
+        _ => match f.sort.as_deref() {
             Some("rank") | Some("name") => "ASC",
             _ => "DESC",
         },
     };
 
-    let order_sql = match sort {
+    let order_sql = match f.sort.as_deref() {
         Some("rank") => format!("rank {dir_sql}"),
         Some("name") => format!("name COLLATE NOCASE {dir_sql}, rank ASC"),
         Some("delta") => format!("last_delta {dir_sql}, rank ASC"),
@@ -1272,57 +1343,48 @@ pub async fn list_clans(
         _ => format!("avg_rating {dir_sql}, wins DESC, id ASC"),
     };
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nations WHERE active_players > 0")
-        .fetch_one(pool)
-        .await?;
+    let mut count_qb =
+        QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM nations WHERE active_players >= ");
+    count_qb.push_bind(min_players);
+    if let Some(ref pat) = search {
+        count_qb
+            .push(" AND LOWER(tag) LIKE LOWER(")
+            .push_bind(pat)
+            .push(") ESCAPE '\\'");
+    }
+    let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
 
-    let mut qb = QueryBuilder::<Sqlite>::new(
-        "WITH ranked AS (
-            SELECT
-                id, name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at,
-                CASE WHEN (wins + losses) > 0 THEN (CAST(wins AS REAL) * 100.0 / (wins + losses)) ELSE 0.0 END AS win_rate,
-                ROW_NUMBER() OVER (ORDER BY avg_rating DESC, wins DESC, id ASC) AS rank
-            FROM nations
-            WHERE active_players > 0
+    let mut qb = QueryBuilder::<Sqlite>::new(RANKED_CLANS_CTE);
+    qb.push_bind(min_players);
+    qb.push(
+        "
         )
         SELECT id, rank, name, tag, avg_rating, last_delta, active_players, wins, losses, win_rate, updated_at
-        FROM ranked ORDER BY ",
+        FROM ranked_clans WHERE 1=1",
     );
-    qb.push(order_sql);
+    if let Some(ref pat) = search {
+        qb.push(" AND LOWER(tag) LIKE LOWER(")
+            .push_bind(pat)
+            .push(") ESCAPE '\\'");
+    }
+    qb.push(" ORDER BY ").push(order_sql);
     qb.push(" LIMIT ")
-        .push_bind(limit)
+        .push_bind(f.limit)
         .push(" OFFSET ")
-        .push_bind(offset);
+        .push_bind(f.offset);
 
     let rows = qb.build().fetch_all(pool).await?;
-    let items = rows
-        .into_iter()
-        .map(|r| {
-            let wr: f64 = r.get("win_rate");
-            ClanRow {
-                id: r.get("id"),
-                rank: r.get("rank"),
-                name: r.get("name"),
-                tag: r.get("tag"),
-                avg_rating: r.get("avg_rating"),
-                delta: r.get("last_delta"),
-                active_players: r.get("active_players"),
-                wins: r.get("wins"),
-                losses: r.get("losses"),
-                win_rate: (wr * 10.0).round() / 10.0,
-                updated_at: r.get("updated_at"),
-            }
-        })
-        .collect();
+    let items = rows.iter().map(clan_row_from).collect();
 
     let last_sync_at = get_sync_state(pool, "last_sync_at").await.ok().flatten();
 
     Ok(ClansPage {
         total,
-        limit,
-        offset,
+        limit: f.limit,
+        offset: f.offset,
         elo_version: elo::active_elo_version(),
         last_sync_at,
+        min_clan_players: min_players,
         items,
     })
 }
@@ -1332,54 +1394,57 @@ pub async fn list_clans(
 pub struct ClanDetailResponse {
     pub clan: ClanRow,
     pub elo_version: &'static str,
+    pub min_clan_players: i64,
     pub top_roster: Vec<PlayerRow>,
 }
 
+/// Clan detail by numeric id or tag. Clans below the ranked threshold still resolve
+/// (with `rank: null`, `isRanked: false`) so clickable tags never dead-end in a 404.
 pub async fn get_clan_detail(
     pool: &SqlitePool,
     id_or_tag: &str,
 ) -> Result<Option<ClanDetailResponse>, sqlx::Error> {
-    let parsed_id = id_or_tag.parse::<i64>().ok();
+    get_clan_detail_with_min(pool, id_or_tag, elo::active_config().min_clan_players).await
+}
+
+/// Same as [`get_clan_detail`] with an explicit active-player threshold.
+pub async fn get_clan_detail_with_min(
+    pool: &SqlitePool,
+    id_or_tag: &str,
+    min_clan_players: i64,
+) -> Result<Option<ClanDetailResponse>, sqlx::Error> {
+    let min_players = min_clan_players.max(1);
+    let parsed_id = id_or_tag.trim().parse::<i64>().ok();
     let upper = id_or_tag.trim().to_ascii_uppercase();
 
-    let row = sqlx::query(
-        "WITH ranked AS (
-            SELECT
-                id, name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at,
-                CASE WHEN (wins + losses) > 0 THEN (CAST(wins AS REAL) * 100.0 / (wins + losses)) ELSE 0.0 END AS win_rate,
-                ROW_NUMBER() OVER (ORDER BY avg_rating DESC, wins DESC, id ASC) AS rank
-            FROM nations
-            WHERE active_players > 0
+    let mut qb = QueryBuilder::<Sqlite>::new(RANKED_CLANS_CTE);
+    qb.push_bind(min_players);
+    qb.push(
+        "
         )
-        SELECT id, rank, name, tag, avg_rating, last_delta, active_players, wins, losses, win_rate, updated_at
-        FROM ranked
-        WHERE tag = ?1 OR (?2 IS NOT NULL AND id = ?2)
-        LIMIT 1",
-    )
-    .bind(&upper)
-    .bind(parsed_id)
-    .fetch_optional(pool)
-    .await?;
+        SELECT n.id, r.rank, n.name, n.tag, n.avg_rating, n.last_delta, n.active_players,
+               n.wins, n.losses, n.updated_at,
+               CASE WHEN (n.wins + n.losses) > 0 THEN (CAST(n.wins AS REAL) * 100.0 / (n.wins + n.losses)) ELSE 0.0 END AS win_rate
+        FROM nations n
+        LEFT JOIN ranked_clans r ON r.id = n.id
+        WHERE UPPER(n.tag) = ",
+    );
+    qb.push_bind(&upper);
+    qb.push(" OR (");
+    qb.push_bind(parsed_id);
+    qb.push(" IS NOT NULL AND n.id = ");
+    qb.push_bind(parsed_id);
+    qb.push(") ORDER BY (UPPER(n.tag) = ");
+    qb.push_bind(&upper);
+    qb.push(") DESC LIMIT 1");
 
+    let row = qb.build().fetch_optional(pool).await?;
     let Some(r) = row else {
         return Ok(None);
     };
 
-    let nid: i64 = r.get("id");
-    let wr: f64 = r.get("win_rate");
-    let clan = ClanRow {
-        id: nid,
-        rank: r.get("rank"),
-        name: r.get("name"),
-        tag: r.get("tag"),
-        avg_rating: r.get("avg_rating"),
-        delta: r.get("last_delta"),
-        active_players: r.get("active_players"),
-        wins: r.get("wins"),
-        losses: r.get("losses"),
-        win_rate: (wr * 10.0).round() / 10.0,
-        updated_at: r.get("updated_at"),
-    };
+    let clan = clan_row_from(&r);
+    let nid = clan.id;
 
     let roster_rows = sqlx::query(
         "WITH ranked AS (
@@ -1431,6 +1496,7 @@ pub async fn get_clan_detail(
     Ok(Some(ClanDetailResponse {
         clan,
         elo_version: elo::active_elo_version(),
+        min_clan_players: min_players,
         top_roster,
     }))
 }
@@ -1852,7 +1918,16 @@ mod tests {
         assert_eq!(before_players.items[4].external_id, "pub5");
         assert!(before_players.items[0].rating > before_players.items[4].rating);
 
-        let before_nations = list_nations(&pool, None, None, 50, 0).await.unwrap();
+        let before_nations = list_clans_with_min(
+            &pool,
+            &ClansFilter {
+                limit: 50,
+                ..Default::default()
+            },
+            1,
+        )
+        .await
+        .unwrap();
 
         let summary = replay_all_matches(&pool).await.unwrap();
         assert_eq!(summary.total_matches, 2);
@@ -1880,7 +1955,16 @@ mod tests {
             assert_eq!(a.streak, b.streak);
         }
 
-        let after_nations = list_nations(&pool, None, None, 50, 0).await.unwrap();
+        let after_nations = list_clans_with_min(
+            &pool,
+            &ClansFilter {
+                limit: 50,
+                ..Default::default()
+            },
+            1,
+        )
+        .await
+        .unwrap();
         assert_eq!(before_nations.items.len(), after_nations.items.len());
         for (a, b) in before_nations.items.iter().zip(after_nations.items.iter()) {
             assert_eq!(a.tag, b.tag);
@@ -1888,5 +1972,132 @@ mod tests {
             assert_eq!(a.delta, b.delta);
             assert_eq!(a.active_players, b.active_players);
         }
+    }
+
+    async fn seed_clan(pool: &SqlitePool, tag: &str, active_players: i64, avg_rating: f64) {
+        sqlx::query(
+            "INSERT INTO nations (name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at)
+             VALUES (?1, ?1, ?2, 0.0, ?3, 3, 1, '2026-12-01T00:00:00Z')",
+        )
+        .bind(tag)
+        .bind(avg_rating)
+        .bind(active_players)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seeded_clan_pool() -> SqlitePool {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        // Highest-rated clans are small and must not consume rank numbers.
+        seed_clan(&pool, "TINY", 3, 1900.0).await;
+        seed_clan(&pool, "TEN", 10, 1850.0).await;
+        seed_clan(&pool, "ALPHA", 11, 1800.0).await;
+        seed_clan(&pool, "BRAVO", 20, 1700.0).await;
+        seed_clan(&pool, "A_B", 12, 1650.0).await;
+        seed_clan(&pool, "AXB", 12, 1640.0).await;
+        seed_clan(&pool, "HVN", 15, 1600.0).await;
+        pool
+    }
+
+    fn clans_filter(q: Option<&str>) -> ClansFilter {
+        ClansFilter {
+            q: q.map(str::to_owned),
+            limit: 50,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn small_clans_are_excluded_and_ranks_are_contiguous() {
+        let pool = seeded_clan_pool().await;
+        let page = list_clans_with_min(&pool, &clans_filter(None), 11)
+            .await
+            .unwrap();
+
+        assert_eq!(page.total, 5, "TINY (3) and TEN (10) must not be counted");
+        assert_eq!(page.min_clan_players, 11);
+        let tags: Vec<&str> = page.items.iter().map(|c| c.tag.as_str()).collect();
+        assert_eq!(tags, ["ALPHA", "BRAVO", "A_B", "AXB", "HVN"]);
+        let ranks: Vec<Option<i64>> = page.items.iter().map(|c| c.rank).collect();
+        assert_eq!(ranks, [Some(1), Some(2), Some(3), Some(4), Some(5)]);
+        assert!(page.items.iter().all(|c| c.is_ranked));
+    }
+
+    #[tokio::test]
+    async fn unranked_clan_detail_still_resolves() {
+        let pool = seeded_clan_pool().await;
+
+        let ten = get_clan_detail_with_min(&pool, "ten", 11)
+            .await
+            .unwrap()
+            .expect("10-player clan must resolve on direct lookup");
+        assert_eq!(ten.clan.tag, "TEN");
+        assert_eq!(ten.clan.rank, None);
+        assert!(!ten.clan.is_ranked);
+        assert_eq!(ten.min_clan_players, 11);
+
+        let alpha = get_clan_detail_with_min(&pool, "ALPHA", 11)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(alpha.clan.rank, Some(1));
+        assert!(alpha.clan.is_ranked);
+
+        assert!(
+            get_clan_detail_with_min(&pool, "NOPE", 11)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn clan_search_is_case_insensitive_literal_and_keeps_global_rank() {
+        let pool = seeded_clan_pool().await;
+
+        let hv = list_clans_with_min(&pool, &clans_filter(Some("  hv ")), 11)
+            .await
+            .unwrap();
+        assert_eq!(hv.total, 1);
+        assert_eq!(hv.items[0].tag, "HVN");
+        assert_eq!(
+            hv.items[0].rank,
+            Some(5),
+            "search must keep the global rank"
+        );
+
+        let underscore = list_clans_with_min(&pool, &clans_filter(Some("a_b")), 11)
+            .await
+            .unwrap();
+        assert_eq!(underscore.total, 1, "'_' must not act as a wildcard");
+        assert_eq!(underscore.items[0].tag, "A_B");
+
+        let percent = list_clans_with_min(&pool, &clans_filter(Some("%")), 11)
+            .await
+            .unwrap();
+        assert_eq!(percent.total, 0, "'%' must not act as a wildcard");
+        assert!(percent.items.is_empty());
+
+        let small = list_clans_with_min(&pool, &clans_filter(Some("t")), 11)
+            .await
+            .unwrap();
+        assert!(
+            small
+                .items
+                .iter()
+                .all(|c| c.tag != "TINY" && c.tag != "TEN"),
+            "1-10 player clans must stay out of search results"
+        );
+
+        let blank = list_clans_with_min(&pool, &clans_filter(Some("   ")), 11)
+            .await
+            .unwrap();
+        assert_eq!(blank.total, 5, "whitespace-only query is ignored");
+    }
+
+    #[test]
+    fn like_pattern_escapes_wildcards() {
+        assert_eq!(like_contains_pattern("a%b_c\\d"), "%a\\%b\\_c\\\\d%");
     }
 }

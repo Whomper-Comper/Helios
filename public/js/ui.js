@@ -40,6 +40,8 @@
       limit: PAGE_SIZE,
       sort: 'avgRating',
       dir: 'desc',
+      q: '',
+      minClanPlayers: 11,
       lastSyncAt: null,
       eloVersion: 'hvn-teammate-v1',
       loading: false,
@@ -138,6 +140,18 @@
       t === 'A' ? 'badge-tier-a' :
       t === 'B' ? 'badge-tier-b' : 'badge-tier-c';
     return `<span class="badge ${cls}">${escapeHtml(t)}</span>`;
+  }
+
+  function clanTagButton(tag) {
+    const clean = String(tag || '').trim();
+    if (!clean || clean === 'Independent') return '';
+    const safe = escapeHtml(clean);
+    return `<button type="button" class="clan-tag-link" data-clan-tag="${safe}" aria-label="View clan ${safe}" title="View clan ${safe}">${safe}</button>`;
+  }
+
+  function unrankedClanText(minPlayers) {
+    const min = Number(minPlayers) || 11;
+    return `Unranked (fewer than ${min} active players)`;
   }
 
   function streakBadge(streak) {
@@ -330,7 +344,7 @@
       const isFav = favorites.has(favKey) || favorites.has(p.externalId);
       const isTracked = trackedHandle && p.name.toLowerCase() === trackedHandle.toLowerCase();
       const nationBadge = p.nation && p.nation !== 'Independent'
-        ? `<span class="badge">${escapeHtml(p.nation)}</span>`
+        ? clanTagButton(p.nation)
         : '<span style="color:var(--text-dim)">Independent</span>';
       return `
         <tr class="animated-row ${isFav ? 'is-favorited' : ''} ${isTracked ? 'is-tracked' : ''}" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="player" data-id="${escapeHtml(p.externalId)}">
@@ -483,8 +497,11 @@
 
     if (meta && cState.loaded) {
       const syncText = cState.lastSyncAt ? `Last synced: ${formatRelativeTime(cState.lastSyncAt)}` : 'Syncing…';
-      meta.textContent = `${formatInt(cState.total)} active clans · ${syncText} · ${cState.eloVersion}`;
+      const noun = cState.q ? 'matching ranked clans' : 'ranked clans';
+      meta.textContent = `${formatInt(cState.total)} ${noun} · ${syncText} · ${cState.eloVersion}`;
     }
+    const note = document.getElementById('clans-threshold-note');
+    if (note) note.textContent = `Only clans with ${cState.minClanPlayers}+ active players are ranked.`;
 
     if (cState.loading && !cState.items.length) {
       renderSkeletonRows(tbody, 8, 10);
@@ -492,7 +509,10 @@
     }
 
     if (!cState.items.length) {
-      tbody.innerHTML = '<tr class="table-status-row"><td colspan="8">No active clans indexed yet.</td></tr>';
+      const emptyText = cState.q
+        ? `No ranked clans found for '${escapeHtml(cState.q)}'. Clans need ${cState.minClanPlayers}+ active players to appear on the leaderboard.`
+        : 'No ranked clans yet. Clans need ' + cState.minClanPlayers + '+ active players to appear on the leaderboard.';
+      tbody.innerHTML = `<tr class="table-status-row"><td colspan="8">${emptyText}</td></tr>`;
       renderPagination('clans-pagination', cState, offset => {
         cState.offset = offset;
         loadClans();
@@ -506,7 +526,7 @@
       return `
         <tr class="animated-row ${isFav ? 'is-favorited' : ''}" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="clan" data-id="${escapeHtml(c.tag)}">
           <td class="td-center"><button class="fav-btn ${isFav ? 'favorited' : ''}" data-fav="${escapeHtml(favKey)}" title="Favorite">★</button></td>
-          <td class="td-center">#${c.rank.toLocaleString()}</td>
+          <td class="td-center">${c.rank != null ? `#${c.rank.toLocaleString()}` : '—'}</td>
           <td class="td-left"><strong>${escapeHtml(c.name)}</strong> <span class="badge">${escapeHtml(c.tag)}</span></td>
           <td class="td-right col-divider">${formatRating(c.avgRating)}</td>
           <td class="td-right col-divider">${formatDelta(c.delta)}</td>
@@ -539,12 +559,14 @@
       limit: String(cState.limit),
       offset: String(cState.offset)
     });
+    if (cState.q) params.set('q', cState.q);
 
     try {
       const data = await fetchJson(`/api/clans?${params.toString()}`);
       if (reqId !== clansReqId) return;
       cState.items = data.items || [];
       cState.total = data.total || 0;
+      if (data.minClanPlayers) cState.minClanPlayers = data.minClanPlayers;
       cState.lastSyncAt = data.lastSyncAt || null;
       cState.eloVersion = data.eloVersion || 'temp-win-v1';
       cState.loaded = true;
@@ -817,8 +839,10 @@
         const recent = detail.recentMatches || [];
         document.title = `${p.name} — Player Profile — HvN Elo`;
         modalTitle.textContent = `${p.name} · ${p.nation}`;
+        const clanLink = clanTagButton(p.nation);
         modalSummary.innerHTML = `
           <span>Rank: <strong>#${p.rank.toLocaleString()}</strong></span>
+          ${clanLink ? `<span>Clan: ${clanLink}</span>` : ''}
           <span>Rating: <strong>${formatRating(p.rating)}</strong> (${tierBadge(p.tier)})</span>
           <span>Record: <strong>${p.wins}W-${p.losses}L (${Number(p.winRate || 0).toFixed(1)}%)</strong></span>
           <span>Streak: <strong>${streakBadge(p.streak)}</strong></span>
@@ -923,8 +947,11 @@
         const roster = detail.topRoster || [];
         document.title = `${c.name} [${c.tag}] — Clan — HvN Elo`;
         modalTitle.textContent = `${c.name} [${c.tag}]`;
+        const rankHtml = c.isRanked && c.rank != null
+          ? `<span>Rank: <strong>#${c.rank.toLocaleString()}</strong></span>`
+          : `<span><span class="badge badge-unranked">${escapeHtml(unrankedClanText(detail.minClanPlayers))}</span></span>`;
         modalSummary.innerHTML = `
-          <span>Rank: <strong>#${c.rank.toLocaleString()}</strong></span>
+          ${rankHtml}
           <span>Avg Rating: <strong>${formatRating(c.avgRating)}</strong></span>
           <span>Players: <strong>${formatInt(c.activePlayers)}</strong></span>
           <span>Record: <strong>${c.wins}W-${c.losses}L (${Number(c.winRate || 0).toFixed(1)}%)</strong></span>
@@ -1202,8 +1229,18 @@
     if (state.clans.loaded) renderClans();
   });
 
+  // Clickable clan tags → clan detail (never opens the player row underneath).
   document.addEventListener('click', e => {
-    if (e.target.closest('.fav-btn, a, button')) return;
+    const tagBtn = e.target.closest('.clan-tag-link');
+    if (!tagBtn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const tag = tagBtn.dataset.clanTag;
+    if (tag) openModal('clan', tag, true);
+  });
+
+  document.addEventListener('click', e => {
+    if (e.target.closest('.fav-btn, .clan-tag-link, a, button')) return;
     const tr = e.target.closest('tbody tr[data-id]');
     if (!tr) return;
     openModal(tr.dataset.type, tr.dataset.id, true);
@@ -1233,6 +1270,44 @@
         state.players.offset = 0;
         loadPlayers();
       }, 260);
+    });
+  }
+
+  // Server-side Clan Elo search (tag), same debounce as Players.
+  const clansSearchInput = document.getElementById('clans-search-input');
+  const clansSearchClear = document.getElementById('clans-search-clear');
+  let clansSearchDebounce = null;
+  function applyClanSearch(val) {
+    clearTimeout(clansSearchDebounce);
+    if (clansSearchClear) clansSearchClear.classList.toggle('hidden', !val);
+    if (val === state.clans.q) return;
+    state.clans.q = val;
+    state.clans.offset = 0; // keep sort column/direction, reset to page 1
+    loadClans();
+  }
+  if (clansSearchInput) {
+    clansSearchInput.addEventListener('input', e => {
+      clearTimeout(clansSearchDebounce);
+      const val = e.target.value.trim();
+      if (clansSearchClear) clansSearchClear.classList.toggle('hidden', !e.target.value);
+      clansSearchDebounce = setTimeout(() => applyClanSearch(val), 260);
+    });
+    clansSearchInput.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && clansSearchInput.value) {
+        e.preventDefault();
+        e.stopPropagation();
+        clansSearchInput.value = '';
+        applyClanSearch('');
+      }
+    });
+  }
+  if (clansSearchClear) {
+    clansSearchClear.addEventListener('click', () => {
+      if (clansSearchInput) {
+        clansSearchInput.value = '';
+        clansSearchInput.focus();
+      }
+      applyClanSearch('');
     });
   }
 

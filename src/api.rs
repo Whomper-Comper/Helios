@@ -237,32 +237,46 @@ async fn nation_detail(
     Ok(Json(val))
 }
 
+#[derive(Debug, Deserialize)]
+struct ClansQuery {
+    q: Option<String>,
+    sort: Option<String>,
+    dir: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
 async fn clans_list(
     State(state): State<AppState>,
-    Query(q): Query<NationsQuery>,
+    Query(q): Query<ClansQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
+    let search =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
     let cache_key = format!(
-        "clans:{}:{}:{}:{}",
+        "clans:{}:{}:{}:{}:{}",
+        search.as_deref().unwrap_or("").to_ascii_lowercase(),
         q.sort.as_deref().unwrap_or(""),
         q.dir.as_deref().unwrap_or(""),
         limit,
         offset
     );
-
     if let Some(hit) = state.cache.get(&cache_key).await {
         return Ok(Json(hit));
     }
 
-    let page = db::list_clans(
-        &state.pool,
-        q.sort.as_deref(),
-        q.dir.as_deref(),
+    let filter = db::ClansFilter {
+        q: search,
+        sort: q.sort,
+        dir: q.dir,
         limit,
         offset,
-    )
-    .await?;
+    };
+    let page = db::list_clans(&state.pool, &filter).await?;
     let val = serde_json::to_value(page)?;
     state.cache.insert(cache_key, val.clone()).await;
     Ok(Json(val))
