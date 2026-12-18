@@ -43,6 +43,13 @@ const WINDOW_HOURS: i64 = 24;
 const LIVE_OVERLAP_MINUTES: i64 = 30;
 const DETAIL_BATCH_SIZE: usize = 24;
 const MAX_HTTP_ATTEMPTS: u32 = 5;
+/// `sync_state` key holding `{game_id: failed_attempts}` for detail fetches to retry.
+pub const RETRY_STATE_KEY: &str = "retry_game_ids";
+/// Give up on a game after this many failed retry cycles.
+const MAX_RETRY_CYCLES: u32 = 10;
+/// Upper bound on remembered failures and on retries per cycle.
+const MAX_RETRY_IDS: usize = 5000;
+const RETRY_PER_CYCLE: usize = 200;
 
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
@@ -459,6 +466,7 @@ pub async fn process_window(
     }
 
     let mut ingested_count = 0usize;
+    let mut failed_ids: Vec<String> = Vec::new();
     let sem = Arc::new(Semaphore::new(concurrency));
 
     for chunk in missing.chunks(DETAIL_BATCH_SIZE) {
@@ -497,7 +505,8 @@ pub async fn process_window(
                     debug!(game = %item.game, "game detail not found (404)");
                 }
                 Ok((item, Err(e))) => {
-                    warn!(game = %item.game, error = %e, "failed to fetch game detail");
+                    warn!(game = %item.game, error = %e, "failed to fetch game detail; queued for retry");
+                    failed_ids.push(item.game.clone());
                 }
                 Err(e) => {
                     warn!(error = %e, "detail worker task panicked/cancelled");
@@ -520,7 +529,10 @@ pub async fn process_window(
                     chunk_ingested += 1;
                 }
                 Ok(false) => {}
-                Err(e) => warn!(game = %parsed.external_id, error = %e, "failed to persist match"),
+                Err(e) => {
+                    warn!(game = %parsed.external_id, error = %e, "failed to persist match; queued for retry");
+                    failed_ids.push(parsed.external_id.clone());
+                }
             }
         }
 
@@ -531,7 +543,120 @@ pub async fn process_window(
         }
     }
 
+    if !failed_ids.is_empty() && !*shutdown.borrow() {
+        queue_retry_ids(pool, &failed_ids).await;
+    }
+
     Ok((listed_count, ingested_count))
+}
+
+async fn load_retry_ids(pool: &SqlitePool) -> std::collections::BTreeMap<String, u32> {
+    db::get_sync_state(pool, RETRY_STATE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+async fn save_retry_ids(pool: &SqlitePool, ids: &std::collections::BTreeMap<String, u32>) {
+    let raw = serde_json::to_string(ids).unwrap_or_else(|_| "{}".to_string());
+    if let Err(e) = db::set_sync_state(pool, RETRY_STATE_KEY, &raw).await {
+        warn!(error = %e, "failed to persist retry queue");
+    }
+}
+
+/// Remember games whose detail fetch/persist failed so a later cycle retries them
+/// instead of losing them when the cursor moves past their window.
+pub async fn queue_retry_ids(pool: &SqlitePool, ids: &[String]) {
+    let mut queue = load_retry_ids(pool).await;
+    for id in ids {
+        if queue.len() >= MAX_RETRY_IDS && !queue.contains_key(id) {
+            warn!(game = %id, "retry queue full; dropping failed game");
+            continue;
+        }
+        queue.entry(id.clone()).or_insert(0);
+    }
+    save_retry_ids(pool, &queue).await;
+}
+
+/// Retry previously failed detail fetches (up to `RETRY_PER_CYCLE` per call).
+/// Successful or 404 games leave the queue; others stay until `MAX_RETRY_CYCLES`.
+/// Returns how many games were ingested.
+pub async fn retry_failed_games(
+    client: &OpenFrontClient,
+    pool: &SqlitePool,
+    cache: &ResponseCache,
+    shutdown: &mut watch::Receiver<bool>,
+) -> usize {
+    let mut queue = load_retry_ids(pool).await;
+    if queue.is_empty() {
+        return 0;
+    }
+
+    let ids: Vec<String> = queue.keys().take(RETRY_PER_CYCLE).cloned().collect();
+    let known = db::known_external_ids(pool, &ids).await.unwrap_or_default();
+
+    let mut parsed_batch: Vec<ParsedMatch> = Vec::new();
+    for id in ids {
+        if *shutdown.borrow() {
+            break;
+        }
+        if known.contains(&id) {
+            queue.remove(&id);
+            continue;
+        }
+        match client.fetch_game_detail(&id, shutdown).await {
+            Ok(Some(raw)) => {
+                queue.remove(&id);
+                match openfront::parse_game_detail(&raw, None) {
+                    Ok(parsed) => parsed_batch.push(parsed),
+                    Err(e) => {
+                        warn!(game = %id, error = %e, "retried game failed to parse; dropping")
+                    }
+                }
+            }
+            Ok(None) => {
+                queue.remove(&id);
+            }
+            Err(e) => {
+                let attempts = queue.entry(id.clone()).or_insert(0);
+                *attempts += 1;
+                if *attempts >= MAX_RETRY_CYCLES {
+                    warn!(game = %id, error = %e, "giving up on game after repeated failures");
+                    queue.remove(&id);
+                }
+            }
+        }
+    }
+
+    parsed_batch.sort_by(|a, b| {
+        a.started_at
+            .cmp(&b.started_at)
+            .then_with(|| a.external_id.cmp(&b.external_id))
+    });
+    let mut ingested = 0usize;
+    for parsed in parsed_batch {
+        match db::ingest_match(pool, &parsed).await {
+            Ok(true) => ingested += 1,
+            Ok(false) => {}
+            Err(e) => {
+                warn!(game = %parsed.external_id, error = %e, "failed to persist retried match");
+                queue.entry(parsed.external_id.clone()).or_insert(0);
+            }
+        }
+    }
+
+    save_retry_ids(pool, &queue).await;
+    if ingested > 0 {
+        cache.invalidate_all().await;
+        info!(
+            ingested,
+            remaining = queue.len(),
+            "ingested previously failed matches"
+        );
+    }
+    ingested
 }
 
 /// Main supervised background poller loop (backfill from `2026-11-01T00:00:00Z` -> live polling).
@@ -559,7 +684,11 @@ pub async fn run_poller(
     );
 
     let mut cursor = load_cursor(&pool, "backfill_cursor", cfg.start_floor).await;
-    let _ = db::set_sync_state(&pool, "ingest_mode", "backfill").await;
+    // Only report "backfill" when there is real catch-up work (avoids live -> backfill
+    // flicker on every restart).
+    if cursor < Utc::now() - ChronoDuration::minutes(2) {
+        let _ = db::set_sync_state(&pool, "ingest_mode", "backfill").await;
+    }
 
     // Phase A: Chronological backfill from cursor (>= 2026-11-01T00:00:00Z) -> now.
     loop {
@@ -624,6 +753,8 @@ pub async fn run_poller(
             info!("poller received shutdown in live mode");
             return;
         }
+
+        retry_failed_games(&client, &pool, &cache, &mut shutdown).await;
 
         let now = Utc::now();
         let mut slice_start =
@@ -885,5 +1016,59 @@ mod tests {
         assert_eq!(ids, vec!["gA", "gB", "gC"]);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn retry_queue_ingests_recovered_games_and_drops_missing_ones() {
+        use axum::extract::Path;
+        use axum::http::StatusCode as AxumStatus;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let mock = Router::new().route(
+            "/public/game/{id}",
+            get(|Path(id): Path<String>| async move {
+                if id == "gGone" {
+                    return AxumStatus::NOT_FOUND.into_response();
+                }
+                Json(serde_json::json!({
+                    "info": {
+                        "gameID": id,
+                        "config": { "gameMap": "World", "difficulty": "Hard", "maxPlayers": 2 },
+                        "players": [{ "clientID": "c1", "username": "Galway", "publicID": "pub1" }],
+                        "start": 1793492100000_i64,
+                        "end": 1793492520000_i64,
+                        "duration": 420,
+                        "winner": ["team", "Nations"]
+                    }
+                }))
+                .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let pool = db::init_pool("sqlite::memory:").await.unwrap();
+        let client =
+            OpenFrontClient::new(format!("http://{addr}"), DEFAULT_MAX_REQ_PER_10S).unwrap();
+        let cache = ResponseCache::default();
+        let (_tx, mut rx) = watch::channel(false);
+
+        queue_retry_ids(&pool, &["gBack".to_string(), "gGone".to_string()]).await;
+        assert_eq!(load_retry_ids(&pool).await.len(), 2);
+
+        let ingested = retry_failed_games(&client, &pool, &cache, &mut rx).await;
+        assert_eq!(ingested, 1);
+        assert!(load_retry_ids(&pool).await.is_empty());
+        let known = db::known_external_ids(&pool, &["gBack".into()])
+            .await
+            .unwrap();
+        assert!(known.contains("gBack"));
+
+        server_handle.abort();
     }
 }

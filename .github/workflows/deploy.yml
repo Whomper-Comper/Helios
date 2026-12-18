@@ -28,6 +28,7 @@ jobs:
       - name: Configure SSH key
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
           if [ -z "$DEPLOY_SSH_KEY" ]; then
             echo "Missing DEPLOY_SSH_KEY repository secret." >&2
@@ -36,6 +37,16 @@ jobs:
           mkdir -p ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          # Pin the VM host key when DEPLOY_KNOWN_HOSTS is set (output of `ssh-keyscan -p PORT HOST`).
+          # Without it we fall back to trust-on-first-use, which never really verifies the host.
+          if [ -n "$DEPLOY_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+            chmod 644 ~/.ssh/known_hosts
+            echo "SSH_HOST_KEY_CHECK=yes" >> "$GITHUB_ENV"
+          else
+            echo "::warning::DEPLOY_KNOWN_HOSTS secret not set; SSH host key is not verified."
+            echo "SSH_HOST_KEY_CHECK=accept-new" >> "$GITHUB_ENV"
+          fi
 
       - name: Upload and run update.sh on VM
         env:
@@ -49,13 +60,13 @@ jobs:
           DEPLOY_DIR="/home/${USER}/hvn-elo"
 
           scp -i ~/.ssh/deploy_key -P "$PORT" \
-            -o StrictHostKeyChecking=accept-new \
+            -o StrictHostKeyChecking="$SSH_HOST_KEY_CHECK" \
             -o BatchMode=yes \
             -o ConnectTimeout=30 \
             /tmp/hvn-elo-src.tar.gz "${USER}@${HOST}:/tmp/hvn-elo-src.tar.gz"
 
           ssh -i ~/.ssh/deploy_key -p "$PORT" \
-            -o StrictHostKeyChecking=accept-new \
+            -o StrictHostKeyChecking="$SSH_HOST_KEY_CHECK" \
             -o BatchMode=yes \
             -o ConnectTimeout=30 \
             "${USER}@${HOST}" "bash -s -- '$DEPLOY_DIR'" <<'EOF'
