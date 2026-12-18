@@ -81,8 +81,9 @@ jobs:
 
       - name: Verify live healthcheck
         env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_HEALTH_URL: ${{ secrets.DEPLOY_HEALTH_URL }}
         run: |
-          HOST="${DEPLOY_HOST:-144.22.139.141}"
-          curl -fsS "http://${HOST}/api/health"
+          # Public URL through nginx/HTTPS; update.sh already checked the app port directly.
+          URL="${DEPLOY_HEALTH_URL:-https://helios.teamstats.pro/api/health}"
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$URL"
           echo ""
