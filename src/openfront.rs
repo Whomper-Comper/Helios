@@ -307,7 +307,7 @@ fn normalize_clan_tag(raw: Option<&str>) -> Option<String> {
 fn normalize_handle(raw: Option<&str>, fallback_id: &str) -> String {
     let trimmed = raw.unwrap_or("").trim();
     if trimmed.is_empty() {
-        format!("Player-{}", &fallback_id[..fallback_id.len().min(8)])
+        format!("Player-{}", fallback_id.chars().take(8).collect::<String>())
     } else {
         trimmed.chars().take(64).collect()
     }
@@ -567,6 +567,13 @@ pub fn parse_game_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_handle_does_not_split_multibyte_ids() {
+        assert_eq!(normalize_handle(None, "żółćżółćżółć"), "Player-żółćżółć");
+        assert_eq!(normalize_handle(Some("  "), "abc"), "Player-abc");
+        assert_eq!(normalize_handle(Some(" Bob "), "abc"), "Bob");
+    }
 
     #[test]
     fn parses_humans_victory_with_surviving_and_eliminated_players() {

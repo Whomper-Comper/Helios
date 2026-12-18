@@ -5,7 +5,7 @@
   canvas.className = 'ambient-bg';
   document.body.prepend(canvas);
 
-  const gl = canvas.getContext('webgl', { preserveDrawingBuffer: true });
+  const gl = canvas.getContext('webgl');
   if (!gl) return; // Falls back cleanly to solid --bg-color
 
   const vertexShaderSource = `
@@ -219,6 +219,20 @@
       rafId = requestAnimationFrame(render);
     }
   }
+
+  // Copy the current background into a 2D context. The frame is drawn and read
+  // in the same task, so the WebGL context does not need preserveDrawingBuffer
+  // (which forces an extra buffer copy on every animation frame).
+  window.captureAmbientBg = function captureAmbientBg(ctx2d, width, height) {
+    if (!enabled || canvas.width === 0 || canvas.height === 0) return false;
+    try {
+      drawFrame(prefersReducedMotion ? 0 : performance.now());
+      ctx2d.drawImage(canvas, 0, 0, width, height);
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   window.setAmbientBgEnabled = function setAmbientBgEnabled(next) {
     enabled = Boolean(next);

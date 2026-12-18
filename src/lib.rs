@@ -18,7 +18,7 @@ use crate::api::{AppState, ResponseCache};
 
 const CONTENT_SECURITY_POLICY: &str = concat!(
     "default-src 'self'; ",
-    "script-src 'self' https://cdn.jsdelivr.net; ",
+    "script-src 'self'; ",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; ",
     "font-src 'self' https://fonts.gstatic.com data:; ",
     "img-src 'self' data: blob:; ",

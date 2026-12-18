@@ -943,11 +943,7 @@ pub async fn list_players(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"));
-    let search =
-        f.q.as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{s}%"));
+    let search = normalized_search(f.q.as_deref()).map(|s| like_contains_pattern(&s));
 
     let dir_sql = match f.dir.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("asc") => "ASC",
@@ -983,11 +979,11 @@ pub async fn list_players(
         count_qb
             .push(" AND (p.handle LIKE ")
             .push_bind(pat)
-            .push(" OR p.external_id LIKE ")
+            .push(" ESCAPE '\\' OR p.external_id LIKE ")
             .push_bind(pat)
-            .push(" OR COALESCE(n.name, '') LIKE ")
+            .push(" ESCAPE '\\' OR COALESCE(n.name, '') LIKE ")
             .push_bind(pat)
-            .push(")");
+            .push(" ESCAPE '\\')");
     }
     let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
 
@@ -1012,11 +1008,11 @@ pub async fn list_players(
     if let Some(ref pat) = search {
         qb.push(" AND (r.handle LIKE ")
             .push_bind(pat)
-            .push(" OR r.external_id LIKE ")
+            .push(" ESCAPE '\\' OR r.external_id LIKE ")
             .push_bind(pat)
-            .push(" OR COALESCE(r.nation_name, '') LIKE ")
+            .push(" ESCAPE '\\' OR COALESCE(r.nation_name, '') LIKE ")
             .push_bind(pat)
-            .push(")");
+            .push(" ESCAPE '\\')");
     }
     qb.push(" ORDER BY ").push(order_sql);
     qb.push(" LIMIT ")
@@ -1106,22 +1102,28 @@ pub async fn get_player_detail(
     id_or_external: &str,
 ) -> Result<Option<PlayerDetailResponse>, sqlx::Error> {
     let parsed_id = id_or_external.parse::<i64>().ok();
+    // Rank is computed only for the requested player (rows ahead of it in the
+    // global order, using idx_players_rating) instead of numbering every player.
     let row = sqlx::query(
-        "WITH ranked AS (
+        "WITH target AS (
             SELECT
                 p.id, p.external_id, p.handle, p.region, p.rating, p.rd, p.last_delta,
                 p.wins, p.losses, p.streak, p.games_played, p.updated_at,
                 n.name AS nation_name,
-                CASE WHEN p.games_played > 0 THEN (CAST(p.wins AS REAL) * 100.0 / p.games_played) ELSE 0.0 END AS win_rate,
-                ROW_NUMBER() OVER (ORDER BY p.rating DESC, p.wins DESC, p.id ASC) AS rank
+                CASE WHEN p.games_played > 0 THEN (CAST(p.wins AS REAL) * 100.0 / p.games_played) ELSE 0.0 END AS win_rate
             FROM players p
             LEFT JOIN nations n ON n.id = p.nation_id
+            WHERE p.external_id = ?1 OR (?2 IS NOT NULL AND p.id = ?2)
+            ORDER BY (p.external_id = ?1) DESC
+            LIMIT 1
         )
-        SELECT id, external_id, rank, handle, nation_name, rating, rd, last_delta,
-               wins, losses, streak, games_played, win_rate, region, updated_at
-        FROM ranked
-        WHERE external_id = ?1 OR (?2 IS NOT NULL AND id = ?2)
-        LIMIT 1",
+        SELECT p.id, p.external_id, p.handle, p.nation_name, p.rating, p.rd, p.last_delta,
+               p.wins, p.losses, p.streak, p.games_played, p.win_rate, p.region, p.updated_at,
+               (1 + (SELECT COUNT(*) FROM players q
+                      WHERE q.rating > p.rating
+                         OR (q.rating = p.rating AND (q.wins > p.wins
+                             OR (q.wins = p.wins AND q.id < p.id))))) AS rank
+        FROM target p",
     )
     .bind(id_or_external)
     .bind(parsed_id)
@@ -1229,7 +1231,10 @@ pub struct ClanRow {
     pub tag: String,
     pub avg_rating: f64,
     pub delta: f64,
+    /// Members whose last rated match is inside the `CLAN_ACTIVE_DAYS` window.
     pub active_players: i64,
+    /// All players currently attached to this clan tag (any time).
+    pub members: i64,
     pub wins: i64,
     pub losses: i64,
     pub win_rate: f64,
@@ -1246,6 +1251,8 @@ pub struct ClansPage {
     pub last_sync_at: Option<String>,
     /// Active-player threshold a clan needs to be ranked.
     pub min_clan_players: i64,
+    /// Activity window in days (0 = all members count).
+    pub clan_active_days: i64,
     pub items: Vec<ClanRow>,
 }
 
@@ -1280,15 +1287,53 @@ fn normalized_search(q: Option<&str>) -> Option<String> {
         .map(|s| s.chars().take(64).collect())
 }
 
-/// CTE assigning contiguous global ranks to clans that meet the active-player threshold.
-/// Ranks are computed BEFORE any search filter / pagination so they stay global.
-const RANKED_CLANS_CTE: &str = "WITH ranked_clans AS (
+/// ISO cutoff for "active" clan members (`""` = everyone counts).
+fn clan_activity_cutoff(active_days: i64) -> String {
+    if active_days <= 0 {
+        return String::new();
+    }
+    (Utc::now() - chrono::Duration::days(active_days))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Push the clan CTEs:
+/// - `clan_base`: every clan with `active_players` = members active since `cutoff`
+///   and `members` = all attached players.
+/// - `ranked_clans`: clans meeting `min_players`, with contiguous global ranks computed
+///   BEFORE any search filter / pagination so ranks stay global.
+fn push_clan_ctes(qb: &mut QueryBuilder<'_, Sqlite>, cutoff: &str, min_players: i64) {
+    qb.push(
+        "WITH recent AS (
+            SELECT nation_id, COUNT(*) AS recent_players
+            FROM players
+            WHERE nation_id IS NOT NULL AND updated_at >= ",
+    );
+    qb.push_bind(cutoff.to_string());
+    qb.push(
+        "
+            GROUP BY nation_id
+        ),
+        clan_base AS (
             SELECT
-                id, name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at,
-                CASE WHEN (wins + losses) > 0 THEN (CAST(wins AS REAL) * 100.0 / (wins + losses)) ELSE 0.0 END AS win_rate,
+                c.id, c.name, c.tag, c.avg_rating, c.last_delta,
+                COALESCE(r.recent_players, 0) AS active_players,
+                c.active_players AS members,
+                c.wins, c.losses, c.updated_at,
+                CASE WHEN (c.wins + c.losses) > 0 THEN (CAST(c.wins AS REAL) * 100.0 / (c.wins + c.losses)) ELSE 0.0 END AS win_rate
+            FROM nations c
+            LEFT JOIN recent r ON r.nation_id = c.id
+        ),
+        ranked_clans AS (
+            SELECT
+                id, name, tag, avg_rating, last_delta, active_players, members,
+                wins, losses, updated_at, win_rate,
                 ROW_NUMBER() OVER (ORDER BY avg_rating DESC, wins DESC, id ASC) AS rank
-            FROM nations
-            WHERE active_players >= ";
+            FROM clan_base
+            WHERE active_players >= ",
+    );
+    qb.push_bind(min_players);
+    qb.push("\n        )\n");
+}
 
 fn clan_row_from(r: &sqlx::sqlite::SqliteRow) -> ClanRow {
     let wr: f64 = r.get("win_rate");
@@ -1302,6 +1347,7 @@ fn clan_row_from(r: &sqlx::sqlite::SqliteRow) -> ClanRow {
         avg_rating: r.get("avg_rating"),
         delta: r.get("last_delta"),
         active_players: r.get("active_players"),
+        members: r.get("members"),
         wins: r.get("wins"),
         losses: r.get("losses"),
         win_rate: (wr * 10.0).round() / 10.0,
@@ -1309,16 +1355,31 @@ fn clan_row_from(r: &sqlx::sqlite::SqliteRow) -> ClanRow {
     }
 }
 
-/// Ranked Clan Elo leaderboard (human clans only), using `MIN_CLAN_PLAYERS` from config.
+/// Ranked Clan Elo leaderboard (human clans only), using `MIN_CLAN_PLAYERS` and
+/// `CLAN_ACTIVE_DAYS` from config.
 pub async fn list_clans(pool: &SqlitePool, f: &ClansFilter) -> Result<ClansPage, sqlx::Error> {
-    list_clans_with_min(pool, f, elo::active_config().min_clan_players).await
+    let cfg = elo::active_config();
+    let cutoff = clan_activity_cutoff(cfg.clan_active_days);
+    let mut page = list_clans_with(pool, f, cfg.min_clan_players, &cutoff).await?;
+    page.clan_active_days = cfg.clan_active_days;
+    Ok(page)
 }
 
-/// Same as [`list_clans`] with an explicit active-player threshold.
+/// [`list_clans`] with an explicit threshold and every member counted as active.
 pub async fn list_clans_with_min(
     pool: &SqlitePool,
     f: &ClansFilter,
     min_clan_players: i64,
+) -> Result<ClansPage, sqlx::Error> {
+    list_clans_with(pool, f, min_clan_players, "").await
+}
+
+/// [`list_clans`] with an explicit threshold and activity cutoff (`""` = all members).
+pub async fn list_clans_with(
+    pool: &SqlitePool,
+    f: &ClansFilter,
+    min_clan_players: i64,
+    active_cutoff: &str,
 ) -> Result<ClansPage, sqlx::Error> {
     let min_players = min_clan_players.max(1);
     let search = normalized_search(f.q.as_deref()).map(|s| like_contains_pattern(&s));
@@ -1343,28 +1404,26 @@ pub async fn list_clans_with_min(
         _ => format!("avg_rating {dir_sql}, wins DESC, id ASC"),
     };
 
-    let mut count_qb =
-        QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM nations WHERE active_players >= ");
-    count_qb.push_bind(min_players);
+    let mut count_qb = QueryBuilder::<Sqlite>::new("");
+    push_clan_ctes(&mut count_qb, active_cutoff, min_players);
+    count_qb.push("SELECT COUNT(*) FROM ranked_clans WHERE 1=1");
     if let Some(ref pat) = search {
         count_qb
             .push(" AND LOWER(tag) LIKE LOWER(")
-            .push_bind(pat)
+            .push_bind(pat.clone())
             .push(") ESCAPE '\\'");
     }
     let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
 
-    let mut qb = QueryBuilder::<Sqlite>::new(RANKED_CLANS_CTE);
-    qb.push_bind(min_players);
+    let mut qb = QueryBuilder::<Sqlite>::new("");
+    push_clan_ctes(&mut qb, active_cutoff, min_players);
     qb.push(
-        "
-        )
-        SELECT id, rank, name, tag, avg_rating, last_delta, active_players, wins, losses, win_rate, updated_at
+        "SELECT id, rank, name, tag, avg_rating, last_delta, active_players, members, wins, losses, win_rate, updated_at
         FROM ranked_clans WHERE 1=1",
     );
     if let Some(ref pat) = search {
         qb.push(" AND LOWER(tag) LIKE LOWER(")
-            .push_bind(pat)
+            .push_bind(pat.clone())
             .push(") ESCAPE '\\'");
     }
     qb.push(" ORDER BY ").push(order_sql);
@@ -1385,6 +1444,7 @@ pub async fn list_clans_with_min(
         elo_version: elo::active_elo_version(),
         last_sync_at,
         min_clan_players: min_players,
+        clan_active_days: 0,
         items,
     })
 }
@@ -1395,6 +1455,7 @@ pub struct ClanDetailResponse {
     pub clan: ClanRow,
     pub elo_version: &'static str,
     pub min_clan_players: i64,
+    pub clan_active_days: i64,
     pub top_roster: Vec<PlayerRow>,
 }
 
@@ -1404,38 +1465,51 @@ pub async fn get_clan_detail(
     pool: &SqlitePool,
     id_or_tag: &str,
 ) -> Result<Option<ClanDetailResponse>, sqlx::Error> {
-    get_clan_detail_with_min(pool, id_or_tag, elo::active_config().min_clan_players).await
+    let cfg = elo::active_config();
+    let cutoff = clan_activity_cutoff(cfg.clan_active_days);
+    let mut detail = get_clan_detail_with(pool, id_or_tag, cfg.min_clan_players, &cutoff).await?;
+    if let Some(d) = detail.as_mut() {
+        d.clan_active_days = cfg.clan_active_days;
+    }
+    Ok(detail)
 }
 
-/// Same as [`get_clan_detail`] with an explicit active-player threshold.
+/// [`get_clan_detail`] with an explicit threshold and every member counted as active.
 pub async fn get_clan_detail_with_min(
     pool: &SqlitePool,
     id_or_tag: &str,
     min_clan_players: i64,
 ) -> Result<Option<ClanDetailResponse>, sqlx::Error> {
+    get_clan_detail_with(pool, id_or_tag, min_clan_players, "").await
+}
+
+/// [`get_clan_detail`] with an explicit threshold and activity cutoff.
+pub async fn get_clan_detail_with(
+    pool: &SqlitePool,
+    id_or_tag: &str,
+    min_clan_players: i64,
+    active_cutoff: &str,
+) -> Result<Option<ClanDetailResponse>, sqlx::Error> {
     let min_players = min_clan_players.max(1);
     let parsed_id = id_or_tag.trim().parse::<i64>().ok();
     let upper = id_or_tag.trim().to_ascii_uppercase();
 
-    let mut qb = QueryBuilder::<Sqlite>::new(RANKED_CLANS_CTE);
-    qb.push_bind(min_players);
+    let mut qb = QueryBuilder::<Sqlite>::new("");
+    push_clan_ctes(&mut qb, active_cutoff, min_players);
     qb.push(
-        "
-        )
-        SELECT n.id, r.rank, n.name, n.tag, n.avg_rating, n.last_delta, n.active_players,
-               n.wins, n.losses, n.updated_at,
-               CASE WHEN (n.wins + n.losses) > 0 THEN (CAST(n.wins AS REAL) * 100.0 / (n.wins + n.losses)) ELSE 0.0 END AS win_rate
-        FROM nations n
-        LEFT JOIN ranked_clans r ON r.id = n.id
-        WHERE UPPER(n.tag) = ",
+        "SELECT b.id, r.rank, b.name, b.tag, b.avg_rating, b.last_delta, b.active_players,
+               b.members, b.wins, b.losses, b.updated_at, b.win_rate
+        FROM clan_base b
+        LEFT JOIN ranked_clans r ON r.id = b.id
+        WHERE UPPER(b.tag) = ",
     );
-    qb.push_bind(&upper);
+    qb.push_bind(upper.clone());
     qb.push(" OR (");
     qb.push_bind(parsed_id);
-    qb.push(" IS NOT NULL AND n.id = ");
+    qb.push(" IS NOT NULL AND b.id = ");
     qb.push_bind(parsed_id);
-    qb.push(") ORDER BY (UPPER(n.tag) = ");
-    qb.push_bind(&upper);
+    qb.push(") ORDER BY (UPPER(b.tag) = ");
+    qb.push_bind(upper);
     qb.push(") DESC LIMIT 1");
 
     let row = qb.build().fetch_optional(pool).await?;
@@ -1447,20 +1521,24 @@ pub async fn get_clan_detail_with_min(
     let nid = clan.id;
 
     let roster_rows = sqlx::query(
-        "WITH ranked AS (
+        "WITH roster AS (
             SELECT
                 p.id, p.external_id, p.handle, p.region, p.rating, p.rd, p.last_delta,
-                p.wins, p.losses, p.streak, p.games_played, p.updated_at, p.nation_id,
-                CASE WHEN p.games_played > 0 THEN (CAST(p.wins AS REAL) * 100.0 / p.games_played) ELSE 0.0 END AS win_rate,
-                ROW_NUMBER() OVER (ORDER BY p.rating DESC, p.wins DESC, p.id ASC) AS rank
+                p.wins, p.losses, p.streak, p.games_played, p.updated_at,
+                CASE WHEN p.games_played > 0 THEN (CAST(p.wins AS REAL) * 100.0 / p.games_played) ELSE 0.0 END AS win_rate
             FROM players p
+            WHERE p.nation_id = ?1
+            ORDER BY p.rating DESC, p.wins DESC, p.id ASC
+            LIMIT 25
         )
-        SELECT id, external_id, rank, handle, rating, rd, last_delta,
-               wins, losses, streak, games_played, win_rate, region, updated_at
-        FROM ranked
-        WHERE nation_id = ?1
-        ORDER BY rating DESC, wins DESC
-        LIMIT 25",
+        SELECT p.id, p.external_id, p.handle, p.rating, p.rd, p.last_delta,
+               p.wins, p.losses, p.streak, p.games_played, p.win_rate, p.region, p.updated_at,
+               (1 + (SELECT COUNT(*) FROM players q
+                      WHERE q.rating > p.rating
+                         OR (q.rating = p.rating AND (q.wins > p.wins
+                             OR (q.wins = p.wins AND q.id < p.id))))) AS rank
+        FROM roster p
+        ORDER BY p.rating DESC, p.wins DESC, p.id ASC",
     )
     .bind(nid)
     .fetch_all(pool)
@@ -1497,6 +1575,7 @@ pub async fn get_clan_detail_with_min(
         clan,
         elo_version: elo::active_elo_version(),
         min_clan_players: min_players,
+        clan_active_days: 0,
         top_roster,
     }))
 }
@@ -2236,16 +2315,47 @@ mod tests {
     }
 
     async fn seed_clan(pool: &SqlitePool, tag: &str, active_players: i64, avg_rating: f64) {
-        sqlx::query(
+        seed_clan_with_activity(pool, tag, active_players, 0, avg_rating).await;
+    }
+
+    /// Clan with `recent` members last seen 2026-12-10 and `stale` members last seen 2026-10-01.
+    async fn seed_clan_with_activity(
+        pool: &SqlitePool,
+        tag: &str,
+        recent: i64,
+        stale: i64,
+        avg_rating: f64,
+    ) {
+        let res = sqlx::query(
             "INSERT INTO nations (name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at)
              VALUES (?1, ?1, ?2, 0.0, ?3, 3, 1, '2026-12-01T00:00:00Z')",
         )
         .bind(tag)
         .bind(avg_rating)
-        .bind(active_players)
+        .bind(recent + stale)
         .execute(pool)
         .await
         .unwrap();
+        let clan_id = res.last_insert_rowid();
+        for i in 0..(recent + stale) {
+            let seen = if i < recent {
+                "2026-12-10T00:00:00.000Z"
+            } else {
+                "2026-10-01T00:00:00.000Z"
+            };
+            sqlx::query(
+                "INSERT INTO players (external_id, handle, clan_tag, nation_id, region, rating, rd,
+                    last_delta, wins, losses, streak, games_played, updated_at)
+                 VALUES (?1, ?1, ?2, ?3, 'GLOBAL', 1500, 350, 0, 1, 0, 1, 1, ?4)",
+            )
+            .bind(format!("{tag}-{i}"))
+            .bind(tag)
+            .bind(clan_id)
+            .bind(seen)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
     }
 
     async fn seeded_clan_pool() -> SqlitePool {
@@ -2456,5 +2566,102 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn targeted_ranks_match_the_global_leaderboard() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        seed_clan_with_activity(&pool, "AAA", 3, 0, 1500.0).await;
+        seed_clan_with_activity(&pool, "BBB", 3, 0, 1500.0).await;
+        // Spread ratings with ties on rating and wins so every tie-break is used.
+        let tweaks = [
+            ("AAA-0", 1800.0, 5),
+            ("AAA-1", 1600.0, 2),
+            ("AAA-2", 1600.0, 2),
+            ("BBB-0", 1700.0, 1),
+            ("BBB-1", 1600.0, 4),
+            ("BBB-2", 1400.0, 9),
+        ];
+        for (ext, rating, wins) in tweaks {
+            sqlx::query("UPDATE players SET rating = ?2, wins = ?3 WHERE external_id = ?1")
+                .bind(ext)
+                .bind(rating)
+                .bind(wins)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let filter = PlayersFilter {
+            limit: 50,
+            ..Default::default()
+        };
+        let page = list_players(&pool, &filter).await.unwrap();
+        assert_eq!(page.items.len(), 6);
+        for p in &page.items {
+            let detail = get_player_detail(&pool, &p.external_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(detail.player.rank, p.rank, "player {}", p.external_id);
+        }
+        let clan = get_clan_detail_with_min(&pool, "AAA", 1)
+            .await
+            .unwrap()
+            .unwrap();
+        for r in &clan.top_roster {
+            let global = page
+                .items
+                .iter()
+                .find(|p| p.external_id == r.external_id)
+                .unwrap();
+            assert_eq!(r.rank, global.rank, "roster {}", r.external_id);
+        }
+        let ranks: Vec<_> = clan.top_roster.iter().map(|r| r.rank).collect();
+        assert_eq!(ranks, [1, 4, 5]);
+
+        // LIKE wildcards in the search box are matched literally.
+        let pct = PlayersFilter {
+            q: Some("%".to_string()),
+            limit: 50,
+            ..Default::default()
+        };
+        assert_eq!(list_players(&pool, &pct).await.unwrap().total, 0);
+        let under = PlayersFilter {
+            q: Some("A_A".to_string()),
+            limit: 50,
+            ..Default::default()
+        };
+        assert_eq!(list_players(&pool, &under).await.unwrap().total, 0);
+    }
+
+    #[tokio::test]
+    async fn only_recently_active_members_count_toward_ranking() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        // 8 recent + 10 stale members: 18 total, but only 8 active in the window.
+        seed_clan_with_activity(&pool, "OLDGUARD", 8, 10, 1900.0).await;
+        seed_clan_with_activity(&pool, "FRESH", 12, 0, 1700.0).await;
+        let cutoff = "2026-11-18T00:00:00.000Z";
+
+        let page = list_clans_with(&pool, &clans_filter(None), 11, cutoff)
+            .await
+            .unwrap();
+        let tags: Vec<&str> = page.items.iter().map(|c| c.tag.as_str()).collect();
+        assert_eq!(tags, ["FRESH"]);
+        assert_eq!(page.items[0].active_players, 12);
+        assert_eq!(page.items[0].members, 12);
+
+        let old = get_clan_detail_with(&pool, "oldguard", 11, cutoff)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!old.clan.is_ranked);
+        assert_eq!(old.clan.active_players, 8);
+        assert_eq!(old.clan.members, 18);
+
+        // Without a window every member counts and OLDGUARD is ranked #1.
+        let all = list_clans_with(&pool, &clans_filter(None), 11, "")
+            .await
+            .unwrap();
+        assert_eq!(all.items[0].tag, "OLDGUARD");
     }
 }

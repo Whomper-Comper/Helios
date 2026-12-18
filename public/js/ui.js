@@ -56,6 +56,7 @@
       dir: 'desc',
       q: '',
       minClanPlayers: 11,
+      clanActiveDays: 30,
       lastSyncAt: null,
       eloVersion: 'hvn-teammate-v1',
       loading: false,
@@ -601,7 +602,11 @@
       meta.textContent = `${formatInt(cState.total)} ${noun} · ${syncText} · ${cState.eloVersion}`;
     }
     const note = document.getElementById('clans-threshold-note');
-    if (note) note.textContent = `Only clans with ${cState.minClanPlayers}+ active players are ranked.`;
+    if (note) {
+      const days = Number(cState.clanActiveDays) || 0;
+      const activeWindow = days > 0 ? ` (played in the last ${days} days)` : '';
+      note.textContent = `Only clans with ${cState.minClanPlayers}+ active players${activeWindow} are ranked.`;
+    }
 
     if (cState.loading && !cState.items.length) {
       renderSkeletonRows(tbody, 8, 10);
@@ -667,6 +672,7 @@
       cState.items = data.items || [];
       cState.total = data.total || 0;
       if (data.minClanPlayers) cState.minClanPlayers = data.minClanPlayers;
+      if (data.clanActiveDays != null) cState.clanActiveDays = data.clanActiveDays;
       cState.lastSyncAt = data.lastSyncAt || null;
       cState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
       cState.loaded = true;
@@ -1097,7 +1103,7 @@
         modalSummary.innerHTML = `
           ${rankHtml}
           <span>Avg Rating: <strong>${formatRating(c.avgRating)}</strong></span>
-          <span>Players: <strong>${formatInt(c.activePlayers)}</strong></span>
+          <span>Active players: <strong>${formatInt(c.activePlayers)}</strong>${c.members != null && c.members !== c.activePlayers ? ` of ${formatInt(c.members)}` : ''}</span>
           <span>Record: <strong>${c.wins}W-${c.losses}L (${Number(c.winRate || 0).toFixed(1)}%)</strong></span>
           <span>Delta: ${formatDelta(c.delta)}</span>
         `;
@@ -1472,6 +1478,8 @@
   wireTableSearch('clans-search-input', 'clans-search-clear', state.clans, loadClans);
   wireTableSearch('ai-maps-search-input', 'ai-maps-search-clear', state.aiMaps, loadAiMaps);
 
+  // Optional region filter (the ingester only stores GLOBAL today, so the
+  // control is not rendered; this keeps working if it is added back).
   const regionSelect = document.getElementById('player-region-filter');
   if (regionSelect) {
     regionSelect.addEventListener('change', e => {
@@ -1635,6 +1643,14 @@
   // ── Initial Boot & Periodic Health Refresh ──────────────────────
   loadHealth();
   renderRoute(window.location.pathname);
-  setInterval(loadHealth, 15000);
-  setInterval(tickLiveRelativeTimes, 1000);
+  // Background tabs skip polling; a fresh health check runs when the tab returns.
+  setInterval(() => {
+    if (!document.hidden) loadHealth();
+  }, 15000);
+  setInterval(() => {
+    if (!document.hidden) tickLiveRelativeTimes();
+  }, 1000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) loadHealth();
+  });
 })();

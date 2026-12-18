@@ -116,11 +116,15 @@
     let stoleAmbient = false;
 
     if (ambientCanvas && ambientCanvas.style.display !== 'none' && ambientCanvas.width > 0 && ambientCanvas.height > 0) {
-      try {
-        sCtx.drawImage(ambientCanvas, 0, 0, cols, rows);
-        stoleAmbient = true;
-      } catch {
-        stoleAmbient = false;
+      if (typeof window.captureAmbientBg === 'function') {
+        stoleAmbient = window.captureAmbientBg(sCtx, cols, rows);
+      } else {
+        try {
+          sCtx.drawImage(ambientCanvas, 0, 0, cols, rows);
+          stoleAmbient = true;
+        } catch {
+          stoleAmbient = false;
+        }
       }
     }
 

@@ -19,6 +19,9 @@ use crate::elo;
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Short-TTL in-memory cache keeping the ARM64 VM snappy under traffic spikes.
+/// Hard cap on cached responses; search queries create one entry each.
+const MAX_CACHE_ENTRIES: usize = 512;
+
 #[derive(Debug)]
 pub struct ResponseCache {
     ttl: Duration,
@@ -45,9 +48,20 @@ impl ResponseCache {
 
     pub async fn insert(&self, key: String, val: serde_json::Value) {
         let mut guard = self.entries.write().await;
-        if guard.len() > 512 {
+        if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&key) {
             let ttl = self.ttl;
             guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                // Still full of fresh entries (e.g. many distinct search
+                // queries): drop the oldest ones so memory stays bounded.
+                let mut by_age: Vec<(Instant, String)> =
+                    guard.iter().map(|(k, (ts, _))| (*ts, k.clone())).collect();
+                by_age.sort_by_key(|(ts, _)| *ts);
+                let excess = guard.len() + 1 - MAX_CACHE_ENTRIES / 2;
+                for (_, k) in by_age.into_iter().take(excess) {
+                    guard.remove(&k);
+                }
+            }
         }
         guard.insert(key, (Instant::now(), val));
     }
@@ -405,5 +419,22 @@ impl IntoResponse for ApiError {
             Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
         (status, Json(serde_json::json!({ "error": msg }))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cache_stays_bounded_with_many_fresh_entries() {
+        let cache = ResponseCache::new(Duration::from_secs(3600));
+        for i in 0..(MAX_CACHE_ENTRIES * 3) {
+            cache.insert(format!("k{i}"), serde_json::json!(i)).await;
+        }
+        let len = cache.entries.read().await.len();
+        assert!(len <= MAX_CACHE_ENTRIES, "cache grew to {len}");
+        let last = format!("k{}", MAX_CACHE_ENTRIES * 3 - 1);
+        assert!(cache.get(&last).await.is_some());
     }
 }
