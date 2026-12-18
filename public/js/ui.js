@@ -33,6 +33,20 @@
       loaded: false,
       error: null
     },
+    aiMaps: {
+      items: [],
+      total: 0,
+      offset: 0,
+      limit: PAGE_SIZE,
+      sort: 'rank',
+      dir: 'asc',
+      q: '',
+      lastSyncAt: null,
+      eloVersion: 'hvn-teammate-v1',
+      loading: false,
+      loaded: false,
+      error: null
+    },
     clans: {
       items: [],
       total: 0,
@@ -489,6 +503,92 @@
     }
   }
 
+  // ── AI by Map Table ─────────────────────────────────────────────
+  function renderAiMaps() {
+    const tbody = document.getElementById('ai-maps-tbody');
+    const meta = document.getElementById('ai-maps-meta');
+    const aState = state.aiMaps;
+    if (!tbody) return;
+
+    if (meta && aState.loaded) {
+      const syncText = aState.lastSyncAt ? `Last synced: ${formatRelativeTime(aState.lastSyncAt)}` : 'Syncing…';
+      meta.textContent = `${formatInt(aState.total)} map + difficulty groups · ${syncText}`;
+    }
+
+    if (aState.loading && !aState.items.length) {
+      renderSkeletonRows(tbody, 7, 8);
+      return;
+    }
+
+    if (!aState.items.length) {
+      const emptyText = aState.q
+        ? `No maps found for '${escapeHtml(aState.q)}'.`
+        : 'No AI nation match data indexed yet.';
+      tbody.innerHTML = `<tr class="table-status-row"><td colspan="7">${emptyText}</td></tr>`;
+      renderPagination('ai-maps-pagination', aState, offset => {
+        aState.offset = offset;
+        loadAiMaps();
+      });
+      return;
+    }
+
+    tbody.innerHTML = aState.items.map((m, idx) => `
+      <tr class="animated-row" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="aimap" data-id="${escapeHtml(m.id)}">
+        <td class="td-center">#${m.rank.toLocaleString()}</td>
+        <td class="td-left"><strong>${escapeHtml(m.map)}</strong></td>
+        <td class="td-center col-divider"><span class="badge">${escapeHtml(m.difficulty)}</span></td>
+        <td class="td-right col-divider">${formatInt(m.matches)}</td>
+        <td class="td-right col-divider">${m.wins}-${m.losses}</td>
+        <td class="td-right col-divider">${Number(m.winRate || 0).toFixed(1)}%</td>
+        <td class="td-right col-divider">${formatDuration(m.avgDurationSecs)}</td>
+      </tr>
+    `).join('');
+
+    renderPagination('ai-maps-pagination', aState, offset => {
+      aState.offset = offset;
+      loadAiMaps();
+    });
+  }
+
+  let aiMapsReqId = 0;
+  async function loadAiMaps() {
+    const reqId = ++aiMapsReqId;
+    const aState = state.aiMaps;
+    aState.loading = true;
+    aState.error = null;
+    setStatusError('ai-maps-status', null);
+    setRefreshSpinning('aiMaps', true);
+    if (!aState.items.length) renderAiMaps();
+
+    const params = new URLSearchParams({
+      sort: aState.sort,
+      dir: aState.dir,
+      limit: String(aState.limit),
+      offset: String(aState.offset)
+    });
+    if (aState.q) params.set('q', aState.q);
+
+    try {
+      const data = await fetchJson(`/api/ai-maps?${params.toString()}`);
+      if (reqId !== aiMapsReqId) return;
+      aState.items = data.items || [];
+      aState.total = data.total || 0;
+      aState.lastSyncAt = data.lastSyncAt || null;
+      aState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
+      aState.loaded = true;
+    } catch (err) {
+      if (reqId !== aiMapsReqId) return;
+      aState.error = err.message || 'Failed to load AI standings by map.';
+      setStatusError('ai-maps-status', `Could not load AI standings by map: ${aState.error}`, loadAiMaps);
+    } finally {
+      if (reqId === aiMapsReqId) {
+        aState.loading = false;
+        setRefreshSpinning('aiMaps', false);
+        renderAiMaps();
+      }
+    }
+  }
+
   // ── Clans Table ─────────────────────────────────────────────────
   function renderClans() {
     const tbody = document.getElementById('clans-tbody');
@@ -806,15 +906,17 @@
     state.modal.open = true;
     state.modal.type = type;
     state.modal.id = normalizedId;
-    state.modal.returnPath = type === 'nation' ? '/nations' : type === 'clan' ? '/clans' : '/players';
-
-    const segment = type === 'nation' ? 'nations' : type === 'clan' ? 'clans' : 'players';
+    const MODAL_SEGMENTS = { nation: 'nations', clan: 'clans', aimap: 'ai-maps', player: 'players' };
+    const segment = MODAL_SEGMENTS[type] || 'players';
+    state.modal.returnPath = `/${segment}`;
     const targetPath = `/${segment}/${encodeURIComponent(normalizedId)}`;
     if (pushUrl && window.location.pathname !== targetPath) {
       window.history.pushState({ path: targetPath }, '', targetPath);
     }
 
-    modalTitle.textContent = type === 'nation'
+    modalTitle.textContent = type === 'aimap'
+      ? `Loading ${normalizedId.replace('::', ' · ')}…`
+      : type === 'nation'
       ? `Loading AI Nation [${normalizedId}]…`
       : type === 'clan'
         ? `Loading Clan [${normalizedId}]…`
@@ -940,6 +1042,48 @@
           : '<div class="status-bar info">No recent matches recorded for this AI nation tier yet.</div>';
 
         modalBody.innerHTML = matchesHtml;
+      } else if (type === 'aimap') {
+        const detail = await fetchJson(`/api/ai-maps/${encodeURIComponent(normalizedId)}`);
+        if (reqId !== modalReqId) return;
+        const g = detail.group;
+        const recent = detail.recentMatches || [];
+        document.title = `${g.map} (${g.difficulty}) — AI by Map — HvN Elo`;
+        modalTitle.textContent = `AI Nations · ${g.map} (${g.difficulty})`;
+        modalSummary.innerHTML = `
+          <span>Rank: <strong>#${g.rank.toLocaleString()}</strong></span>
+          <span>Matches: <strong>${formatInt(g.matches)}</strong></span>
+          <span>AI record: <strong>${g.wins}W-${g.losses}L (${Number(g.winRate || 0).toFixed(1)}%)</strong></span>
+          <span>Avg Duration: <strong>${formatDuration(g.avgDurationSecs)}</strong></span>
+        `;
+        modalBody.innerHTML = recent.length
+          ? `
+            <div class="modal-section-title">Recent Matches (${recent.length})</div>
+            <div class="modal-mini-table-wrap">
+              <table class="modal-mini-table">
+                <thead>
+                  <tr>
+                    <th class="th-left">Mode</th>
+                    <th class="th-center">Result</th>
+                    <th class="th-left">Humans</th>
+                    <th class="th-right">Duration</th>
+                    <th class="th-right">Ended</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${recent.map(m => `
+                    <tr>
+                      <td class="td-left">${escapeHtml(m.mode)}</td>
+                      <td class="td-center ${!m.humansWon ? 'val-pos' : 'val-neg'}">${!m.humansWon ? 'NATIONS WIN' : 'HUMANS WIN'}</td>
+                      <td class="td-left">${escapeHtml(m.humansWon ? m.winner : m.runnerUp)}</td>
+                      <td class="td-right">${formatDuration(m.durationSecs)}</td>
+                      <td class="td-right" title="${escapeHtml(m.endedAt)}" data-rel-iso="${escapeHtml(m.endedAt)}">${formatRelativeTime(m.endedAt)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `
+          : '<div class="status-bar info">No recent matches recorded for this map and difficulty yet.</div>';
       } else if (type === 'clan') {
         const detail = await fetchJson(`/api/clans/${encodeURIComponent(normalizedId)}`);
         if (reqId !== modalReqId) return;
@@ -1038,7 +1182,7 @@
     if (detailDialog.open) {
       detailDialog.close();
     }
-    if (updateUrl && /^\/(players|nations|clans)\/[^/]+/.test(window.location.pathname)) {
+    if (updateUrl && /^\/(players|nations|clans|ai-maps)\/[^/]+/.test(window.location.pathname)) {
       window.navigateTo(returnPath, true);
     }
   }
@@ -1095,6 +1239,7 @@
     '/': { panel: 'home', title: 'HvN Elo — Unofficial Human vs Nation Tracker' },
     '/players': { panel: 'players', title: 'Player Leaderboard — HvN Elo' },
     '/nations': { panel: 'nations', title: 'Nation Standings — HvN Elo' },
+    '/ai-maps': { panel: 'ai-maps', title: 'AI Nations by Map — HvN Elo' },
     '/clans': { panel: 'clans', title: 'Clan Standings — HvN Elo' },
     '/matches': { panel: 'matches', title: 'Recent Matches — HvN Elo' },
     '/legal': { panel: 'legal', title: 'Legal & Disclaimer — HvN Elo' },
@@ -1126,6 +1271,16 @@
     const playerMatch = normalized.match(/^\/players\/([^/]+)$/);
     const nationMatch = normalized.match(/^\/nations\/([^/]+)$/);
     const clanMatch = normalized.match(/^\/clans\/([^/]+)$/);
+    const aiMapMatch = normalized.match(/^\/ai-maps\/([^/]+)$/);
+
+    if (aiMapMatch) {
+      activatePanel('ai-maps');
+      updateActiveNav('/ai-maps');
+      if (!state.aiMaps.loaded) loadAiMaps();
+      openModal('aimap', decodeURIComponent(aiMapMatch[1]), false);
+      clearSearch();
+      return;
+    }
 
     if (playerMatch) {
       activatePanel('players');
@@ -1163,6 +1318,7 @@
       if (route.panel === 'players' && !state.players.loaded) loadPlayers();
       if (route.panel === 'nations' && !state.nations.loaded) loadNations();
       if (route.panel === 'clans' && !state.clans.loaded) loadClans();
+      if (route.panel === 'ai-maps' && !state.aiMaps.loaded) loadAiMaps();
       if (route.panel === 'matches' && !state.matches.loaded) loadMatches();
     } else {
       activatePanel('not-found');
@@ -1206,7 +1362,7 @@
         target.dir = target.dir === 'asc' ? 'desc' : 'asc';
       } else {
         target.sort = key;
-        target.dir = key === 'rank' || key === 'name' ? 'asc' : 'desc';
+        target.dir = key === 'rank' || key === 'name' || key === 'map' ? 'asc' : 'desc';
       }
       target.offset = 0;
       th.closest('tr').querySelectorAll('th').forEach(h => h.classList.remove('sorted-asc', 'sorted-desc'));
@@ -1214,6 +1370,7 @@
       if (table === 'players') loadPlayers();
       if (table === 'nations') loadNations();
       if (table === 'clans') loadClans();
+      if (table === 'aiMaps') loadAiMaps();
     });
   });
 
@@ -1273,43 +1430,47 @@
     });
   }
 
-  // Server-side Clan Elo search (tag), same debounce as Players.
-  const clansSearchInput = document.getElementById('clans-search-input');
-  const clansSearchClear = document.getElementById('clans-search-clear');
-  let clansSearchDebounce = null;
-  function applyClanSearch(val) {
-    clearTimeout(clansSearchDebounce);
-    if (clansSearchClear) clansSearchClear.classList.toggle('hidden', !val);
-    if (val === state.clans.q) return;
-    state.clans.q = val;
-    state.clans.offset = 0; // keep sort column/direction, reset to page 1
-    loadClans();
+  // Server-side table search with × clear + Esc, same debounce as Players.
+  function wireTableSearch(inputId, clearId, tableState, load) {
+    const input = document.getElementById(inputId);
+    const clearBtn = document.getElementById(clearId);
+    let debounce = null;
+    function apply(val) {
+      clearTimeout(debounce);
+      if (clearBtn) clearBtn.classList.toggle('hidden', !val);
+      if (val === tableState.q) return;
+      tableState.q = val;
+      tableState.offset = 0; // keep sort column/direction, reset to page 1
+      load();
+    }
+    if (input) {
+      input.addEventListener('input', e => {
+        clearTimeout(debounce);
+        const val = e.target.value.trim();
+        if (clearBtn) clearBtn.classList.toggle('hidden', !e.target.value);
+        debounce = setTimeout(() => apply(val), 260);
+      });
+      input.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && input.value) {
+          e.preventDefault();
+          e.stopPropagation();
+          input.value = '';
+          apply('');
+        }
+      });
+    }
+    if (clearBtn) {
+      clearBtn.addEventListener('click', () => {
+        if (input) {
+          input.value = '';
+          input.focus();
+        }
+        apply('');
+      });
+    }
   }
-  if (clansSearchInput) {
-    clansSearchInput.addEventListener('input', e => {
-      clearTimeout(clansSearchDebounce);
-      const val = e.target.value.trim();
-      if (clansSearchClear) clansSearchClear.classList.toggle('hidden', !e.target.value);
-      clansSearchDebounce = setTimeout(() => applyClanSearch(val), 260);
-    });
-    clansSearchInput.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && clansSearchInput.value) {
-        e.preventDefault();
-        e.stopPropagation();
-        clansSearchInput.value = '';
-        applyClanSearch('');
-      }
-    });
-  }
-  if (clansSearchClear) {
-    clansSearchClear.addEventListener('click', () => {
-      if (clansSearchInput) {
-        clansSearchInput.value = '';
-        clansSearchInput.focus();
-      }
-      applyClanSearch('');
-    });
-  }
+  wireTableSearch('clans-search-input', 'clans-search-clear', state.clans, loadClans);
+  wireTableSearch('ai-maps-search-input', 'ai-maps-search-clear', state.aiMaps, loadAiMaps);
 
   const regionSelect = document.getElementById('player-region-filter');
   if (regionSelect) {
@@ -1327,6 +1488,7 @@
       if (target === 'players') loadPlayers();
       else if (target === 'nations') loadNations();
       else if (target === 'clans') loadClans();
+      else if (target === 'aiMaps') loadAiMaps();
       else if (target === 'matches') loadMatches();
       else {
         loadPlayers();

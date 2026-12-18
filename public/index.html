@@ -25,6 +25,7 @@
             <a class="nav-link" href="/" data-route="/">Overview</a>
             <a class="nav-link" href="/players" data-route="/players">Players</a>
             <a class="nav-link" href="/nations" data-route="/nations">Nations</a>
+            <a class="nav-link" href="/ai-maps" data-route="/ai-maps">AI by Map</a>
             <a class="nav-link" href="/clans" data-route="/clans">Clans</a>
             <a class="nav-link" href="/matches" data-route="/matches">Matches</a>
           </nav>
@@ -227,6 +228,50 @@
           </table>
           <div class="pagination-bar" id="nations-pagination"></div>
           <p class="table-hint">Click any nation row to inspect recent HvN matches</p>
+        </div>
+      </section>
+
+      <!-- AI by Map Panel (AI Nations grouped by map + difficulty) -->
+      <section id="panel-ai-maps" class="tab-panel">
+        <div class="panel-header">
+          <div class="panel-title-area">
+            <h2><span class="material-symbols-outlined panel-icon" style="color:var(--accent-purp)">map</span> AI Nations by Map</h2>
+            <div class="panel-meta" id="ai-maps-meta">Loading AI standings by map…</div>
+            <div class="panel-subtitle">How often the AI Nations win on each map and difficulty. Ranked by AI win rate, smoothed so maps with only a few games do not jump to the top.</div>
+          </div>
+          <div class="panel-controls">
+            <div class="control-pair">
+              <label for="ai-maps-search-input">Find:</label>
+              <span class="search-input-wrap">
+                <input type="search" id="ai-maps-search-input" class="compact-input" style="width:170px" placeholder="Search map…" autocomplete="off" />
+                <button type="button" id="ai-maps-search-clear" class="search-clear-btn hidden" aria-label="Clear map search" title="Clear (Esc)">×</button>
+              </span>
+            </div>
+            <button class="refresh-btn" data-refresh="aiMaps" title="Refresh AI by map">
+              <span class="material-symbols-outlined">refresh</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="ai-maps-status" class="status-bar error hidden"></div>
+
+        <div class="table-container sleek-card">
+          <table>
+            <thead>
+              <tr>
+                <th class="sortable th-center sorted-asc" data-table="aiMaps" data-key="rank" style="width:68px">Rank</th>
+                <th class="sortable th-left" data-table="aiMaps" data-key="map">Map</th>
+                <th class="sortable th-center col-divider" data-table="aiMaps" data-key="difficulty" style="width:120px">Difficulty</th>
+                <th class="sortable th-right col-divider" data-table="aiMaps" data-key="matches" style="width:105px">Matches</th>
+                <th class="th-right col-divider" style="width:110px">AI W-L</th>
+                <th class="sortable th-right col-divider" data-table="aiMaps" data-key="winRate" style="width:110px">AI Win %</th>
+                <th class="sortable th-right col-divider" data-table="aiMaps" data-key="avgDuration" style="width:120px">Avg Duration</th>
+              </tr>
+            </thead>
+            <tbody id="ai-maps-tbody"></tbody>
+          </table>
+          <div class="pagination-bar" id="ai-maps-pagination"></div>
+          <p class="table-hint">Click any row to see recent matches on that map and difficulty</p>
         </div>
       </section>
 

@@ -84,6 +84,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/nations/{id}", get(nation_detail))
         .route("/api/clans", get(clans_list))
         .route("/api/clans/{id}", get(clan_detail))
+        .route("/api/ai-maps", get(ai_maps_list))
+        .route("/api/ai-maps/{id}", get(ai_map_detail))
         .route("/api/matches", get(matches_list))
         .with_state(state)
 }
@@ -294,6 +296,59 @@ async fn clan_detail(
     let detail = db::get_clan_detail(&state.pool, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("clan '{id}' not found")))?;
+    let val = serde_json::to_value(detail)?;
+    state.cache.insert(cache_key, val.clone()).await;
+    Ok(Json(val))
+}
+
+async fn ai_maps_list(
+    State(state): State<AppState>,
+    Query(q): Query<ClansQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let search =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    let cache_key = format!(
+        "ai-maps:{}:{}:{}:{}:{}",
+        search.as_deref().unwrap_or("").to_ascii_lowercase(),
+        q.sort.as_deref().unwrap_or(""),
+        q.dir.as_deref().unwrap_or(""),
+        limit,
+        offset
+    );
+    if let Some(hit) = state.cache.get(&cache_key).await {
+        return Ok(Json(hit));
+    }
+
+    let filter = db::AiMapsFilter {
+        q: search,
+        sort: q.sort,
+        dir: q.dir,
+        limit,
+        offset,
+    };
+    let page = db::list_ai_maps(&state.pool, &filter).await?;
+    let val = serde_json::to_value(page)?;
+    state.cache.insert(cache_key, val.clone()).await;
+    Ok(Json(val))
+}
+
+async fn ai_map_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cache_key = format!("ai-map:{}", id.to_ascii_lowercase());
+    if let Some(hit) = state.cache.get(&cache_key).await {
+        return Ok(Json(hit));
+    }
+
+    let detail = db::get_ai_map_detail(&state.pool, &id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("AI map group '{id}' not found")))?;
     let val = serde_json::to_value(detail)?;
     state.cache.insert(cache_key, val.clone()).await;
     Ok(Json(val))

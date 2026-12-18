@@ -1682,6 +1682,267 @@ pub async fn get_ai_nation_detail(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// AI Nations by map + difficulty ("AI by Map" tab). Built only from data every
+// stored match already has (`matches.map`, `matches.difficulty`, `humans_won`),
+// because OpenFront match records do not name the individual AI nations.
+// ---------------------------------------------------------------------------
+
+/// Games of prior weight used to smooth win rates for the AI-by-map ranking, so
+/// a map+difficulty with 1-2 games cannot jump to #1 on a lucky result.
+const AI_MAP_PRIOR_GAMES: f64 = 10.0;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiMapRow {
+    /// Stable key `"{map}::{difficulty}"` used by `/api/ai-maps/{id}`.
+    pub id: String,
+    pub rank: i64,
+    pub name: String,
+    pub map: String,
+    pub difficulty: String,
+    /// Smoothed AI-Nations win rate used for ranking (0-100).
+    pub strength: f64,
+    pub matches: i64,
+    pub wins: i64,
+    pub losses: i64,
+    pub win_rate: f64,
+    pub avg_duration_secs: i64,
+    pub last_played_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiMapsPage {
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub elo_version: &'static str,
+    pub last_sync_at: Option<String>,
+    pub items: Vec<AiMapRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiMapDetailResponse {
+    pub group: AiMapRow,
+    pub elo_version: &'static str,
+    pub recent_matches: Vec<MatchRow>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiMapsFilter {
+    pub q: Option<String>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// All map+difficulty groups with contiguous global ranks (strongest AI first).
+async fn ranked_ai_maps(pool: &SqlitePool) -> Result<Vec<AiMapRow>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT
+            map,
+            difficulty,
+            COUNT(*) AS matches,
+            SUM(CASE WHEN humans_won = 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN humans_won = 1 THEN 1 ELSE 0 END) AS losses,
+            CAST(ROUND(AVG(duration_secs)) AS INTEGER) AS avg_duration_secs,
+            MAX(ended_at) AS last_played_at
+         FROM matches
+         GROUP BY map, difficulty",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut all: Vec<AiMapRow> = rows
+        .into_iter()
+        .map(|r| {
+            let map: String = r.get("map");
+            let difficulty: String = r.get("difficulty");
+            let matches: i64 = r.get("matches");
+            let wins: i64 = r.get("wins");
+            let losses: i64 = r.get("losses");
+            let games = wins + losses;
+            let win_rate = if games > 0 {
+                round1(wins as f64 * 100.0 / games as f64)
+            } else {
+                0.0
+            };
+            AiMapRow {
+                id: format!("{map}::{difficulty}"),
+                rank: 0,
+                name: format!("AI Nations · {map} ({difficulty})"),
+                map,
+                difficulty,
+                strength: 0.0,
+                matches,
+                wins,
+                losses,
+                win_rate,
+                avg_duration_secs: r.get("avg_duration_secs"),
+                last_played_at: r.get("last_played_at"),
+            }
+        })
+        .collect();
+
+    let (total_wins, total_games) = all.iter().fold((0_i64, 0_i64), |(w, g), r| {
+        (w + r.wins, g + r.wins + r.losses)
+    });
+    let prior = if total_games > 0 {
+        total_wins as f64 / total_games as f64
+    } else {
+        0.5
+    };
+    for r in &mut all {
+        let games = (r.wins + r.losses) as f64;
+        r.strength = round1(
+            (r.wins as f64 + prior * AI_MAP_PRIOR_GAMES) / (games + AI_MAP_PRIOR_GAMES) * 100.0,
+        );
+    }
+
+    all.sort_by(|a, b| {
+        b.strength
+            .total_cmp(&a.strength)
+            .then_with(|| b.matches.cmp(&a.matches))
+            .then_with(|| a.map.to_lowercase().cmp(&b.map.to_lowercase()))
+            .then_with(|| a.difficulty.cmp(&b.difficulty))
+    });
+    for (idx, r) in all.iter_mut().enumerate() {
+        r.rank = (idx + 1) as i64;
+    }
+    Ok(all)
+}
+
+/// Paginated, searchable, sortable AI-by-map standings. Ranks stay global when searching.
+pub async fn list_ai_maps(pool: &SqlitePool, f: &AiMapsFilter) -> Result<AiMapsPage, sqlx::Error> {
+    let mut all = ranked_ai_maps(pool).await?;
+
+    if let Some(q) = normalized_search(f.q.as_deref()) {
+        let needle = q.to_lowercase();
+        all.retain(|r| {
+            r.map.to_lowercase().contains(&needle) || r.difficulty.to_lowercase().contains(&needle)
+        });
+    }
+
+    // `all` is already in rank order (#1 = strongest AI). Every other sort keeps rank as tiebreak.
+    let sort = f.sort.as_deref().unwrap_or("rank");
+    let dir = f.dir.as_deref().map(|s| s.to_ascii_lowercase());
+    let by_rank = matches!(sort, "rank" | "strength" | "rating");
+    if by_rank {
+        // "rank asc" == "strength desc" == default; flip only for the opposite direction.
+        let flip = match sort {
+            "rank" => dir.as_deref() == Some("desc"),
+            _ => dir.as_deref() == Some("asc"),
+        };
+        if flip {
+            all.reverse();
+        }
+    } else {
+        let asc = match dir.as_deref() {
+            Some("asc") => true,
+            Some("desc") => false,
+            _ => matches!(sort, "name" | "map"),
+        };
+        all.sort_by(|a, b| {
+            let ord = match sort {
+                "name" | "map" => a
+                    .map
+                    .to_lowercase()
+                    .cmp(&b.map.to_lowercase())
+                    .then_with(|| a.difficulty.cmp(&b.difficulty)),
+                "difficulty" => elo::difficulty_benchmark(&a.difficulty)
+                    .total_cmp(&elo::difficulty_benchmark(&b.difficulty)),
+                "matches" => a.matches.cmp(&b.matches),
+                "winRate" | "win_rate" => a.win_rate.total_cmp(&b.win_rate),
+                "avgDuration" | "avg_duration_secs" => {
+                    a.avg_duration_secs.cmp(&b.avg_duration_secs)
+                }
+                _ => std::cmp::Ordering::Equal,
+            };
+            let ord = if asc { ord } else { ord.reverse() };
+            ord.then_with(|| a.rank.cmp(&b.rank))
+        });
+    }
+
+    let total = all.len() as i64;
+    let start = (f.offset.max(0) as usize).min(all.len());
+    let end = start.saturating_add(f.limit.max(1) as usize).min(all.len());
+    let items = all[start..end].to_vec();
+    let last_sync_at = get_sync_state(pool, "last_sync_at").await.ok().flatten();
+
+    Ok(AiMapsPage {
+        total,
+        limit: f.limit,
+        offset: f.offset,
+        elo_version: elo::active_elo_version(),
+        last_sync_at,
+        items,
+    })
+}
+
+/// Detail for one `"{map}::{difficulty}"` group with its 25 most recent matches.
+pub async fn get_ai_map_detail(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<AiMapDetailResponse>, sqlx::Error> {
+    let Some((map, difficulty)) = id.trim().rsplit_once("::") else {
+        return Ok(None);
+    };
+    let all = ranked_ai_maps(pool).await?;
+    let Some(group) = all.into_iter().find(|r| {
+        r.map.eq_ignore_ascii_case(map.trim())
+            && r.difficulty.eq_ignore_ascii_case(difficulty.trim())
+    }) else {
+        return Ok(None);
+    };
+
+    let rows = sqlx::query(
+        "SELECT id, external_id, map, mode, difficulty, num_players, max_players,
+                humans_won, winner_label, runner_up_label, rating_swing,
+                started_at, ended_at, duration_secs
+         FROM matches
+         WHERE map = ?1 AND difficulty = ?2
+         ORDER BY ended_at DESC, id DESC
+         LIMIT 25",
+    )
+    .bind(&group.map)
+    .bind(&group.difficulty)
+    .fetch_all(pool)
+    .await?;
+
+    let recent_matches = rows
+        .into_iter()
+        .map(|r| MatchRow {
+            id: r.get("id"),
+            external_id: r.get("external_id"),
+            map: r.get("map"),
+            mode: r.get("mode"),
+            difficulty: r.get("difficulty"),
+            num_players: r.get("num_players"),
+            max_players: r.get("max_players"),
+            humans_won: r.get::<i64, _>("humans_won") != 0,
+            winner: r.get("winner_label"),
+            runner_up: r.get("runner_up_label"),
+            rating_swing: r.get("rating_swing"),
+            started_at: r.get("started_at"),
+            ended_at: r.get("ended_at"),
+            duration_secs: r.get("duration_secs"),
+        })
+        .collect();
+
+    Ok(Some(AiMapDetailResponse {
+        group,
+        elo_version: elo::active_elo_version(),
+        recent_matches,
+    }))
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchRow {
@@ -2099,5 +2360,101 @@ mod tests {
     #[test]
     fn like_pattern_escapes_wildcards() {
         assert_eq!(like_contains_pattern("a%b_c\\d"), "%a\\%b\\_c\\\\d%");
+    }
+
+    async fn seed_match(
+        pool: &SqlitePool,
+        ext: &str,
+        map: &str,
+        difficulty: &str,
+        humans_won: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO matches (external_id, map, mode, difficulty, num_players, max_players,
+                humans_won, winner_label, runner_up_label, rating_swing, started_at, ended_at,
+                duration_secs, raw_json, elo_version, ingested_at)
+             VALUES (?1, ?2, 'HvN 12p', ?3, 10, 12, ?4, 'w', 'r', 'Unrated',
+                '2026-12-01T00:00:00Z', ?5, 600, '{}', 'test', '2026-12-01T00:00:00Z')",
+        )
+        .bind(ext)
+        .bind(map)
+        .bind(difficulty)
+        .bind(if humans_won { 1_i64 } else { 0_i64 })
+        .bind(format!("2026-12-01T00:{:02}:00Z", ext.len()))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ai_maps_rank_by_smoothed_win_rate_and_search_keeps_rank() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        // World Hard: AI wins 8/10. Europe Hard: AI wins 1/1 (lucky, tiny sample).
+        // Asia Impossible: AI wins 2/6.
+        for i in 0..10 {
+            seed_match(&pool, &format!("w{i}"), "World", "Hard", i >= 8).await;
+        }
+        seed_match(&pool, "e0", "Europe", "Hard", false).await;
+        for i in 0..6 {
+            seed_match(&pool, &format!("a{i}"), "Asia", "Impossible", i >= 2).await;
+        }
+
+        let page = list_ai_maps(
+            &pool,
+            &AiMapsFilter {
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.total, 3);
+        let ids: Vec<&str> = page.items.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["World::Hard", "Europe::Hard", "Asia::Impossible"]);
+        assert_eq!(page.items[0].rank, 1);
+        assert_eq!(page.items[0].wins, 8);
+        assert_eq!(page.items[0].losses, 2);
+        assert_eq!(page.items[0].win_rate, 80.0);
+        assert_eq!(page.items[1].win_rate, 100.0, "raw rate shown as-is");
+
+        let asia = list_ai_maps(
+            &pool,
+            &AiMapsFilter {
+                q: Some("ASI".into()),
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(asia.total, 1);
+        assert_eq!(asia.items[0].rank, 3, "search keeps the global rank");
+
+        let by_matches = list_ai_maps(
+            &pool,
+            &AiMapsFilter {
+                sort: Some("matches".into()),
+                dir: Some("asc".into()),
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_matches.items[0].map, "Europe");
+
+        let detail = get_ai_map_detail(&pool, "world::hard")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.group.rank, 1);
+        assert_eq!(detail.recent_matches.len(), 10);
+        assert!(get_ai_map_detail(&pool, "nope").await.unwrap().is_none());
+        assert!(
+            get_ai_map_detail(&pool, "Mars::Hard")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
