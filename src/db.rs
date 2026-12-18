@@ -212,7 +212,7 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM players").execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM nations").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM clans").execute(&mut *tx).await?;
 
     let mut nations_by_tag: HashMap<String, i64> = HashMap::new();
     let mut players_by_ext: HashMap<String, ReplayPlayer> = HashMap::new();
@@ -395,7 +395,7 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
         // Flush newly discovered nations and players before referencing them via FKs.
         for batch in new_nations.chunks(100) {
             let mut qb = QueryBuilder::<Sqlite>::new(
-                "INSERT INTO nations (id, name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at) ",
+                "INSERT INTO clans (id, name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at) ",
             );
             qb.push_values(batch, |mut b, (nid, tag)| {
                 b.push_bind(*nid)
@@ -516,7 +516,7 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
         let agg = elo::aggregate_nation(members);
         let updated_at = nation_updated.get(&nid).map(String::as_str).unwrap_or(&now);
         sqlx::query(
-            "UPDATE nations
+            "UPDATE clans
              SET avg_rating = ?1, last_delta = ?2, active_players = ?3, wins = ?4, losses = ?5, updated_at = ?6
              WHERE id = ?7",
         )
@@ -780,7 +780,7 @@ async fn ensure_nation(
     tag: &str,
     now: &str,
 ) -> Result<i64, sqlx::Error> {
-    if let Some(id) = sqlx::query_scalar::<_, i64>("SELECT id FROM nations WHERE tag = ?1")
+    if let Some(id) = sqlx::query_scalar::<_, i64>("SELECT id FROM clans WHERE tag = ?1")
         .bind(tag)
         .fetch_optional(&mut **tx)
         .await?
@@ -789,7 +789,7 @@ async fn ensure_nation(
     }
 
     let res = sqlx::query(
-        "INSERT INTO nations (name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at)
+        "INSERT INTO clans (name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at)
          VALUES (?1, ?2, ?3, 0.0, 0, 0, 0, ?4)",
     )
     .bind(tag)
@@ -819,7 +819,7 @@ async fn recompute_nation(
     let agg = elo::aggregate_nation(&members);
 
     sqlx::query(
-        "UPDATE nations
+        "UPDATE clans
          SET avg_rating = ?1, last_delta = ?2, active_players = ?3, wins = ?4, losses = ?5, updated_at = ?6
          WHERE id = ?7",
     )
@@ -855,7 +855,7 @@ pub async fn health_stats(pool: &SqlitePool) -> HealthStats {
     let counts = sqlx::query(
         "SELECT
             (SELECT COUNT(*) FROM players) AS players_cnt,
-            (SELECT COUNT(*) FROM nations WHERE active_players > 0) AS nations_cnt,
+            (SELECT COUNT(*) FROM clans WHERE active_players > 0) AS nations_cnt,
             (SELECT COUNT(*) FROM matches) AS matches_cnt",
     )
     .fetch_one(pool)
@@ -970,7 +970,7 @@ pub async fn list_players(
     };
 
     let mut count_qb = QueryBuilder::<Sqlite>::new(
-        "SELECT COUNT(*) FROM players p LEFT JOIN nations n ON n.id = p.nation_id WHERE 1=1",
+        "SELECT COUNT(*) FROM players p LEFT JOIN clans n ON n.id = p.nation_id WHERE 1=1",
     );
     if let Some(reg) = region {
         count_qb.push(" AND p.region = ").push_bind(reg);
@@ -996,7 +996,7 @@ pub async fn list_players(
                 CASE WHEN p.games_played > 0 THEN (CAST(p.wins AS REAL) * 100.0 / p.games_played) ELSE 0.0 END AS win_rate,
                 ROW_NUMBER() OVER (ORDER BY p.rating DESC, p.wins DESC, p.id ASC) AS rank
             FROM players p
-            LEFT JOIN nations n ON n.id = p.nation_id
+            LEFT JOIN clans n ON n.id = p.nation_id
         )
         SELECT id, external_id, rank, handle, nation_name, rating, rd, last_delta,
                wins, losses, streak, games_played, win_rate, region, updated_at
@@ -1112,7 +1112,7 @@ pub async fn get_player_detail(
                 n.name AS nation_name,
                 CASE WHEN p.games_played > 0 THEN (CAST(p.wins AS REAL) * 100.0 / p.games_played) ELSE 0.0 END AS win_rate
             FROM players p
-            LEFT JOIN nations n ON n.id = p.nation_id
+            LEFT JOIN clans n ON n.id = p.nation_id
             WHERE p.external_id = ?1 OR (?2 IS NOT NULL AND p.id = ?2)
             ORDER BY (p.external_id = ?1) DESC
             LIMIT 1
@@ -1320,7 +1320,7 @@ fn push_clan_ctes(qb: &mut QueryBuilder<'_, Sqlite>, cutoff: &str, min_players: 
                 c.active_players AS members,
                 c.wins, c.losses, c.updated_at,
                 CASE WHEN (c.wins + c.losses) > 0 THEN (CAST(c.wins AS REAL) * 100.0 / (c.wins + c.losses)) ELSE 0.0 END AS win_rate
-            FROM nations c
+            FROM clans c
             LEFT JOIN recent r ON r.nation_id = c.id
         ),
         ranked_clans AS (
@@ -2327,7 +2327,7 @@ mod tests {
         avg_rating: f64,
     ) {
         let res = sqlx::query(
-            "INSERT INTO nations (name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at)
+            "INSERT INTO clans (name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at)
              VALUES (?1, ?1, ?2, 0.0, ?3, 3, 1, '2026-12-01T00:00:00Z')",
         )
         .bind(tag)

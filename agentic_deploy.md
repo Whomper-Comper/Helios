@@ -12,7 +12,10 @@
 ## Active CI/CD Pipeline
 - Push to `main` (or `workflow_dispatch`) runs `.github/workflows/deploy.yml`: pack source -> `scp`/`ssh` with the `DEPLOY_SSH_KEY` secret (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_PORT`) -> `deploy/update.sh` on the VM -> `/api/health` check. `concurrency: deploy-production` prevents overlapping deploys.
 - Runtime state the pipeline must never overwrite: `/opt/hvn-elo/.env` (config, incl. `MIN_CLAN_PLAYERS`), `/var/lib/hvn-elo/hvn-elo.db`, `/var/backups/hvn-elo/`.
+- Before restarting, `update.sh` snapshots the live DB with `sqlite3 .backup` to `/var/backups/hvn-elo/predeploy-<timestamp>.db` (last 5 kept). If `/api/health` fails after the restart, it stops the service, restores that snapshot (migrations may already have changed the schema), then restores the previous binary and `public/`.
+- `update.sh` no longer installs `.env`; config changes on the VM are made by hand in `/opt/hvn-elo/.env` (e.g. `MIN_CLAN_PLAYERS`, `CLAN_ACTIVE_DAYS`).
 - Optional repo secret `DEPLOY_KNOWN_HOSTS` (`ssh-keyscan -p <port> <host>` output) pins the VM host key; without it the workflow uses `StrictHostKeyChecking=accept-new`.
+- Migration `0002_clans_rename_and_indexes.sql` renames table `nations` -> `clans` and adds indexes. Rolling back past it needs the pre-deploy snapshot (done automatically on a failed health check).
 - New `migrations/*.sql` files must use LF line endings (`.gitattributes` enforces `*.sql eol=lf`); a CRLF migration changes its checksum and sqlx refuses to start.
 
 ## Backup + Replay After Schema or Elo Formula Changes

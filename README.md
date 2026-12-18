@@ -9,7 +9,7 @@
 * **Frontend (`public/`):** Midnight Liquid-Glass & Balatro WebGL shader UI wired to live `/api/*` data with server-side search, sortable columns, 50-row pagination, loading skeletons, retryable error bars, Chart.js trend/roster charts (self-hosted in `public/js/vendor/`, no CDN), and shareable deep links (`/players/:id`, `/nations/:id`, `/clans/:tag`, `/ai-maps/:map::difficulty`).
 * **Clan Elo:** Only clans with **11+ active players** (`MIN_CLAN_PLAYERS`) are ranked. A member counts as active when they played an HvN match in the last `CLAN_ACTIVE_DAYS` days (default 30; `0` = all stored members). Ranks are contiguous and global (computed before search/pagination). Smaller clans are hidden from the leaderboard but still open on a direct link (`/clans/:tag`) with an *Unranked* badge. The Clan Elo tab has a server-side tag search (case-insensitive, `%`/`_` matched literally, Esc or × clears), and clan tags on the Players leaderboard and player profiles are clickable and open the clan view.
 * **AI Nations:** the *Nations* tab groups AI Nations by OpenFront difficulty. The *AI by Map* tab (`/ai-maps`) splits them by map + difficulty (e.g. *World (Hard)*): AI win-loss, AI win %, average duration and recent matches, ranked by AI win rate smoothed toward the global rate (10-game prior) so tiny samples cannot top the table. Per-name nation standings are not possible: OpenFront's `?turns=false` payload lists human players only (see *Open questions*).
-* **Operations (`deploy/`):** Direct port 80 `systemd` service (`AmbientCapabilities=CAP_NET_BIND_SERVICE`), atomic update script with `/api/health` rollback, and automated daily online SQLite backups (`hvn-elo-backup.timer`, 14-day retention).
+* **Operations (`deploy/`):** Direct port 80 `systemd` service (`AmbientCapabilities=CAP_NET_BIND_SERVICE`), atomic update script with a pre-deploy SQLite snapshot and `/api/health` rollback (binary, `public/` and database), and automated daily online SQLite backups (`hvn-elo-backup.timer`, 14-day retention).
 
 ## API Endpoints
 * `GET /api/health` — Service health, DB check, ingest mode, sync cursor, and tracked counts.
@@ -49,7 +49,7 @@ Settings are read from the process environment, optionally loaded from a `.env` 
 | `ELO_VERSION`, `ELO_*` | see `src/elo.rs` | Elo formula version and weights / K-factors |
 
 ### Rebuilding ratings (`--replay`)
-`hvn-elo --replay` wipes the derived tables (`players`, `nations`, `match_participants`, `rating_history`) and replays every stored `matches.raw_json` in chronological order, then exits.
+`hvn-elo --replay` wipes the derived tables (`players`, `clans`, `match_participants`, `rating_history`) and replays every stored `matches.raw_json` in chronological order, then exits.
 
 **Live vs replay order:** the live poller rates games in the order they are ingested (during backfill or after a retried fetch this can differ slightly from end-time order), while `--replay` always uses chronological order. Ratings after a replay can therefore differ by a few points from the live values; that is expected, and the replayed values are the canonical ones. Run it after any Elo formula or schema change, always after backing up the database (see `agentic_deploy.md`).
 
@@ -68,9 +68,11 @@ Target VM: Oracle Cloud Ampere (`aarch64`), Oracle Linux 9, running directly on 
    ```
 
 ### Auto-deploy (GitHub Actions)
-`.github/workflows/deploy.yml` runs on push to `main` (and `workflow_dispatch`), one run at a time (`concurrency: deploy-production`): it packs the source (without `target/`, `.git/`, `data/`), uploads it over SSH with the `DEPLOY_SSH_KEY` secret (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_PORT`), runs `deploy/update.sh` on the VM and checks `/api/health`. It never touches `/opt/hvn-elo/.env`, `/var/lib/hvn-elo/hvn-elo.db` or `/var/backups/hvn-elo/`.
+`.github/workflows/deploy.yml` runs on push to `main` (and `workflow_dispatch`), one run at a time (`concurrency: deploy-production`): it packs the source (without `target/`, `.git/`, `data/`), uploads it over SSH with the `DEPLOY_SSH_KEY` secret (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_PORT`), runs `deploy/update.sh` on the VM and checks `/api/health`. It never overwrites `/opt/hvn-elo/.env` or `/var/backups/hvn-elo/`; `update.sh` takes a `sqlite3 .backup` snapshot of `/var/lib/hvn-elo/hvn-elo.db` to `/var/backups/hvn-elo/predeploy-*.db` (last 5 kept) before restarting, and restores it on rollback because new migrations run at startup.
 
 Optional secret `DEPLOY_KNOWN_HOSTS` (output of `ssh-keyscan -p PORT HOST`) pins the VM's SSH host key; without it the workflow falls back to `StrictHostKeyChecking=accept-new` and prints a warning.
+
+Database note: migration `0002` renames the `nations` table (clans) to `clans` and adds covering indexes. The public API paths (`/api/nations` = AI Nations) are unchanged.
 
 ## Open questions
 * **Per-name AI Nation standings:** checked against live OpenFront payloads (Dec 2026): `info.players` contains only human players (`team: "Humans"`), the winner is just `["team","Nations"]`, and `info.tribes` holds ~10 community "tribe" names per game that almost never repeat. Nation names (e.g. "Brazil") only exist in OpenFront's map files, not in the match record, so per-name ranking needs a separate decision on the data source.
