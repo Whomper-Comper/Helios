@@ -20,10 +20,10 @@
     uniform vec2 u_resolution;
     uniform float u_time;
 
-    // 1:1 Midnight / Lavender / Mint-Cyan Palette
-    const vec3 color1 = vec3(11.0 / 255.0, 13.0 / 255.0, 23.0 / 255.0);
-    const vec3 color2 = vec3(159.0 / 255.0, 172.0 / 255.0, 230.0 / 255.0);
-    const vec3 color3 = vec3(116.0 / 255.0, 235.0 / 255.0, 213.0 / 255.0);
+    // Time-of-day palette (base / accent A / accent B), set from JS.
+    uniform vec3 color1;
+    uniform vec3 color2;
+    uniform vec3 color3;
 
     void main() {
       // 4px pixelation quantization
@@ -96,6 +96,76 @@
 
   const resLoc = gl.getUniformLocation(program, 'u_resolution');
   const timeLoc = gl.getUniformLocation(program, 'u_time');
+  const colorLocs = [
+    gl.getUniformLocation(program, 'color1'),
+    gl.getUniformLocation(program, 'color2'),
+    gl.getUniformLocation(program, 'color3')
+  ];
+
+  // ── Time-of-day gradient ─────────────────────────────────────────
+  // Keyframes by the visitor's local hour; colours blend smoothly between them.
+  // [hour, base, accentA, accentB] as hex. Hour 0 and 24 are identical (wrap).
+  // Blue morning -> orange afternoon -> purple night -> black midnight.
+  const MIDNIGHT = ['#030407', '#262b40', '#1a3333'];
+  const TOD_KEYFRAMES = [
+    [0, ...MIDNIGHT],
+    [3, ...MIDNIGHT],
+    [7, '#0a1428', '#6fa8ff', '#74d4eb'],     // morning: blue sky, cyan
+    [11, '#0a1428', '#6fa8ff', '#74d4eb'],
+    [13.5, '#1a0f08', '#ff9a4d', '#ffcf70'],  // afternoon: orange, warm gold
+    [17, '#1a0f08', '#ff9a4d', '#ffcf70'],
+    [19.5, '#120a20', '#b07cff', '#e07cff'],  // night: purple, orchid
+    [22, '#120a20', '#b07cff', '#e07cff'],
+    [24, ...MIDNIGHT]
+  ];
+
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+  }
+  const TOD_RGB = TOD_KEYFRAMES.map(([h, ...cols]) => [h, cols.map(hexToRgb)]);
+
+  // Optional ?tod=HH(.5) override to preview a time of day.
+  const todOverride = (() => {
+    const raw = new URLSearchParams(window.location.search).get('tod');
+    const v = raw === null ? NaN : Number(raw);
+    return Number.isFinite(v) ? ((v % 24) + 24) % 24 : null;
+  })();
+
+  function localHour() {
+    if (todOverride !== null) return todOverride;
+    const d = new Date();
+    return d.getHours() + d.getMinutes() / 60 + d.getSeconds() / 3600;
+  }
+
+  function smooth(t) {
+    return t * t * (3 - 2 * t);
+  }
+
+  function paletteAt(hour) {
+    for (let i = 0; i < TOD_RGB.length - 1; i++) {
+      const [h0, c0] = TOD_RGB[i];
+      const [h1, c1] = TOD_RGB[i + 1];
+      if (hour >= h0 && hour <= h1) {
+        const t = h1 > h0 ? smooth((hour - h0) / (h1 - h0)) : 0;
+        return c0.map((col, k) => col.map((v, j) => v + (c1[k][j] - v) * t));
+      }
+    }
+    return TOD_RGB[0][1];
+  }
+
+  let currentPalette = paletteAt(localHour());
+  function refreshPalette() {
+    currentPalette = paletteAt(localHour());
+    // Keep the solid (shader off) background in step with the gradient base.
+    const [r, g, b] = currentPalette[0].map(v => Math.round(v * 255));
+    document.documentElement.style.setProperty('--bg-color', `rgb(${r}, ${g}, ${b})`);
+  }
+  refreshPalette();
+  setInterval(() => {
+    refreshPalette();
+    if (enabled && (prefersReducedMotion || document.hidden)) drawFrame(0);
+  }, 60 * 1000);
 
   function resize() {
     const isMobile = window.innerWidth <= 860;
@@ -116,6 +186,7 @@
   function drawFrame(ms) {
     gl.uniform2f(resLoc, canvas.width, canvas.height);
     gl.uniform1f(timeLoc, ms * 0.001);
+    for (let k = 0; k < 3; k++) gl.uniform3fv(colorLocs[k], currentPalette[k]);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
