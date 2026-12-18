@@ -9,6 +9,20 @@
   - Installed runtime: `/opt/hvn-elo/bin/hvn-elo` and `/opt/hvn-elo/public`
   - Healthcheck: `http://127.0.0.1/api/health` (and `http://203.0.113.10/api/health`)
 
+## Active CI/CD Pipeline
+- Push to `main` (or `workflow_dispatch`) runs `.github/workflows/deploy.yml`: pack source -> `scp`/`ssh` with the `DEPLOY_SSH_KEY` secret (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_PORT`) -> `deploy/update.sh` on the VM -> `/api/health` check. `concurrency: deploy-production` prevents overlapping deploys.
+- Runtime state the pipeline must never overwrite: `/opt/hvn-elo/.env` (config, incl. `MIN_CLAN_PLAYERS`), `/var/lib/hvn-elo/hvn-elo.db`, `/var/backups/hvn-elo/`.
+- New `migrations/*.sql` files must use LF line endings (`.gitattributes` enforces `*.sql eol=lf`); a CRLF migration changes its checksum and sqlx refuses to start.
+
+## Backup + Replay After Schema or Elo Formula Changes
+```bash
+sudo systemctl stop hvn-elo.service
+sudo cp /var/lib/hvn-elo/hvn-elo.db "/var/backups/hvn-elo/hvn-elo-$(date +%Y%m%d-%H%M%S).db"
+sudo su -s /bin/bash hvn-elo -c "cd /opt/hvn-elo && DATABASE_URL='sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc' RUST_LOG='hvn_elo=info' /opt/hvn-elo/bin/hvn-elo --replay"
+sudo systemctl start hvn-elo.service
+sudo systemctl status hvn-elo.service --no-pager
+```
+
 ## Local Cross-Compile vs. Native VM Build
 Because local development is on **Windows x86_64** and the Oracle VM is **Oracle Linux 9 ARM64 (`aarch64`)**, a normal local `cargo build --release` produces a Windows `.exe` that cannot run on the VM.
 
@@ -32,7 +46,7 @@ Because local development is on **Windows x86_64** and the Oracle VM is **Oracle
    ```
 3. Upload `target\aarch64-unknown-linux-gnu\release\hvn-elo` and `public/` via `scp`, install to `/opt/hvn-elo/bin/hvn-elo`, and `sudo systemctl restart hvn-elo.service`.
 
-## Standard Update Workflow (Native VM Build)
+## Manual Fallback Update (Native VM Build, only if CI is unavailable)
 1. Pack and upload source (excluding `target/` and `.git/`):
    ```powershell
    $cfg = Get-Content (Join-Path $env:USERPROFILE 'Downloads\Antigravity\openfront\bot-control-panel\config.json') -Raw | ConvertFrom-Json

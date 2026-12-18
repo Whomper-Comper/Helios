@@ -28,7 +28,7 @@
       sort: 'rating',
       dir: 'desc',
       lastSyncAt: null,
-      eloVersion: 'temp-win-v1',
+      eloVersion: 'hvn-teammate-v1',
       loading: false,
       loaded: false,
       error: null
@@ -568,7 +568,7 @@
       cState.total = data.total || 0;
       if (data.minClanPlayers) cState.minClanPlayers = data.minClanPlayers;
       cState.lastSyncAt = data.lastSyncAt || null;
-      cState.eloVersion = data.eloVersion || 'temp-win-v1';
+      cState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
       cState.loaded = true;
     } catch (err) {
       if (reqId !== clansReqId) return;

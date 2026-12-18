@@ -5,16 +5,20 @@
 ## Current Status: Phases 2–4 Complete & Live
 * **Backend (`src/`):** Rust (`axum 0.8`, `tokio`, `tower-http`) + SQLite (`sqlx`, WAL mode) serving read-only `/api/*` endpoints with 10-second in-memory response caching and HTTP security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Content-Security-Policy`).
 * **OpenFront.io Poller (`src/ingest.rs`, `src/openfront.rs`):** Background `tokio` worker backfilling public Humans vs Nations matches from `2026-11-01T00:00:00Z` onward, then transitioning to continuous live polling. Pre-filters known match IDs against SQLite and enforces OpenFront.io's `~200 requests / 10 s` guideline via a shared 10-second sliding-window rate limiter (default `150 req / 10 s`, hard cap `180 req / 10 s`).
-* **Temporary Elo Engine (`src/elo.rs`):** Currently runs `temp-win-v1` (win-based testing placeholder). Full raw `/public/game/{id}?turns=false` payloads are persisted in `matches.raw_json` with deterministic `db::replay_all_matches` ready for the finalized community HvN formula.
-* **Frontend (`public/`):** Midnight Liquid-Glass & Balatro WebGL shader UI wired to live `/api/*` data with server-side search, region filtering, sortable columns, 50-row pagination, loading skeletons, retryable error bars, Chart.js trend/roster charts, and shareable deep links (`/players/:id`, `/nations/:id`).
+* **Elo Engine (`src/elo.rs`, `hvn-teammate-v1`):** Teammate-comparison Elo. Only valid HvN matches are rated (minimum duration, unmodded rules, minimum active human team size). Each active human's per-match stats are normalized against the team average (capped at `ELO_MAX_STAT_RATIO`, log-flattened), combined into a weighted score (`combat`, `conquests`, `territory`, `economy`, `assets`) with early-death and betrayal multipliers, and turned into rating changes through pairwise teammate duels with placement/normal K-factors and a rating floor. Full raw `/public/game/{id}?turns=false` payloads are kept in `matches.raw_json`, so `hvn-elo --replay` can rebuild every derived table deterministically after a formula or schema change.
+* **Frontend (`public/`):** Midnight Liquid-Glass & Balatro WebGL shader UI wired to live `/api/*` data with server-side search, region filtering, sortable columns, 50-row pagination, loading skeletons, retryable error bars, Chart.js trend/roster charts, and shareable deep links (`/players/:id`, `/nations/:id`, `/clans/:tag`).
+* **Clan Elo:** Only clans with **11+ active players** (`MIN_CLAN_PLAYERS`) are ranked; ranks are contiguous and global (computed before search/pagination). Smaller clans are hidden from the leaderboard but still open on a direct link (`/clans/:tag`) with an *Unranked* badge. The Clan Elo tab has a server-side tag search (case-insensitive, `%`/`_` matched literally, Esc or × clears), and clan tags on the Players leaderboard and player profiles are clickable and open the clan view.
+* **AI Nations:** Standings are currently grouped by OpenFront difficulty. Per-name AI nation standings are not possible from stored data yet: OpenFront's `?turns=false` payload lists human players only (see *Open questions* below).
 * **Operations (`deploy/`):** Direct port 80 `systemd` service (`AmbientCapabilities=CAP_NET_BIND_SERVICE`), atomic update script with `/api/health` rollback, and automated daily online SQLite backups (`hvn-elo-backup.timer`, 14-day retention).
 
 ## API Endpoints
 * `GET /api/health` — Service health, DB check, ingest mode, sync cursor, and tracked counts.
 * `GET /api/players?region=&q=&sort=&dir=&limit=&offset=` — Paginated, sortable, searchable player leaderboard.
 * `GET /api/players/:id` — Player profile, recent matches, and rating history points.
-* `GET /api/nations?sort=&dir=&limit=&offset=` — Paginated clan/nation standings.
-* `GET /api/nations/:id` — Nation summary and top roster.
+* `GET /api/nations?sort=&dir=&limit=&offset=` — AI Nation standings (grouped by difficulty).
+* `GET /api/nations/:id` — AI Nation tier summary and recent matches.
+* `GET /api/clans?q=&sort=&dir=&limit=&offset=` — Ranked Clan Elo leaderboard (clans with `MIN_CLAN_PLAYERS`+ active players). `q` searches tags; response includes `minClanPlayers`.
+* `GET /api/clans/:tag` — Clan summary and top roster. Works for unranked clans too (`rank: null`, `isRanked: false`).
 * `GET /api/matches?limit=&offset=` — Recent ingested Humans vs Nations matches.
 
 ## Local Development
@@ -28,7 +32,25 @@ cargo run
 ```
 Open `http://127.0.0.1:3000` in your browser (default `PORT=3000`, `DATABASE_URL=sqlite://./data/hvn-elo.db?mode=rwc`). Set `INGEST_ENABLED=false` to run locally without polling OpenFront.io.
 
+### Configuration (`.env`, gitignored)
+Settings are read from the process environment, optionally loaded from a `.env` file (never committed; on the VM it lives at `/opt/hvn-elo/.env`).
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `HOST` / `PORT` | `0.0.0.0` / `3000` | Bind address |
+| `DATABASE_URL` | `sqlite://./data/hvn-elo.db?mode=rwc` | SQLite database |
+| `PUBLIC_DIR` | `public` | Static frontend |
+| `INGEST_ENABLED` | `true` | Run the OpenFront poller |
+| `OPENFRONT_API_BASE`, `INGEST_MAX_REQ_PER_10S`, `INGEST_CONCURRENCY`, `INGEST_LIVE_POLL_SECS` | see `src/ingest.rs` | Poller tuning (hard cap 180 req / 10 s) |
+| `MIN_CLAN_PLAYERS` | `11` | Active players a clan needs to be ranked (non-positive/invalid → 11) |
+| `ELO_VERSION`, `ELO_*` | see `src/elo.rs` | Elo formula version and weights / K-factors |
+
+### Rebuilding ratings (`--replay`)
+`hvn-elo --replay` wipes the derived tables (`players`, `nations`, `match_participants`, `rating_history`) and replays every stored `matches.raw_json` in chronological order, then exits. Run it after any Elo formula or schema change, always after backing up the database (see `agentic_deploy.md`).
+
 ## Production Deployment (Oracle Linux ARM64, Port 80)
+Live site: `https://helios.teamstats.pro` (HTTPS). Every push to `main` is deployed automatically by `.github/workflows/deploy.yml` (see below); the manual steps are for first-time setup and emergencies.
+
 Target VM: Oracle Cloud Ampere (`aarch64`), Oracle Linux 9, running directly on port 80 via `systemd` with no reverse proxy.
 
 1. Initial VM setup:
@@ -39,6 +61,12 @@ Target VM: Oracle Cloud Ampere (`aarch64`), Oracle Linux 9, running directly on 
    ```bash
    sudo bash deploy/update.sh
    ```
+
+### Auto-deploy (GitHub Actions)
+`.github/workflows/deploy.yml` runs on push to `main` (and `workflow_dispatch`), one run at a time (`concurrency: deploy-production`): it packs the source (without `target/`, `.git/`, `data/`), uploads it over SSH with the `DEPLOY_SSH_KEY` secret (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_PORT`), runs `deploy/update.sh` on the VM and checks `/api/health`. It never touches `/opt/hvn-elo/.env`, `/var/lib/hvn-elo/hvn-elo.db` or `/var/backups/hvn-elo/`.
+
+## Open questions
+* **Per-name AI Nation standings:** checked against live OpenFront payloads (Dec 2026): `info.players` contains only human players (`team: "Humans"`), the winner is just `["team","Nations"]`, and `info.tribes` holds ~10 community "tribe" names per game that almost never repeat. Nation names (e.g. "Brazil") only exist in OpenFront's map files, not in the match record, so per-name ranking needs a separate decision on the data source.
 
 ## Docs & Agent Tooling
 * Project instructions & OpenFront.io guidelines: [AGENTS.md](./AGENTS.md)
