@@ -1,4 +1,4 @@
-// Pixelated Swirling Liquid + CRT Scanlines + Vignette WebGL Background
+// Pixelated Swirling Liquid + Subtle Spirals + Spatial Time-of-Day Takeover WebGL Background
 (() => {
   const canvas = document.createElement('canvas');
   canvas.id = 'ambient-canvas';
@@ -20,10 +20,14 @@
     uniform vec2 u_resolution;
     uniform float u_time;
 
-    // Time-of-day palette (base / accent A / accent B), set from JS.
-    uniform vec3 color1;
-    uniform vec3 color2;
-    uniform vec3 color3;
+    // Current and next time-of-day palettes + spatial takeover progress [0, 1].
+    uniform vec3 u_currBase;
+    uniform vec3 u_currA;
+    uniform vec3 u_currB;
+    uniform vec3 u_nextBase;
+    uniform vec3 u_nextA;
+    uniform vec3 u_nextB;
+    uniform float u_blend;
 
     void main() {
       // 4px pixelation quantization
@@ -34,19 +38,57 @@
       vec2 p = uv * 2.0 - 1.0;
       p.x *= u_resolution.x / u_resolution.y;
 
-      float t = u_time * 0.3;
+      float t = u_time * 0.32;
+      float speed = t * 1.15;
 
-      // Iterative cosine liquid domain warp
-      vec2 pos = p;
+      // Gentle Balatro-style swirl + 3 soft paint folds (organic eddies & collisions)
+      float len = length(p);
+      float ang = -len * 0.75 + sin(speed * 0.22 + len * 0.6) * 0.4 + 0.12 * speed;
+      float cs = cos(ang), sn = sin(ang);
+      vec2 swirl = mat2(cs, -sn, sn, cs) * p * 0.95;
+      vec2 swirl2 = vec2(swirl.x + swirl.y);
+      for (int j = 0; j < 3; j++) {
+        swirl2 += sin(max(swirl.x, swirl.y)) + swirl;
+        swirl += 0.45 * vec2(
+          cos(5.1123314 + 0.353 * swirl2.y + speed * 0.131121),
+          sin(swirl2.x - 0.113 * speed)
+        );
+        swirl -= 0.75 * (cos(swirl.x + swirl.y) - sin(swirl.x * 0.711 - swirl.y));
+      }
+
+      // Feed the swirled liquid field into the original up/down & side/side wave warp
+      vec2 pos = mix(p, swirl * 0.42, 0.42);
       for (float i = 1.0; i < 5.0; i++) {
         pos.x += 0.6 / i * cos(i * 2.5 * pos.y + t);
         pos.y += 0.6 / i * cos(i * 1.5 * pos.x + t);
       }
 
-      // 3-color blend damped into midnight base
-      vec3 col = mix(color1, color2, sin(pos.x * 2.0 + t) * 0.5 + 0.5);
-      col = mix(col, color3, cos(pos.y * 2.0 - t) * 0.5 + 0.5);
-      col = mix(color1, col, 0.35);
+      // Blend original wave bands with Balatro marbled ribbons
+      float paintRes = clamp(length(swirl) * 0.34, 0.0, 1.5);
+      float ribbon = clamp(1.0 - 1.4 * abs(0.75 - paintRes), 0.0, 1.0);
+      float wx = clamp(sin(pos.x * 2.0 + t) * 0.5 + 0.5, 0.0, 1.0);
+      float wy = clamp(cos(pos.y * 2.0 - t) * 0.5 + 0.5, 0.0, 1.0);
+
+      vec3 currCol = mix(u_currBase, u_currA, mix(wx, ribbon, 0.38));
+      currCol = mix(currCol, u_currB, wy);
+      currCol = mix(u_currBase, currCol, 0.40);
+
+      vec3 nextCol = mix(u_nextBase, u_nextA, mix(wx, ribbon, 0.38));
+      nextCol = mix(nextCol, u_nextB, wy);
+      nextCol = mix(u_nextBase, nextCol, 0.40);
+
+      // Spatial takeover flows along both the waves and colliding liquid eddies
+      float field = clamp(
+        0.5 +
+        0.28 * sin(pos.x * 1.25 - pos.y * 0.9 + t * 0.35) +
+        0.22 * sin(swirl2.x * 0.22 - swirl2.y * 0.16 + paintRes),
+        0.0,
+        1.0
+      );
+      float edge = 0.16;
+      float threshold = mix(-edge, 1.0 + edge, u_blend);
+      float mask = 1.0 - smoothstep(threshold - edge, threshold + edge, field);
+      vec3 col = mix(currCol, nextCol, mask);
 
       // Subtle CRT scanline overlay
       float scanline = sin(gl_FragCoord.y * 1.5) * 0.04;
@@ -96,40 +138,51 @@
 
   const resLoc = gl.getUniformLocation(program, 'u_resolution');
   const timeLoc = gl.getUniformLocation(program, 'u_time');
-  const colorLocs = [
-    gl.getUniformLocation(program, 'color1'),
-    gl.getUniformLocation(program, 'color2'),
-    gl.getUniformLocation(program, 'color3')
+  const currLocs = [
+    gl.getUniformLocation(program, 'u_currBase'),
+    gl.getUniformLocation(program, 'u_currA'),
+    gl.getUniformLocation(program, 'u_currB')
   ];
+  const nextLocs = [
+    gl.getUniformLocation(program, 'u_nextBase'),
+    gl.getUniformLocation(program, 'u_nextA'),
+    gl.getUniformLocation(program, 'u_nextB')
+  ];
+  const blendLoc = gl.getUniformLocation(program, 'u_blend');
 
-  // ── Time-of-day gradient ─────────────────────────────────────────
-  // Keyframes by the visitor's local hour; colours blend smoothly between them.
-  // [hour, base, accentA, accentB] as hex. Hour 0 and 24 are identical (wrap).
-  // Blue morning -> orange afternoon -> purple night -> black midnight.
-  const MIDNIGHT = ['#030407', '#262b40', '#1a3333'];
-  const TOD_KEYFRAMES = [
-    [0, ...MIDNIGHT],
-    [3, ...MIDNIGHT],
-    [7, '#0a1428', '#6fa8ff', '#74d4eb'],     // morning: blue sky, cyan
-    [11, '#0a1428', '#6fa8ff', '#74d4eb'],
-    [13.5, '#1a0f08', '#ff9a4d', '#ffcf70'],  // afternoon: orange, warm gold
-    [17, '#1a0f08', '#ff9a4d', '#ffcf70'],
-    [19.5, '#120a20', '#b07cff', '#e07cff'],  // night: purple, orchid
-    [22, '#120a20', '#b07cff', '#e07cff'],
-    [24, ...MIDNIGHT]
+  // ── Time-of-day spatial takeover schedule ─────────────────────────
+  // [hour, label, base, accentA, accentB]. Hour 0 and 24 wrap identically.
+  const TOD_ANCHORS = [
+    [0,  'Dark Blue',     '#04091a', '#16316e', '#1e4280'],
+    [3,  'Black',         '#020203', '#161824', '#0e131a'],
+    [6,  'Blue',          '#0a1428', '#5fa4ff', '#74d4eb'],
+    [9,  'Light Green',   '#0a1c13', '#7de68f', '#b2f2a0'],
+    [12, 'Yellow',        '#1c1a06', '#ffe45e', '#fff08a'],
+    [15, 'Golden Orange', '#1c1106', '#ff9d2e', '#ffc857'],
+    [18, 'Red',           '#1d0709', '#f04a4a', '#ff7066'],
+    [21, 'Purple',        '#120821', '#a65cff', '#d270ff'],
+    [24, 'Dark Blue',     '#04091a', '#16316e', '#1e4280']
   ];
 
   function hexToRgb(hex) {
     const n = parseInt(hex.slice(1), 16);
     return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
   }
-  const TOD_RGB = TOD_KEYFRAMES.map(([h, ...cols]) => [h, cols.map(hexToRgb)]);
+  const TOD_RGB = TOD_ANCHORS.map(([h, label, ...cols]) => ({
+    h,
+    label,
+    cols: cols.map(hexToRgb)
+  }));
+
+  function wrapHour(h) {
+    return ((h % 24) + 24) % 24;
+  }
 
   // Optional ?tod=HH(.5) override to preview a time of day.
-  const todOverride = (() => {
+  let todOverride = (() => {
     const raw = new URLSearchParams(window.location.search).get('tod');
     const v = raw === null ? NaN : Number(raw);
-    return Number.isFinite(v) ? ((v % 24) + 24) % 24 : null;
+    return Number.isFinite(v) ? wrapHour(v) : null;
   })();
 
   function localHour() {
@@ -138,33 +191,51 @@
     return d.getHours() + d.getMinutes() / 60 + d.getSeconds() / 3600;
   }
 
-  function smooth(t) {
-    return t * t * (3 - 2 * t);
-  }
-
-  function paletteAt(hour) {
+  function segmentAt(hour) {
+    const h = wrapHour(hour);
     for (let i = 0; i < TOD_RGB.length - 1; i++) {
-      const [h0, c0] = TOD_RGB[i];
-      const [h1, c1] = TOD_RGB[i + 1];
-      if (hour >= h0 && hour <= h1) {
-        const t = h1 > h0 ? smooth((hour - h0) / (h1 - h0)) : 0;
-        return c0.map((col, k) => col.map((v, j) => v + (c1[k][j] - v) * t));
+      const a = TOD_RGB[i];
+      const b = TOD_RGB[i + 1];
+      if (h >= a.h && h < b.h) {
+        return {
+          hour: h,
+          curr: a.cols,
+          next: b.cols,
+          currLabel: a.label,
+          nextLabel: b.label,
+          currHour: a.h,
+          nextHour: b.h % 24,
+          blend: (h - a.h) / (b.h - a.h)
+        };
       }
     }
-    return TOD_RGB[0][1];
+    const a = TOD_RGB[0];
+    const b = TOD_RGB[1];
+    return {
+      hour: h,
+      curr: a.cols,
+      next: b.cols,
+      currLabel: a.label,
+      nextLabel: b.label,
+      currHour: a.h,
+      nextHour: b.h % 24,
+      blend: 0
+    };
   }
 
-  let currentPalette = paletteAt(localHour());
+  let currentSeg = segmentAt(localHour());
   function refreshPalette() {
-    currentPalette = paletteAt(localHour());
-    // Keep the solid (shader off) background in step with the gradient base.
-    const [r, g, b] = currentPalette[0].map(v => Math.round(v * 255));
+    currentSeg = segmentAt(localHour());
+    // Keep the solid (shader off) background in step with the base takeover.
+    const r = Math.round((currentSeg.curr[0][0] + (currentSeg.next[0][0] - currentSeg.curr[0][0]) * currentSeg.blend) * 255);
+    const g = Math.round((currentSeg.curr[0][1] + (currentSeg.next[0][1] - currentSeg.curr[0][1]) * currentSeg.blend) * 255);
+    const b = Math.round((currentSeg.curr[0][2] + (currentSeg.next[0][2] - currentSeg.curr[0][2]) * currentSeg.blend) * 255);
     document.documentElement.style.setProperty('--bg-color', `rgb(${r}, ${g}, ${b})`);
   }
   refreshPalette();
   setInterval(() => {
     refreshPalette();
-    if (enabled && (prefersReducedMotion || document.hidden)) drawFrame(0);
+    if (enabled && (prefersReducedMotion || document.hidden)) drawFrame();
   }, 60 * 1000);
 
   function resize() {
@@ -182,24 +253,40 @@
   const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   let rafId = null;
   let enabled = localStorage.getItem('hvn_bg_fx') !== 'off';
+  let animTimeSec = 0;
+  let animTimeScale = 1;
+  let lastFrameMs = null;
 
-  function drawFrame(ms) {
+  function drawFrame() {
     gl.uniform2f(resLoc, canvas.width, canvas.height);
-    gl.uniform1f(timeLoc, ms * 0.001);
-    for (let k = 0; k < 3; k++) gl.uniform3fv(colorLocs[k], currentPalette[k]);
+    gl.uniform1f(timeLoc, animTimeSec);
+    for (let k = 0; k < 3; k++) {
+      gl.uniform3fv(currLocs[k], currentSeg.curr[k]);
+      gl.uniform3fv(nextLocs[k], currentSeg.next[k]);
+    }
+    gl.uniform1f(blendLoc, currentSeg.blend);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
   function render(ms) {
     if (!enabled) {
       rafId = null;
+      lastFrameMs = null;
       return;
     }
-    drawFrame(ms);
+    if (lastFrameMs === null) {
+      lastFrameMs = ms;
+    } else if (ms >= lastFrameMs) {
+      const dt = Math.min(0.1, (ms - lastFrameMs) / 1000);
+      animTimeSec += dt * animTimeScale;
+      lastFrameMs = ms;
+    }
+    drawFrame();
     if (!prefersReducedMotion && !document.hidden) {
       rafId = requestAnimationFrame(render);
     } else {
       rafId = null;
+      lastFrameMs = null;
     }
   }
 
@@ -214,7 +301,7 @@
     }
     resize();
     if (prefersReducedMotion) {
-      drawFrame(0);
+      drawFrame();
     } else if (!document.hidden && rafId === null) {
       rafId = requestAnimationFrame(render);
     }
@@ -226,7 +313,7 @@
   window.captureAmbientBg = function captureAmbientBg(ctx2d, width, height) {
     if (!enabled || canvas.width === 0 || canvas.height === 0) return false;
     try {
-      drawFrame(prefersReducedMotion ? 0 : performance.now());
+      drawFrame();
       ctx2d.drawImage(canvas, 0, 0, width, height);
       return true;
     } catch {
@@ -239,8 +326,42 @@
     applyEnabledState();
   };
 
+  // Lightweight preview hook used by local animation demos (no production impact).
+  window.ambientBgDebug = {
+    setHour(h) {
+      const v = Number(h);
+      if (!Number.isFinite(v)) return;
+      todOverride = wrapHour(v);
+      refreshPalette();
+      if (enabled && (prefersReducedMotion || document.hidden)) drawFrame();
+    },
+    clearHour() {
+      todOverride = null;
+      refreshPalette();
+      if (enabled && (prefersReducedMotion || document.hidden)) drawFrame();
+    },
+    setTimeScale(scale) {
+      const v = Number(scale);
+      if (!Number.isFinite(v) || v < 0) return;
+      animTimeScale = v;
+    },
+    getState() {
+      return {
+        hour: currentSeg.hour,
+        currLabel: currentSeg.currLabel,
+        nextLabel: currentSeg.nextLabel,
+        currHour: currentSeg.currHour,
+        nextHour: currentSeg.nextHour,
+        blend: currentSeg.blend,
+        timeScale: animTimeScale,
+        anchors: TOD_ANCHORS.slice(0, -1).map(([h, label, base, a, b]) => ({ h, label, base, a, b }))
+      };
+    }
+  };
+
   document.addEventListener('visibilitychange', () => {
     if (enabled && !document.hidden && !prefersReducedMotion && rafId === null) {
+      lastFrameMs = null;
       rafId = requestAnimationFrame(render);
     }
   });
