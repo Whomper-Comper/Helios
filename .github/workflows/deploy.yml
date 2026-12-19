@@ -84,6 +84,6 @@ jobs:
           DEPLOY_HEALTH_URL: ${{ secrets.DEPLOY_HEALTH_URL }}
         run: |
           # Public URL through nginx/HTTPS; update.sh already checked the app port directly.
-          URL="${DEPLOY_HEALTH_URL:-https://helios.teamstats.pro/api/health}"
+          URL="${DEPLOY_HEALTH_URL:-https://helios.numb.dev/api/health}"
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$URL"
           echo ""

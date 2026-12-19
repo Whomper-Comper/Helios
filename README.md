@@ -9,7 +9,7 @@
 * **Frontend (`public/`):** Midnight Liquid-Glass & Balatro WebGL shader UI wired to live `/api/*` data with server-side search, sortable columns, 50-row pagination, loading skeletons, retryable error bars, Chart.js trend/roster charts (self-hosted in `public/js/vendor/`, no CDN), and shareable deep links (`/players/:id`, `/nations/:id`, `/clans/:tag`, `/ai-maps/:map::difficulty`).
 * **Clan Elo:** Only clans with **11+ active players** (`MIN_CLAN_PLAYERS`) are ranked. A member counts as active when they played an HvN match in the last `CLAN_ACTIVE_DAYS` days (default 30; `0` = all stored members). Ranks are contiguous and global (computed before search/pagination). Smaller clans are hidden from the leaderboard but still open on a direct link (`/clans/:tag`) with an *Unranked* badge. The Clan Elo tab has a server-side tag search (case-insensitive, `%`/`_` matched literally, Esc or × clears), and clan tags on the Players leaderboard and player profiles are clickable and open the clan view.
 * **AI Nations:** the *Nations* tab groups AI Nations by OpenFront difficulty. The *AI by Map* tab (`/ai-maps`) splits them by map + difficulty (e.g. *World (Hard)*): AI win-loss, AI win %, average duration and recent matches, ranked by AI win rate smoothed toward the global rate (10-game prior) so tiny samples cannot top the table. Per-name nation standings are not possible: OpenFront's `?turns=false` payload lists human players only (see *Open questions*).
-* **Operations (`deploy/`):** Direct port 80 `systemd` service (`AmbientCapabilities=CAP_NET_BIND_SERVICE`), atomic update script with `/api/health` rollback, and automated daily online SQLite backups (`hvn-elo-backup.timer`, 14-day retention).
+* **Operations (`deploy/`):** `hvn-elo.service` running behind Nginx HTTPS (`deploy/nginx-hvn-elo.conf`, `deploy/00-cloudflare.conf`, Let's Encrypt auto-renewal via `certbot-renew.timer`) on port `8080` (`8080/tcp` closed in `firewalld`), atomic update script with direct app-port `/api/health` rollback, and automated daily online SQLite backups (`hvn-elo-backup.timer`, 14-day retention).
 
 ## API Endpoints
 * `GET /api/health` — Service health, DB check, ingest mode, sync cursor, and tracked counts.
@@ -53,10 +53,10 @@ Settings are read from the process environment, optionally loaded from a `.env` 
 
 **Live vs replay order:** the live poller rates games in the order they are ingested (during backfill or after a retried fetch this can differ slightly from end-time order), while `--replay` always uses chronological order. Ratings after a replay can therefore differ by a few points from the live values; that is expected, and the replayed values are the canonical ones. Run it after any Elo formula or schema change, always after backing up the database (see `agentic_deploy.md`).
 
-## Production Deployment (Oracle Linux ARM64, Port 80)
-Live site: `https://helios.teamstats.pro` (HTTPS). Every push to `main` is deployed automatically by `.github/workflows/deploy.yml` (see below); the manual steps are for first-time setup and emergencies.
+## Production Deployment (Oracle Linux ARM64, Nginx HTTPS + Cloudflare)
+Live site: `https://helios.numb.dev` (primary, Cloudflare-proxied; direct IP and non-Cloudflare origin requests dropped by `deploy/00-cloudflare.conf` + `deploy/nginx-hvn-elo.conf`) and `https://helios.teamstats.pro` (live mirror with canonical/noindex headers pointing to `helios.numb.dev`). Every push to `main` is deployed automatically by `.github/workflows/deploy.yml` (see below); the manual steps are for first-time setup and emergencies.
 
-Target VM: Oracle Cloud Ampere (`aarch64`), Oracle Linux 9, running directly on port 80 via `systemd` with no reverse proxy.
+Target VM: Oracle Cloud Ampere (`aarch64`), Oracle Linux 9, running `hvn-elo.service` on port `8080` behind Nginx HTTPS (`certbot-renew.timer`; `8080/tcp` closed in `firewalld`).
 
 1. Initial VM setup:
    ```bash
