@@ -53,19 +53,54 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--tuner") {
         let mut tuner_port: u16 = 3030;
+        let mut opts = tuner::TunnelLaunchOptions::default();
         let mut i = 1;
         while i < args.len() {
-            if args[i] == "--tuner-port"
-                && let Some(p) = args.get(i + 1).and_then(|v| v.parse::<u16>().ok())
-                && p > 0
-            {
-                tuner_port = p;
-                i += 1;
+            match args[i].as_str() {
+                "--tuner-port" => {
+                    if let Some(p) = args.get(i + 1).and_then(|v| v.parse::<u16>().ok())
+                        && p > 0
+                    {
+                        tuner_port = p;
+                        i += 1;
+                    }
+                }
+                "--tunnel" => {
+                    opts.auto_start = true;
+                }
+                "--tunnel-edit" => {
+                    opts.allow_contributor_edit = true;
+                }
+                "--tunnel-password" => {
+                    if let Some(v) = args.get(i + 1) {
+                        opts.password = Some(v.clone());
+                        i += 1;
+                    }
+                }
+                "--tunnel-token" => {
+                    if let Some(v) = args.get(i + 1) {
+                        opts.tunnel_token = Some(v.clone());
+                        i += 1;
+                    }
+                }
+                "--tunnel-hostname" => {
+                    if let Some(v) = args.get(i + 1) {
+                        opts.tunnel_hostname = Some(v.clone());
+                        i += 1;
+                    }
+                }
+                "--cloudflared-bin" => {
+                    if let Some(v) = args.get(i + 1) {
+                        opts.cloudflared_bin = Some(v.clone());
+                        i += 1;
+                    }
+                }
+                _ => {}
             }
             i += 1;
         }
         let env_path = PathBuf::from(".env");
-        tuner::serve_tuner(pool, env_path, &database_url, tuner_port)
+        tuner::serve_tuner(pool, env_path, &database_url, tuner_port, opts)
             .await
             .expect("tuner server failed");
         return;

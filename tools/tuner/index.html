@@ -5,19 +5,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
   <meta name="tuner-token" content="__TUNER_TOKEN__" />
+  <meta name="tuner-role" content="__TUNER_ROLE__" />
+  <meta name="tuner-can-edit" content="__TUNER_CAN_EDIT__" />
   <title>HvN Elo — Local .env &amp; Calculation Tuner</title>
   <link rel="stylesheet" href="/tuner.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-tag">LOCAL ONLY</span>
+      <span id="role-badge" class="brand-tag">LOCAL ONLY</span>
       <h1>HvN Elo Tuner</h1>
       <span id="meta-summary" class="muted">Loading local database...</span>
     </div>
     <div class="topbar-actions">
       <button type="button" id="btn-run-sim" class="btn btn-primary">Run Dry-Run Replay</button>
       <button type="button" id="btn-open-apply" class="btn btn-danger">Apply &amp; Replay DB</button>
+      <button type="button" id="btn-logout" class="btn" hidden>Sign Out</button>
     </div>
   </header>
 
@@ -28,6 +31,7 @@
     <button type="button" role="tab" class="tab" data-tab="match" aria-selected="false" aria-controls="pane-match">Single-Match Lab</button>
     <button type="button" role="tab" class="tab" data-tab="env" aria-selected="false" aria-controls="pane-env">.env Editor</button>
     <button type="button" role="tab" class="tab" data-tab="deploy" aria-selected="false" aria-controls="pane-deploy">Sync to Production VM</button>
+    <button type="button" role="tab" class="tab" id="tab-tunnel" data-tab="tunnel" aria-selected="false" aria-controls="pane-tunnel">Share Tunnel</button>
   </nav>
 
   <main class="container">
@@ -186,7 +190,7 @@
         </div>
 
         <div class="env-grid">
-          <fieldset>
+          <fieldset class="host-only-fieldset">
             <legend>Server &amp; Paths</legend>
             <div class="field-row"><label for="env-HOST">HOST</label><input id="env-HOST" name="HOST" type="text" autocorrect="off" spellcheck="false" /></div>
             <div class="field-row"><label for="env-PORT">PORT</label><input id="env-PORT" name="PORT" type="number" min="1" max="65535" /></div>
@@ -195,7 +199,7 @@
             <div class="field-row"><label for="env-RUST_LOG">RUST_LOG</label><input id="env-RUST_LOG" name="RUST_LOG" type="text" autocorrect="off" spellcheck="false" /></div>
           </fieldset>
 
-          <fieldset>
+          <fieldset class="host-only-fieldset">
             <legend>OpenFront.io Poller</legend>
             <div class="field-row"><label for="env-INGEST_ENABLED">INGEST_ENABLED</label>
               <select id="env-INGEST_ENABLED" name="INGEST_ENABLED"><option value="false">false</option><option value="true">true</option></select>
@@ -206,7 +210,7 @@
             <div class="field-row"><label for="env-INGEST_LIVE_POLL_SECS">INGEST_LIVE_POLL_SECS (min 15)</label><input id="env-INGEST_LIVE_POLL_SECS" name="INGEST_LIVE_POLL_SECS" type="number" min="15" max="3600" /></div>
           </fieldset>
 
-          <fieldset>
+          <fieldset class="host-only-fieldset">
             <legend>Admin &amp; Security</legend>
             <div class="field-row"><label for="env-ADMIN_USERNAME">ADMIN_USERNAME</label><input id="env-ADMIN_USERNAME" name="ADMIN_USERNAME" type="text" autocomplete="off" autocorrect="off" spellcheck="false" /></div>
             <div class="field-row"><label for="env-ADMIN_SESSION_TTL_SECS">ADMIN_SESSION_TTL_SECS</label><input id="env-ADMIN_SESSION_TTL_SECS" name="ADMIN_SESSION_TTL_SECS" type="number" min="300" max="604800" /></div>
@@ -271,6 +275,61 @@ sudo systemctl start hvn-elo.service
 
 # 4. Verify live health
 curl -fsS https://helios.numb.dev/api/health</pre>
+      </div>
+    </section>
+
+    <!-- Tab 5: Share via Cloudflare Tunnel (Host Only) -->
+    <section id="pane-tunnel" class="pane" role="tabpanel" hidden>
+      <div class="panel">
+        <div class="toolbar">
+          <div>
+            <h2>Share Tuner via Cloudflare Tunnel</h2>
+            <p class="hint">Temporarily expose this local tuner over HTTPS via <code>cloudflared</code> so a contributor can test Elo formulas using a password you define. Contributors can never view admin passwords, SSH keys, or tunnel controls.</p>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" id="btn-tunnel-revoke" class="btn btn-sm" hidden>Revoke Sessions</button>
+            <button type="button" id="btn-tunnel-stop" class="btn btn-danger btn-sm" hidden>Stop Tunnel</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi"><span class="kpi-label">Tunnel Status</span><strong id="tunnel-status-val">Offline</strong><small id="tunnel-mode-val" class="muted">Localhost only</small></div>
+          <div class="kpi"><span class="kpi-label">Shareable URL</span><strong id="tunnel-url-val" class="mono">—</strong><small><button type="button" id="btn-copy-tunnel-url" class="btn btn-sm" hidden>Copy URL</button></small></div>
+          <div class="kpi"><span class="kpi-label">Active Contributors</span><strong id="tunnel-sessions-val">0</strong><small id="tunnel-perm-val" class="muted">—</small></div>
+        </div>
+
+        <form id="tunnel-form" class="env-grid" aria-label="Start Cloudflare Tunnel">
+          <fieldset>
+            <legend>Contributor Access</legend>
+            <div class="field-row">
+              <label for="tunnel-pw">Contributor Password (required, min 8 chars)</label>
+              <div class="pw-row">
+                <input id="tunnel-pw" type="password" autocomplete="new-password" minlength="8" required placeholder="Define temporary share password..." />
+                <button type="button" id="btn-toggle-tunnel-pw" class="btn btn-sm" aria-pressed="false">Show</button>
+              </div>
+            </div>
+            <label class="check-row">
+              <input id="tunnel-allow-edit" type="checkbox" />
+              Allow contributor to save Elo settings to <code>.env</code> &amp; replay local DB (leave unchecked for read-only simulation)
+            </label>
+            <div class="toolbar-actions">
+              <button type="submit" id="btn-tunnel-start" class="btn btn-primary btn-sm">Start Cloudflare Tunnel</button>
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Named Tunnel (Optional — leave blank for instant Quick Tunnel)</legend>
+            <p class="hint">Quick Tunnels generate a free temporary <code>https://*.trycloudflare.com</code> URL with no Cloudflare account required. Requires <code>cloudflared</code> on PATH (<code>winget install Cloudflare.cloudflared</code>).</p>
+            <div class="field-row">
+              <label for="tunnel-token">Cloudflare Tunnel Token (optional)</label>
+              <input id="tunnel-token" type="password" autocomplete="off" placeholder="Leave blank for Quick Tunnel" />
+            </div>
+            <div class="field-row">
+              <label for="tunnel-hostname">Custom Hostname (required only if using Token)</label>
+              <input id="tunnel-hostname" type="text" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="e.g. tuner.helios.numb.dev" />
+            </div>
+          </fieldset>
+        </form>
       </div>
     </section>
   </main>

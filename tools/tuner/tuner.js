@@ -2,6 +2,8 @@
 
 (() => {
   const token = document.querySelector('meta[name="tuner-token"]')?.content || '';
+  const role = document.querySelector('meta[name="tuner-role"]')?.content || 'host';
+  const canEdit = document.querySelector('meta[name="tuner-can-edit"]')?.content !== 'false';
 
   const WEIGHT_FIELDS = [
     { key: 'weightCombat', env: 'ELO_WEIGHT_COMBAT', label: 'Combat (attacks sent/recv)', min: 0, max: 1, step: 0.01, color: '#38bdf8' },
@@ -423,7 +425,40 @@
     setStatus(`Loaded "${name}" preset into tuner draft.`, 'info');
   }
 
+  function renderTunnelStatus(t) {
+    if (!t) return;
+    const active = Boolean(t.active);
+    document.getElementById('tunnel-status-val').textContent = active ? 'Active' : 'Offline';
+    document.getElementById('tunnel-mode-val').textContent = active
+      ? (t.mode === 'named' ? 'Named Cloudflare Tunnel' : 'Quick Tunnel (trycloudflare.com)')
+      : (t.lastError ? `Error: ${t.lastError}` : 'Localhost only');
+    document.getElementById('tunnel-url-val').textContent = t.publicUrl || (active ? 'Waiting for Cloudflare URL...' : '—');
+    document.getElementById('tunnel-sessions-val').textContent = String(t.activeSessions ?? 0);
+    document.getElementById('tunnel-perm-val').textContent = active
+      ? (t.allowContributorEdit ? 'Contributors can save .env & replay' : 'Read-only formula simulation')
+      : '—';
+    document.getElementById('btn-copy-tunnel-url').hidden = !t.publicUrl;
+    document.getElementById('btn-tunnel-stop').hidden = !active;
+    document.getElementById('btn-tunnel-revoke').hidden = !active;
+  }
+
+  function applyRoleUi() {
+    const badge = document.getElementById('role-badge');
+    if (role === 'contributor') {
+      if (badge) badge.textContent = canEdit ? 'CONTRIBUTOR · EDIT' : 'CONTRIBUTOR · READ-ONLY';
+      document.getElementById('btn-logout').hidden = false;
+      document.getElementById('tab-tunnel')?.setAttribute('hidden', '');
+      document.querySelectorAll('.host-only-fieldset').forEach(fs => { fs.hidden = true; });
+      if (!canEdit) {
+        document.getElementById('btn-open-apply')?.setAttribute('hidden', '');
+        const saveBtn = document.querySelector('#env-form button[type="submit"]');
+        if (saveBtn) saveBtn.hidden = true;
+      }
+    }
+  }
+
   async function boot() {
+    applyRoleUi();
     buildControlGroup('controls-weights', WEIGHT_FIELDS);
     buildControlGroup('controls-filters', FILTER_FIELDS);
     buildControlGroup('controls-penalties', PENALTY_FIELDS);
@@ -549,6 +584,68 @@
       } catch (err) { setStatus(err.message, 'error'); }
     });
 
+    document.getElementById('btn-logout')?.addEventListener('click', async () => {
+      try {
+        await apiFetch('/tuner/api/logout', { method: 'POST' });
+        window.location.reload();
+      } catch (err) { setStatus(err.message, 'error'); }
+    });
+
+    document.getElementById('btn-toggle-tunnel-pw')?.addEventListener('click', e => {
+      const inp = document.getElementById('tunnel-pw');
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      e.currentTarget.setAttribute('aria-pressed', String(show));
+      e.currentTarget.textContent = show ? 'Hide' : 'Show';
+    });
+
+    document.getElementById('tunnel-form')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const btn = document.getElementById('btn-tunnel-start');
+      btn.disabled = true;
+      try {
+        const res = await apiFetch('/tuner/api/tunnel/start', {
+          method: 'POST',
+          body: JSON.stringify({
+            password: document.getElementById('tunnel-pw').value,
+            allowContributorEdit: Boolean(document.getElementById('tunnel-allow-edit').checked),
+            tunnelToken: document.getElementById('tunnel-token').value || null,
+            tunnelHostname: document.getElementById('tunnel-hostname').value || null,
+          }),
+        });
+        renderTunnelStatus(res);
+        setStatus(res.publicUrl ? `Cloudflare Tunnel active at ${res.publicUrl}` : 'Cloudflare Tunnel started — waiting for URL...', 'success');
+      } catch (err) {
+        setStatus(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btn-tunnel-stop')?.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch('/tuner/api/tunnel/stop', { method: 'POST' });
+        renderTunnelStatus(res);
+        setStatus('Cloudflare Tunnel stopped and all contributor sessions revoked.', 'info');
+      } catch (err) { setStatus(err.message, 'error'); }
+    });
+
+    document.getElementById('btn-tunnel-revoke')?.addEventListener('click', async () => {
+      try {
+        const res = await apiFetch('/tuner/api/tunnel/revoke', { method: 'POST' });
+        renderTunnelStatus(res.tunnel);
+        setStatus(`Revoked ${res.revoked} contributor session(s).`, 'info');
+      } catch (err) { setStatus(err.message, 'error'); }
+    });
+
+    document.getElementById('btn-copy-tunnel-url')?.addEventListener('click', async () => {
+      const url = document.getElementById('tunnel-url-val')?.textContent || '';
+      try {
+        await navigator.clipboard.writeText(url);
+        setStatus(`Copied ${url} to clipboard.`, 'success');
+      } catch { setStatus('Clipboard blocked — copy URL manually.', 'error'); }
+    });
+
     try {
       state = await apiFetch('/tuner/api/state');
       draftElo = clone(state.baselineElo);
@@ -557,6 +654,7 @@
       syncEloInputsFromDraft();
       populateEnvInputs(state.values);
       renderMatchOptions(state.matches);
+      if (state.tunnel) renderTunnelStatus(state.tunnel);
     } catch (err) {
       setStatus(`Failed to load tuner state: ${err.message}`, 'error');
     }

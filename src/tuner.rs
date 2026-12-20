@@ -1,19 +1,23 @@
-//! Localhost-only `.env` & Elo calculation tweaking studio (`hvn-elo --tuner`).
+//! Localhost-only `.env` & Elo calculation tweaking studio (`hvn-elo --tuner`),
+//! with optional password-protected Cloudflare Tunnel sharing for contributors.
 //!
 //! Security & isolation guarantees:
 //! - Only started when `--tuner` is explicitly passed; never mounted on the public router.
 //! - Hardcoded loopback bind (`127.0.0.1:<port>`, default `3030`).
-//! - Strict `Host` allowlist (`127.0.0.1:<port>` / `localhost:<port>`) blocking DNS rebinding.
-//! - Per-launch random 64-hex `X-Tuner-Token` embedded in `GET /` and required on `/tuner/api/*`.
-//! - `Sec-Fetch-Site` + `Origin` checks on all `/tuner/api/*` endpoints.
-//! - Never returns raw `ADMIN_PASSWORD` or `ADMIN_PASSWORD_SHA256` values; creates `.env.bak`
-//!   before every atomic `.env` write and backs up SQLite before confirmed `--replay` applies.
+//! - Local host requests (`127.0.0.1:<port>` / `localhost:<port>` without `CF-Connecting-IP`)
+//!   use a per-launch random 64-hex `X-Tuner-Token` + `Sec-Fetch-Site`/`Origin` checks.
+//! - Remote contributor requests via Cloudflare Tunnel (`*.trycloudflare.com` or configured
+//!   `--tunnel-hostname`) require a host-defined password (SHA-256 constant-time check,
+//!   per-IP + global brute-force rate limit, `HttpOnly; SameSite=Strict; Secure` session
+//!   cookie, per-session CSRF token), cannot control tunnels, and can never read or modify
+//!   admin passwords, server bind settings, or SSH/token secrets.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -24,8 +28,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::db::{self, CachedMatch, MatchPickerItem, ReplaySimulation};
 use crate::elo::EloConfig;
@@ -36,18 +42,67 @@ const TUNER_CSS: &str = include_str!("../tools/tuner/tuner.css");
 const TUNER_JS: &str = include_str!("../tools/tuner/tuner.js");
 
 const TOKEN_PLACEHOLDER: &str = "__TUNER_TOKEN__";
+const ROLE_PLACEHOLDER: &str = "__TUNER_ROLE__";
+const CAN_EDIT_PLACEHOLDER: &str = "__TUNER_CAN_EDIT__";
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvFieldSpec {
-    pub key: &'static str,
-    pub group: &'static str,
-    pub label: &'static str,
-    pub kind: &'static str,
-    pub default_value: &'static str,
-    pub description: &'static str,
-    pub secret: bool,
-}
+const SESSION_COOKIE_HTTP: &str = "tuner_session";
+const SESSION_COOKIE_HTTPS: &str = "__Host-tuner_session";
+const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
+const RATE_WINDOW: Duration = Duration::from_secs(300);
+const MAX_FAILS_PER_IP: usize = 5;
+const MAX_FAILS_GLOBAL: usize = 20;
+
+const LOGIN_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>HvN Elo Tuner — Contributor Access</title>
+  <link rel="stylesheet" href="/tuner.css" />
+</head>
+<body class="login-body">
+  <main class="login-card">
+    <span class="brand-tag">SHARED TUNNEL</span>
+    <h1>HvN Elo Tuner</h1>
+    <p class="hint">Enter the contributor password provided by the host to access this session.</p>
+    <div id="login-error" class="status-banner error" role="alert" hidden></div>
+    <form id="login-form" method="post" action="/tuner/api/login">
+      <div class="field-row">
+        <label for="tunnel-password">Contributor Password</label>
+        <input id="tunnel-password" name="password" type="password" autocomplete="current-password" required autofocus />
+      </div>
+      <button type="submit" id="login-submit" class="btn btn-primary login-btn">Unlock Tuner</button>
+    </form>
+  </main>
+  <script src="/tuner-login.js"></script>
+</body>
+</html>"#;
+
+const LOGIN_JS: &str = r#"'use strict';
+document.getElementById('login-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const pw = document.getElementById('tunnel-password')?.value || '';
+  const errEl = document.getElementById('login-error');
+  const btn = document.getElementById('login-submit');
+  if (errEl) errEl.hidden = true;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/tuner/api/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ password: pw }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error((data && data.error) || 'Invalid password.');
+    window.location.reload();
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.hidden = false; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});"#;
 
 pub const KNOWN_ENV_KEYS: &[&str] = &[
     // Server & Paths
@@ -95,6 +150,128 @@ pub const KNOWN_ENV_KEYS: &[&str] = &[
     "ELO_K_NORMAL",
 ];
 
+const CONTRIBUTOR_ALLOWED_KEYS: &[&str] = &[
+    "MIN_CLAN_PLAYERS",
+    "CLAN_ACTIVE_DAYS",
+    "ELO_VERSION",
+    "ELO_MIN_TEAM_SIZE",
+    "ELO_MIN_DURATION_SECS",
+    "ELO_SKIP_MODDED_RULES",
+    "ELO_WEIGHT_COMBAT",
+    "ELO_WEIGHT_CONQUESTS",
+    "ELO_WEIGHT_TERRITORY",
+    "ELO_WEIGHT_ECONOMY",
+    "ELO_WEIGHT_ASSETS",
+    "ELO_MAX_STAT_RATIO",
+    "ELO_EARLY_DEATH_THRESHOLD_PCT",
+    "ELO_EARLY_DEATH_MULTIPLIER",
+    "ELO_BETRAYAL_PENALTY_PER",
+    "ELO_BETRAYAL_PENALTY_CAP",
+    "ELO_DUEL_EXPONENT",
+    "ELO_INITIAL_RATING",
+    "ELO_INITIAL_RD",
+    "ELO_MIN_RATING",
+    "ELO_PLACEMENT_GAMES",
+    "ELO_K_PLACEMENT",
+    "ELO_K_NORMAL",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct TunnelLaunchOptions {
+    pub auto_start: bool,
+    pub password: Option<String>,
+    pub password_sha256: Option<String>,
+    pub tunnel_token: Option<String>,
+    pub tunnel_hostname: Option<String>,
+    pub allow_contributor_edit: bool,
+    pub cloudflared_bin: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallerRole {
+    Host,
+    Contributor,
+}
+
+#[derive(Debug, Clone)]
+struct CallerContext {
+    role: CallerRole,
+    csrf_token: String,
+    can_edit: bool,
+}
+
+struct ContributorSession {
+    csrf_token: String,
+    expires_at: Instant,
+}
+
+struct TunnelRuntime {
+    active: bool,
+    mode: &'static str, // "off" | "quick" | "named"
+    public_url: Option<String>,
+    allowed_hostname: Option<String>,
+    password_sha256: Option<String>,
+    allow_contributor_edit: bool,
+    cloudflared_bin: String,
+    last_error: Option<String>,
+    child: Option<Child>,
+    sessions: HashMap<String, ContributorSession>,
+    fail_by_ip: HashMap<String, VecDeque<Instant>>,
+    fail_global: VecDeque<Instant>,
+}
+
+impl TunnelRuntime {
+    fn new(cloudflared_bin: String) -> Self {
+        Self {
+            active: false,
+            mode: "off",
+            public_url: None,
+            allowed_hostname: None,
+            password_sha256: None,
+            allow_contributor_edit: false,
+            cloudflared_bin,
+            last_error: None,
+            child: None,
+            sessions: HashMap::new(),
+            fail_by_ip: HashMap::new(),
+            fail_global: VecDeque::new(),
+        }
+    }
+
+    fn status(&self) -> TunnelStatusDto {
+        let now = Instant::now();
+        let active_sessions = self
+            .sessions
+            .values()
+            .filter(|s| s.expires_at > now)
+            .count();
+        TunnelStatusDto {
+            active: self.active,
+            mode: self.mode,
+            public_url: self.public_url.clone(),
+            allowed_hostname: self.allowed_hostname.clone(),
+            allow_contributor_edit: self.allow_contributor_edit,
+            password_configured: self.password_sha256.is_some(),
+            active_sessions,
+            last_error: self.last_error.clone(),
+            cloudflared_bin: self.cloudflared_bin.clone(),
+        }
+    }
+
+    fn stop_sync(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+        self.active = false;
+        self.mode = "off";
+        self.public_url = None;
+        self.allowed_hostname = None;
+        self.password_sha256 = None;
+        self.allow_contributor_edit = false;
+        self.sessions.clear();
+    }
+}
+
 struct CachedSimState {
     matches: Vec<CachedMatch>,
     baseline_cfg: EloConfig,
@@ -111,6 +288,7 @@ pub struct TunerState {
     port: u16,
     token: String,
     inner: Arc<RwLock<CachedSimState>>,
+    tunnel: Arc<RwLock<TunnelRuntime>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,7 +300,23 @@ struct SecretStatus {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct TunnelStatusDto {
+    active: bool,
+    mode: &'static str,
+    public_url: Option<String>,
+    allowed_hostname: Option<String>,
+    allow_contributor_edit: bool,
+    password_configured: bool,
+    active_sessions: usize,
+    last_error: Option<String>,
+    cloudflared_bin: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct StateResponse {
+    role: &'static str,
+    can_edit: bool,
     env_path: String,
     env_exists: bool,
     db_path: String,
@@ -136,6 +330,7 @@ struct StateResponse {
     baseline_elo: EloConfig,
     default_elo: EloConfig,
     matches: Vec<MatchPickerItem>,
+    tunnel: Option<TunnelStatusDto>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,6 +349,24 @@ struct EnvUpdatePayload {
 #[serde(rename_all = "camelCase")]
 struct HashPasswordPayload {
     password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginPayload {
+    password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartTunnelPayload {
+    password: String,
+    #[serde(default)]
+    allow_contributor_edit: bool,
+    #[serde(default)]
+    tunnel_token: Option<String>,
+    #[serde(default)]
+    tunnel_hostname: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,6 +400,22 @@ fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable");
     hex::encode(bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    u.contains("PASSWORD")
+        || u.contains("SECRET")
+        || u.contains("TOKEN")
+        || u.contains("PRIVATE_KEY")
+        || u.contains("SSH_KEY")
+        || u.ends_with("_KEY")
 }
 
 fn extract_sqlite_file_path(database_url: &str) -> Option<PathBuf> {
@@ -280,7 +509,7 @@ fn format_env_value(val: &str) -> String {
 }
 
 /// Merge updated key/value entries into existing `.env` text while preserving comments,
-/// blank lines, and unknown custom variables. Empty values delete only explicitly cleared keys.
+/// blank lines, and unknown custom variables.
 pub fn merge_env_text(
     existing: &str,
     updates: &BTreeMap<String, String>,
@@ -361,6 +590,7 @@ fn secret_status(env_map: &HashMap<String, String>) -> SecretStatus {
 fn sanitize_env_key_value_updates(
     payload: &EnvUpdatePayload,
     current_map: &HashMap<String, String>,
+    role: CallerRole,
 ) -> Result<(BTreeMap<String, String>, Vec<&'static str>), String> {
     let defaults = default_env_map();
     let mut updates = BTreeMap::new();
@@ -371,7 +601,10 @@ fn sanitize_env_key_value_updates(
             return Err(format!("Unknown configuration key '{k}'."));
         }
         if matches!(k.as_str(), "ADMIN_PASSWORD" | "ADMIN_PASSWORD_SHA256") {
-            continue; // handled explicitly via dedicated secret fields
+            continue;
+        }
+        if role == CallerRole::Contributor && !CONTRIBUTOR_ALLOWED_KEYS.contains(&k.as_str()) {
+            continue;
         }
         let v = raw_v.trim().replace(['\r', '\n'], "");
         if k == "PORT" && !v.is_empty() {
@@ -436,41 +669,41 @@ fn sanitize_env_key_value_updates(
         updates.insert(k.clone(), v);
     }
 
-    // Validate EloConfig resulting from merging updates into current env map.
     let mut merged = current_map.clone();
     for (k, v) in &updates {
         merged.insert(k.clone(), v.clone());
     }
     EloConfig::from_map(&merged).validate()?;
 
-    // Explicit secret updates (never echo old secret values).
-    if payload.clear_admin_password {
-        remove_keys.push("ADMIN_PASSWORD");
-        remove_keys.push("ADMIN_PASSWORD_SHA256");
-    } else if let Some(hash) = payload
-        .new_admin_password_sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("ADMIN_PASSWORD_SHA256 must be a 64-character hex string.".to_string());
+    if role == CallerRole::Host {
+        if payload.clear_admin_password {
+            remove_keys.push("ADMIN_PASSWORD");
+            remove_keys.push("ADMIN_PASSWORD_SHA256");
+        } else if let Some(hash) = payload
+            .new_admin_password_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("ADMIN_PASSWORD_SHA256 must be a 64-character hex string.".to_string());
+            }
+            updates.insert(
+                "ADMIN_PASSWORD_SHA256".to_string(),
+                hash.to_ascii_lowercase(),
+            );
+            remove_keys.push("ADMIN_PASSWORD");
+        } else if let Some(plain) = payload
+            .new_admin_password
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if plain.len() < 8 {
+                return Err("New admin password must be at least 8 characters.".to_string());
+            }
+            updates.insert("ADMIN_PASSWORD".to_string(), plain.to_string());
+            remove_keys.push("ADMIN_PASSWORD_SHA256");
         }
-        updates.insert(
-            "ADMIN_PASSWORD_SHA256".to_string(),
-            hash.to_ascii_lowercase(),
-        );
-        remove_keys.push("ADMIN_PASSWORD");
-    } else if let Some(plain) = payload
-        .new_admin_password
-        .as_deref()
-        .filter(|s| !s.is_empty())
-    {
-        if plain.len() < 8 {
-            return Err("New admin password must be at least 8 characters.".to_string());
-        }
-        updates.insert("ADMIN_PASSWORD".to_string(), plain.to_string());
-        remove_keys.push("ADMIN_PASSWORD_SHA256");
     }
 
     Ok((updates, remove_keys))
@@ -489,7 +722,7 @@ fn build_diff_preview(old_text: &str, new_text: &str) -> String {
     all_keys.sort();
 
     let mask = |k: &str, v: &str| {
-        if matches!(k, "ADMIN_PASSWORD" | "ADMIN_PASSWORD_SHA256") {
+        if is_secret_key(k) {
             "<redacted>".to_string()
         } else {
             v.to_string()
@@ -520,16 +753,9 @@ fn build_vm_snippet(values: &BTreeMap<String, String>, new_hash: Option<&str>) -
         "# Paste changed lines into /opt/hvn-elo/.env on the Oracle VM".to_string(),
         "# (Never overwrite DATABASE_URL or existing secrets unless intended)".to_string(),
     ];
-    let skip_keys = [
-        "HOST",
-        "PORT",
-        "DATABASE_URL",
-        "PUBLIC_DIR",
-        "ADMIN_PASSWORD",
-        "ADMIN_PASSWORD_SHA256",
-    ];
+    let skip_keys = ["HOST", "PORT", "DATABASE_URL", "PUBLIC_DIR"];
     for (k, v) in values {
-        if skip_keys.contains(&k.as_str()) || v.is_empty() {
+        if skip_keys.contains(&k.as_str()) || is_secret_key(k) || v.is_empty() {
             continue;
         }
         lines.push(format!("{k}={}", format_env_value(v)));
@@ -567,25 +793,90 @@ fn error_json(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
 }
 
-fn verify_local_request(
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+        || headers.contains_key("cf-connecting-ip")
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if k == SESSION_COOKIE_HTTPS || k == SESSION_COOKIE_HTTP {
+                let tok = v.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_hostname(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let no_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(&trimmed);
+    no_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn extract_trycloudflare_url(line: &str) -> Option<(String, String)> {
+    let start = line.find("https://")?;
+    let rest = &line[start..];
+    let url: String = rest
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != '|' && *c != '"' && *c != '\'')
+        .collect();
+    let host = normalize_hostname(&url);
+    if host.ends_with(".trycloudflare.com") && host.len() > ".trycloudflare.com".len() {
+        Some((format!("https://{host}"), host))
+    } else {
+        None
+    }
+}
+
+async fn classify_and_verify(
     state: &TunerState,
     headers: &HeaderMap,
     require_token: bool,
-) -> Result<(), Response> {
-    let host = headers
+) -> Result<CallerContext, Response> {
+    let host_raw = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let ok_host =
-        host == format!("127.0.0.1:{}", state.port) || host == format!("localhost:{}", state.port);
-    if !ok_host {
-        return Err(error_json(
-            StatusCode::FORBIDDEN,
-            "Forbidden Host header (tuner only accepts localhost / 127.0.0.1).",
-        ));
-    }
+    let has_cf = headers.contains_key("cf-connecting-ip");
+
+    let is_local_host = !has_cf
+        && (host_raw == format!("127.0.0.1:{}", state.port)
+            || host_raw == format!("localhost:{}", state.port));
 
     if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && !matches!(sfs.trim(), "same-origin" | "none")
@@ -596,11 +887,55 @@ fn verify_local_request(
         ));
     }
 
+    if is_local_host {
+        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            let o = origin.trim().to_ascii_lowercase();
+            let allowed = o == format!("http://127.0.0.1:{}", state.port)
+                || o == format!("http://localhost:{}", state.port);
+            if !allowed {
+                return Err(error_json(
+                    StatusCode::FORBIDDEN,
+                    "Cross-origin request blocked.",
+                ));
+            }
+        }
+        if require_token {
+            let tok = headers
+                .get("x-tuner-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !constant_time_eq(tok.as_bytes(), state.token.as_bytes()) {
+                return Err(error_json(
+                    StatusCode::FORBIDDEN,
+                    "Missing or invalid X-Tuner-Token header.",
+                ));
+            }
+        }
+        return Ok(CallerContext {
+            role: CallerRole::Host,
+            csrf_token: state.token.clone(),
+            can_edit: true,
+        });
+    }
+
+    // Remote Cloudflare Tunnel contributor path.
+    let host_no_port = normalize_hostname(&host_raw);
+    let tunnel = state.tunnel.read().await;
+    let host_allowed = tunnel.active
+        && tunnel
+            .allowed_hostname
+            .as_deref()
+            .is_some_and(|h| h == host_no_port);
+    if !host_allowed {
+        return Err(error_json(
+            StatusCode::FORBIDDEN,
+            "Forbidden Host header (tunnel inactive or unrecognized host).",
+        ));
+    }
+
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let o = origin.trim().to_ascii_lowercase();
-        let allowed = o == format!("http://127.0.0.1:{}", state.port)
-            || o == format!("http://localhost:{}", state.port);
-        if !allowed {
+        let o_host = normalize_hostname(origin);
+        if o_host != host_no_port {
             return Err(error_json(
                 StatusCode::FORBIDDEN,
                 "Cross-origin request blocked.",
@@ -608,12 +943,27 @@ fn verify_local_request(
         }
     }
 
+    let Some(raw_cookie) = extract_session_cookie(headers) else {
+        return Err(error_json(
+            StatusCode::UNAUTHORIZED,
+            "Contributor login required.",
+        ));
+    };
+    let hash = sha256_hex(raw_cookie.as_bytes());
+    let now = Instant::now();
+    let Some(sess) = tunnel.sessions.get(&hash).filter(|s| s.expires_at > now) else {
+        return Err(error_json(
+            StatusCode::UNAUTHORIZED,
+            "Contributor session expired or invalid.",
+        ));
+    };
+
     if require_token {
         let tok = headers
             .get("x-tuner-token")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !constant_time_eq(tok.as_bytes(), state.token.as_bytes()) {
+        if !constant_time_eq(tok.as_bytes(), sess.csrf_token.as_bytes()) {
             return Err(error_json(
                 StatusCode::FORBIDDEN,
                 "Missing or invalid X-Tuner-Token header.",
@@ -621,18 +971,11 @@ fn verify_local_request(
         }
     }
 
-    Ok(())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    Ok(CallerContext {
+        role: CallerRole::Contributor,
+        csrf_token: sess.csrf_token.clone(),
+        can_edit: tunnel.allow_contributor_edit,
+    })
 }
 
 fn with_security_headers(mut res: Response, content_type: &'static str) -> Response {
@@ -683,33 +1026,80 @@ fn build_picker_items(matches: &[CachedMatch], q: Option<&str>) -> Vec<MatchPick
         .collect()
 }
 
-fn masked_env_values(env_map: &HashMap<String, String>) -> BTreeMap<String, String> {
+fn masked_env_values(
+    env_map: &HashMap<String, String>,
+    role: CallerRole,
+) -> BTreeMap<String, String> {
     let defaults = default_env_map();
     let mut out = BTreeMap::new();
     for (k, def) in defaults {
+        if is_secret_key(&k) {
+            continue;
+        }
+        if role == CallerRole::Contributor && !CONTRIBUTOR_ALLOWED_KEYS.contains(&k.as_str()) {
+            continue;
+        }
         let val = env_map.get(&k).cloned().unwrap_or(def);
         out.insert(k, val);
     }
     out
 }
 
-async fn tuner_index(State(state): State<TunerState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, false) {
-        return resp;
+async fn is_allowed_public_asset_host(state: &TunerState, headers: &HeaderMap) -> bool {
+    let host_raw = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let has_cf = headers.contains_key("cf-connecting-ip");
+    if !has_cf
+        && (host_raw == format!("127.0.0.1:{}", state.port)
+            || host_raw == format!("localhost:{}", state.port))
+    {
+        return true;
     }
-    let html = INDEX_HTML.replace(TOKEN_PLACEHOLDER, &state.token);
-    with_security_headers(Html(html).into_response(), "text/html; charset=utf-8")
+    let host_no_port = normalize_hostname(&host_raw);
+    let tunnel = state.tunnel.read().await;
+    tunnel.active
+        && tunnel
+            .allowed_hostname
+            .as_deref()
+            .is_some_and(|h| h == host_no_port)
+}
+
+async fn tuner_index(State(state): State<TunerState>, headers: HeaderMap) -> Response {
+    match classify_and_verify(&state, &headers, false).await {
+        Ok(caller) => {
+            let role_str = match caller.role {
+                CallerRole::Host => "host",
+                CallerRole::Contributor => "contributor",
+            };
+            let html = INDEX_HTML
+                .replace(TOKEN_PLACEHOLDER, &caller.csrf_token)
+                .replace(ROLE_PLACEHOLDER, role_str)
+                .replace(
+                    CAN_EDIT_PLACEHOLDER,
+                    if caller.can_edit { "true" } else { "false" },
+                );
+            with_security_headers(Html(html).into_response(), "text/html; charset=utf-8")
+        }
+        Err(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
+            with_security_headers(Html(LOGIN_HTML).into_response(), "text/html; charset=utf-8")
+        }
+        Err(resp) => resp,
+    }
 }
 
 async fn tuner_css(State(state): State<TunerState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, false) {
-        return resp;
+    if !is_allowed_public_asset_host(&state, &headers).await {
+        return error_json(StatusCode::FORBIDDEN, "Forbidden Host header.");
     }
     with_security_headers(TUNER_CSS.into_response(), "text/css; charset=utf-8")
 }
 
 async fn tuner_js(State(state): State<TunerState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, false) {
+    if let Err(resp) = classify_and_verify(&state, &headers, false).await {
         return resp;
     }
     with_security_headers(
@@ -718,35 +1108,379 @@ async fn tuner_js(State(state): State<TunerState>, headers: HeaderMap) -> Respon
     )
 }
 
+async fn tuner_login_js(State(state): State<TunerState>, headers: HeaderMap) -> Response {
+    if !is_allowed_public_asset_host(&state, &headers).await {
+        return error_json(StatusCode::FORBIDDEN, "Forbidden Host header.");
+    }
+    with_security_headers(
+        LOGIN_JS.into_response(),
+        "application/javascript; charset=utf-8",
+    )
+}
+
+async fn api_login(
+    State(state): State<TunerState>,
+    headers: HeaderMap,
+    Json(payload): Json<LoginPayload>,
+) -> Response {
+    if !is_allowed_public_asset_host(&state, &headers).await {
+        return error_json(StatusCode::FORBIDDEN, "Forbidden Host header.");
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !matches!(sfs.trim(), "same-origin" | "none")
+    {
+        return error_json(StatusCode::FORBIDDEN, "Cross-site login blocked.");
+    }
+
+    let ip_key = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "tunnel".to_string());
+
+    let mut tunnel = state.tunnel.write().await;
+    if !tunnel.active || tunnel.password_sha256.is_none() {
+        return error_json(StatusCode::FORBIDDEN, "Shared tunnel is not active.");
+    }
+
+    let now = Instant::now();
+    let cutoff = now.checked_sub(RATE_WINDOW).unwrap_or(now);
+    tunnel.fail_global.retain(|t| *t > cutoff);
+    if tunnel.fail_global.len() >= MAX_FAILS_GLOBAL {
+        return error_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed login attempts. Try again in a few minutes.",
+        );
+    }
+    let ip_fails = tunnel.fail_by_ip.entry(ip_key.clone()).or_default();
+    ip_fails.retain(|t| *t > cutoff);
+    if ip_fails.len() >= MAX_FAILS_PER_IP {
+        return error_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed attempts from this IP. Wait 5 minutes.",
+        );
+    }
+
+    let expected = tunnel.password_sha256.clone().unwrap_or_default();
+    let provided_hash = sha256_hex(payload.password.as_bytes());
+    if !constant_time_eq(provided_hash.as_bytes(), expected.as_bytes()) {
+        tunnel.fail_global.push_back(now);
+        tunnel.fail_by_ip.entry(ip_key).or_default().push_back(now);
+        return error_json(StatusCode::UNAUTHORIZED, "Invalid contributor password.");
+    }
+
+    // Mint contributor session cookie + per-session CSRF token.
+    let raw_session = generate_token();
+    let csrf_token = generate_token();
+    let session_hash = sha256_hex(raw_session.as_bytes());
+    tunnel.sessions.retain(|_, s| s.expires_at > now);
+    tunnel.sessions.insert(
+        session_hash,
+        ContributorSession {
+            csrf_token,
+            expires_at: now + SESSION_TTL,
+        },
+    );
+
+    let https = is_https_request(&headers);
+    let cookie = if https {
+        format!(
+            "{SESSION_COOKIE_HTTPS}={raw_session}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}",
+            SESSION_TTL.as_secs()
+        )
+    } else {
+        format!(
+            "{SESSION_COOKIE_HTTP}={raw_session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+            SESSION_TTL.as_secs()
+        )
+    };
+    let mut res = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    res
+}
+
+async fn api_logout(State(state): State<TunerState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = classify_and_verify(&state, &headers, true).await {
+        return resp;
+    }
+    if let Some(raw_cookie) = extract_session_cookie(&headers) {
+        let hash = sha256_hex(raw_cookie.as_bytes());
+        state.tunnel.write().await.sessions.remove(&hash);
+    }
+    let https = is_https_request(&headers);
+    let cookie = if https {
+        format!("{SESSION_COOKIE_HTTPS}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0")
+    } else {
+        format!("{SESSION_COOKIE_HTTP}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    };
+    let mut res = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        res.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    res
+}
+
 async fn api_state(
     State(state): State<TunerState>,
     headers: HeaderMap,
     Query(q): Query<MatchSearchQuery>,
 ) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, true) {
-        return resp;
-    }
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let inner = state.inner.read().await;
+    let tunnel_dto = if caller.role == CallerRole::Host {
+        Some(state.tunnel.read().await.status())
+    } else {
+        None
+    };
     let resp = StateResponse {
-        env_path: state.env_path.display().to_string(),
+        role: match caller.role {
+            CallerRole::Host => "host",
+            CallerRole::Contributor => "contributor",
+        },
+        can_edit: caller.can_edit,
+        env_path: if caller.role == CallerRole::Host {
+            state.env_path.display().to_string()
+        } else {
+            ".env (host)".to_string()
+        },
         env_exists: state.env_path.exists(),
-        db_path: state
-            .db_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| ":memory:".to_string()),
+        db_path: if caller.role == CallerRole::Host {
+            state
+                .db_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ":memory:".to_string())
+        } else {
+            "host SQLite".to_string()
+        },
         db_exists: state.db_path.as_ref().is_some_and(|p| p.exists()),
         total_matches: inner.matches.len(),
         total_players: inner.baseline_sim.total_players,
         ranked_clans: inner.baseline_sim.ranked_clans_count,
-        values: masked_env_values(&inner.env_map),
+        values: masked_env_values(&inner.env_map, caller.role),
         defaults: default_env_map(),
-        secret_status: secret_status(&inner.env_map),
+        secret_status: if caller.role == CallerRole::Host {
+            secret_status(&inner.env_map)
+        } else {
+            SecretStatus {
+                admin_password_set: false,
+                admin_password_mode: "restricted",
+            }
+        },
         baseline_elo: inner.baseline_cfg.clone(),
         default_elo: EloConfig::default(),
         matches: build_picker_items(&inner.matches, q.q.as_deref()),
+        tunnel: tunnel_dto,
     };
     Json(resp).into_response()
+}
+
+async fn api_tunnel_status(State(state): State<TunerState>, headers: HeaderMap) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Only the local host can manage Cloudflare Tunnels.",
+        );
+    }
+    let status = state.tunnel.read().await.status();
+    Json(status).into_response()
+}
+
+async fn start_cloudflared_tunnel(
+    state: &TunerState,
+    password_sha256: String,
+    allow_contributor_edit: bool,
+    tunnel_token: Option<String>,
+    tunnel_hostname: Option<String>,
+) -> Result<TunnelStatusDto, String> {
+    let bin = {
+        let mut t = state.tunnel.write().await;
+        t.stop_sync();
+        t.last_error = None;
+        t.cloudflared_bin.clone()
+    };
+
+    let token_clean = tunnel_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let host_clean = tunnel_hostname
+        .map(|s| normalize_hostname(&s))
+        .filter(|s| !s.is_empty());
+
+    let (mode, mut cmd) = if let Some(ref tok) = token_clean {
+        if host_clean.is_none() {
+            return Err(
+                "Named Cloudflare Tunnel requires a Tunnel Hostname (e.g. tuner.yourdomain.com)."
+                    .to_string(),
+            );
+        }
+        let mut c = Command::new(&bin);
+        c.args(["tunnel", "--no-autoupdate", "run", "--token", tok]);
+        ("named", c)
+    } else {
+        let mut c = Command::new(&bin);
+        c.args([
+            "tunnel",
+            "--no-autoupdate",
+            "--url",
+            &format!("http://127.0.0.1:{}", state.port),
+        ]);
+        ("quick", c)
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "`{bin}` was not found on PATH. Install Cloudflare Tunnel CLI via `winget install Cloudflare.cloudflared` (or pass `--cloudflared-bin <path>`)."
+            )
+        } else {
+            format!("Failed to launch `{bin}`: {e}")
+        }
+    })?;
+
+    let stderr = child.stderr.take();
+    let initial_url = host_clean.as_ref().map(|h| format!("https://{h}"));
+
+    {
+        let mut t = state.tunnel.write().await;
+        t.active = true;
+        t.mode = mode;
+        t.password_sha256 = Some(password_sha256);
+        t.allow_contributor_edit = allow_contributor_edit;
+        t.allowed_hostname = host_clean.clone();
+        t.public_url = initial_url;
+        t.child = Some(child);
+    }
+
+    if let Some(err_pipe) = stderr {
+        let tunnel_arc = Arc::clone(&state.tunnel);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err_pipe).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Some((url, host)) = extract_trycloudflare_url(&line) {
+                    let mut t = tunnel_arc.write().await;
+                    if t.active && t.mode == "quick" {
+                        info!(url = %url, "Cloudflare Quick Tunnel ready — share this URL with your contributor password");
+                        t.public_url = Some(url);
+                        t.allowed_hostname = Some(host);
+                    }
+                } else if line.to_ascii_lowercase().contains("failed")
+                    || line.to_ascii_lowercase().contains("error")
+                {
+                    let mut t = tunnel_arc.write().await;
+                    if t.public_url.is_none() {
+                        t.last_error = Some(line.chars().take(240).collect());
+                    }
+                }
+            }
+            let mut t = tunnel_arc.write().await;
+            if t.active {
+                warn!("cloudflared process exited; closing tunnel access");
+                t.active = false;
+                t.mode = "off";
+                t.child = None;
+                t.sessions.clear();
+            }
+        });
+    }
+
+    // For Quick Tunnels, wait briefly (up to 6s) for cloudflared to emit the trycloudflare URL.
+    if mode == "quick" {
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let t = state.tunnel.read().await;
+            if t.public_url.is_some() || !t.active {
+                break;
+            }
+        }
+    }
+
+    Ok(state.tunnel.read().await.status())
+}
+
+async fn api_tunnel_start(
+    State(state): State<TunerState>,
+    headers: HeaderMap,
+    Json(payload): Json<StartTunnelPayload>,
+) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Only the local host can start a Cloudflare Tunnel.",
+        );
+    }
+    if payload.password.len() < 8 {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "Contributor tunnel password must be at least 8 characters.",
+        );
+    }
+    let pw_hash = sha256_hex(payload.password.as_bytes());
+    match start_cloudflared_tunnel(
+        &state,
+        pw_hash,
+        payload.allow_contributor_edit,
+        payload.tunnel_token,
+        payload.tunnel_hostname,
+    )
+    .await
+    {
+        Ok(status) => Json(status).into_response(),
+        Err(msg) => error_json(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_tunnel_stop(State(state): State<TunerState>, headers: HeaderMap) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Only the local host can stop the Cloudflare Tunnel.",
+        );
+    }
+    let mut t = state.tunnel.write().await;
+    t.stop_sync();
+    t.last_error = None;
+    Json(t.status()).into_response()
+}
+
+async fn api_tunnel_revoke(State(state): State<TunerState>, headers: HeaderMap) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Only the local host can revoke contributor sessions.",
+        );
+    }
+    let mut t = state.tunnel.write().await;
+    let count = t.sessions.len();
+    t.sessions.clear();
+    Json(serde_json::json!({ "ok": true, "revoked": count, "tunnel": t.status() })).into_response()
 }
 
 async fn api_hash_password(
@@ -754,8 +1488,15 @@ async fn api_hash_password(
     headers: HeaderMap,
     Json(payload): Json<HashPasswordPayload>,
 ) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, true) {
-        return resp;
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Only the local host can generate admin password hashes.",
+        );
     }
     if payload.password.len() < 8 {
         return error_json(
@@ -763,9 +1504,7 @@ async fn api_hash_password(
             "Password must be at least 8 characters.",
         );
     }
-    let mut hasher = Sha256::new();
-    hasher.update(payload.password.as_bytes());
-    let sha256 = hex::encode(hasher.finalize());
+    let sha256 = sha256_hex(payload.password.as_bytes());
     Json(serde_json::json!({ "sha256": sha256 })).into_response()
 }
 
@@ -774,17 +1513,23 @@ async fn api_env_preview(
     headers: HeaderMap,
     Json(payload): Json<EnvUpdatePayload>,
 ) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, true) {
-        return resp;
-    }
-    let inner = state.inner.read().await;
-    let (updates, remove_keys) = match sanitize_env_key_value_updates(&payload, &inner.env_map) {
-        Ok(ok) => ok,
-        Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg),
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
     };
+    let inner = state.inner.read().await;
+    let (updates, remove_keys) =
+        match sanitize_env_key_value_updates(&payload, &inner.env_map, caller.role) {
+            Ok(ok) => ok,
+            Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg),
+        };
     let merged_text = merge_env_text(&inner.env_raw, &updates, &remove_keys);
     let diff = build_diff_preview(&inner.env_raw, &merged_text);
-    let new_hash = updates.get("ADMIN_PASSWORD_SHA256").map(String::as_str);
+    let new_hash = if caller.role == CallerRole::Host {
+        updates.get("ADMIN_PASSWORD_SHA256").map(String::as_str)
+    } else {
+        None
+    };
     let vm_snippet = build_vm_snippet(&updates, new_hash);
     Json(serde_json::json!({
         "diff": diff,
@@ -798,14 +1543,22 @@ async fn api_env_save(
     headers: HeaderMap,
     Json(payload): Json<EnvUpdatePayload>,
 ) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, true) {
-        return resp;
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !caller.can_edit {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "This shared session is read-only (host disabled .env saving for contributors).",
+        );
     }
     let mut inner = state.inner.write().await;
-    let (updates, remove_keys) = match sanitize_env_key_value_updates(&payload, &inner.env_map) {
-        Ok(ok) => ok,
-        Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg),
-    };
+    let (updates, remove_keys) =
+        match sanitize_env_key_value_updates(&payload, &inner.env_map, caller.role) {
+            Ok(ok) => ok,
+            Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg),
+        };
     let merged_text = merge_env_text(&inner.env_raw, &updates, &remove_keys);
     let diff = build_diff_preview(&inner.env_raw, &merged_text);
     let backup = match write_env_atomically(&state.env_path, &merged_text) {
@@ -824,10 +1577,10 @@ async fn api_env_save(
 
     Json(serde_json::json!({
         "ok": true,
-        "backupPath": backup.map(|p| p.display().to_string()),
+        "backupPath": if caller.role == CallerRole::Host { backup.map(|p| p.display().to_string()) } else { None },
         "diff": diff,
-        "secretStatus": secret_status(&inner.env_map),
-        "values": masked_env_values(&inner.env_map),
+        "secretStatus": if caller.role == CallerRole::Host { secret_status(&inner.env_map) } else { SecretStatus { admin_password_set: false, admin_password_mode: "restricted" } },
+        "values": masked_env_values(&inner.env_map, caller.role),
         "baselineElo": inner.baseline_cfg,
     }))
     .into_response()
@@ -838,7 +1591,7 @@ async fn api_simulate_replay(
     headers: HeaderMap,
     Json(payload): Json<SimulateReplayPayload>,
 ) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, true) {
+    if let Err(resp) = classify_and_verify(&state, &headers, true).await {
         return resp;
     }
     if let Err(msg) = payload.elo.validate() {
@@ -857,7 +1610,7 @@ async fn api_simulate_match(
     headers: HeaderMap,
     Json(payload): Json<SimulateMatchPayload>,
 ) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, true) {
+    if let Err(resp) = classify_and_verify(&state, &headers, true).await {
         return resp;
     }
     if let Err(msg) = payload.elo.validate() {
@@ -880,8 +1633,15 @@ async fn api_replay_apply(
     headers: HeaderMap,
     Json(payload): Json<ApplyReplayPayload>,
 ) -> Response {
-    if let Err(resp) = verify_local_request(&state, &headers, true) {
-        return resp;
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !caller.can_edit {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "This shared session is read-only (host disabled DB replay for contributors).",
+        );
     }
     if !payload.confirm {
         return error_json(
@@ -895,7 +1655,6 @@ async fn api_replay_apply(
 
     let mut inner = state.inner.write().await;
 
-    // 1. Back up local SQLite database file if file-backed.
     let db_backup = if let Some(ref db_path) = state.db_path
         && db_path.exists()
     {
@@ -916,7 +1675,6 @@ async fn api_replay_apply(
         None
     };
 
-    // 2. Persist updated Elo (+ optional .env values) with .env.bak backup.
     let mut env_vals = payload.env_values.unwrap_or_default();
     for (k, v) in payload.elo.to_env_pairs() {
         env_vals.insert(k.to_string(), v);
@@ -927,18 +1685,17 @@ async fn api_replay_apply(
         new_admin_password_sha256: None,
         clear_admin_password: false,
     };
-    let (updates, remove_keys) = match sanitize_env_key_value_updates(&env_payload, &inner.env_map)
-    {
-        Ok(ok) => ok,
-        Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg),
-    };
+    let (updates, remove_keys) =
+        match sanitize_env_key_value_updates(&env_payload, &inner.env_map, caller.role) {
+            Ok(ok) => ok,
+            Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg),
+        };
     let merged_text = merge_env_text(&inner.env_raw, &updates, &remove_keys);
     let env_backup = match write_env_atomically(&state.env_path, &merged_text) {
         Ok(b) => b.map(|p| p.display().to_string()),
         Err(msg) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
     };
 
-    // 3. Execute deterministic replay against the local SQLite database.
     let started = Instant::now();
     let summary = match db::replay_all_matches_with_config(&state.pool, &payload.elo).await {
         Ok(s) => s,
@@ -951,7 +1708,6 @@ async fn api_replay_apply(
     };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    // 4. Refresh cached tuner state.
     inner.env_raw = merged_text;
     inner.env_map = parse_env_text(&inner.env_raw);
     inner.baseline_cfg = payload.elo.clone();
@@ -959,8 +1715,8 @@ async fn api_replay_apply(
 
     Json(serde_json::json!({
         "ok": true,
-        "dbBackup": db_backup,
-        "envBackup": env_backup,
+        "dbBackup": if caller.role == CallerRole::Host { db_backup } else { None },
+        "envBackup": if caller.role == CallerRole::Host { env_backup } else { None },
         "elapsedMs": (elapsed_ms * 100.0).round() / 100.0,
         "summary": {
             "totalMatches": summary.total_matches,
@@ -970,7 +1726,7 @@ async fn api_replay_apply(
             "nations": summary.nations,
         },
         "baselineElo": inner.baseline_cfg,
-        "values": masked_env_values(&inner.env_map),
+        "values": masked_env_values(&inner.env_map, caller.role),
     }))
     .into_response()
 }
@@ -980,7 +1736,8 @@ pub async fn build_tuner_router(
     env_path: PathBuf,
     database_url: &str,
     port: u16,
-) -> Result<(Router, String), sqlx::Error> {
+    cloudflared_bin: String,
+) -> Result<(Router, String, TunerState), sqlx::Error> {
     let env_raw = std::fs::read_to_string(&env_path).unwrap_or_default();
     let env_map = parse_env_text(&env_raw);
     let baseline_cfg = EloConfig::from_map(&env_map);
@@ -1001,50 +1758,115 @@ pub async fn build_tuner_router(
             env_raw,
             env_map,
         })),
+        tunnel: Arc::new(RwLock::new(TunnelRuntime::new(cloudflared_bin))),
     };
 
     let router = Router::new()
         .route("/", get(tuner_index))
         .route("/tuner.css", get(tuner_css))
         .route("/tuner.js", get(tuner_js))
+        .route("/tuner-login.js", get(tuner_login_js))
+        .route("/tuner/api/login", post(api_login))
+        .route("/tuner/api/logout", post(api_logout))
         .route("/tuner/api/state", get(api_state))
+        .route("/tuner/api/tunnel/status", get(api_tunnel_status))
+        .route("/tuner/api/tunnel/start", post(api_tunnel_start))
+        .route("/tuner/api/tunnel/stop", post(api_tunnel_stop))
+        .route("/tuner/api/tunnel/revoke", post(api_tunnel_revoke))
         .route("/tuner/api/hash-password", post(api_hash_password))
         .route("/tuner/api/env/preview", post(api_env_preview))
         .route("/tuner/api/env/save", post(api_env_save))
         .route("/tuner/api/simulate/replay", post(api_simulate_replay))
         .route("/tuner/api/simulate/match", post(api_simulate_match))
         .route("/tuner/api/replay/apply", post(api_replay_apply))
-        .with_state(state);
+        .with_state(state.clone());
 
-    Ok((router, token))
+    Ok((router, token, state))
 }
 
-/// Start the localhost-only tuner server (`127.0.0.1:<port>`). Never binds to `0.0.0.0`.
+/// Start the localhost-only tuner server (`127.0.0.1:<port>`), optionally paired with a
+/// password-protected Cloudflare Tunnel (`cloudflared`) for remote contributors.
 pub async fn serve_tuner(
     pool: SqlitePool,
     env_path: PathBuf,
     database_url: &str,
     port: u16,
+    opts: TunnelLaunchOptions,
 ) -> Result<(), String> {
-    let (app, _token) = build_tuner_router(pool, env_path.clone(), database_url, port)
+    let bin = opts
+        .cloudflared_bin
+        .clone()
+        .or_else(|| std::env::var("CLOUDFLARED_BIN").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "cloudflared".to_string());
+
+    let (app, _token, state) = build_tuner_router(pool, env_path.clone(), database_url, port, bin)
         .await
         .map_err(|e| format!("Failed to initialize tuner state: {e}"))?;
+
     let addr: SocketAddr = format!("127.0.0.1:{port}")
         .parse()
         .map_err(|e| format!("Invalid tuner port: {e}"))?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("Failed to bind tuner on http://{addr}: {e}"))?;
+
+    if opts.auto_start {
+        let pw_hash = if let Some(h) = opts
+            .password_sha256
+            .or_else(|| std::env::var("TUNER_SHARE_PASSWORD_SHA256").ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            h
+        } else if let Some(pw) = opts
+            .password
+            .or_else(|| std::env::var("TUNER_SHARE_PASSWORD").ok())
+            .filter(|s| s.len() >= 8)
+        {
+            sha256_hex(pw.as_bytes())
+        } else {
+            return Err(
+                "Refusing to start Cloudflare Tunnel without a contributor password (min 8 chars). Pass `--tunnel-password <pass>` or set `TUNER_SHARE_PASSWORD` / `TUNER_SHARE_PASSWORD_SHA256`."
+                    .to_string(),
+            );
+        };
+        let token = opts
+            .tunnel_token
+            .or_else(|| std::env::var("CLOUDFLARED_TUNNEL_TOKEN").ok());
+        let hostname = opts
+            .tunnel_hostname
+            .or_else(|| std::env::var("TUNER_TUNNEL_HOSTNAME").ok());
+        let status = start_cloudflared_tunnel(
+            &state,
+            pw_hash,
+            opts.allow_contributor_edit,
+            token,
+            hostname,
+        )
+        .await?;
+        info!(
+            mode = status.mode,
+            public_url = ?status.public_url,
+            contributor_edit = status.allow_contributor_edit,
+            "Cloudflare Tunnel started for contributor access"
+        );
+    }
+
     info!(
         env_path = %env_path.display(),
         "HvN Elo Local Tuner ready at http://{addr} (localhost only; press Ctrl+C to exit)"
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+    let tunnel_shutdown = Arc::clone(&state.tunnel);
+    let res = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            tunnel_shutdown.write().await.stop_sync();
         })
         .await
-        .map_err(|e| format!("Tuner server error: {e}"))
+        .map_err(|e| format!("Tuner server error: {e}"));
+    state.tunnel.write().await.stop_sync();
+    res
 }
 
 #[cfg(test)]
@@ -1057,8 +1879,7 @@ mod tests {
 
     #[test]
     fn env_merge_preserves_comments_unknown_keys_and_masks_secrets() {
-        let initial =
-            "# Top comment\nCUSTOM_FLAG=keep-me\nADMIN_PASSWORD=super-secret\nELO_K_NORMAL=20\n";
+        let initial = "# Top comment\nCUSTOM_FLAG=keep-me\nADMIN_PASSWORD=super-secret\nDEPLOY_SSH_KEY=ssh-priv\nELO_K_NORMAL=20\n";
         let mut updates = BTreeMap::new();
         updates.insert("ELO_K_NORMAL".to_string(), "28".to_string());
         updates.insert("MIN_CLAN_PLAYERS".to_string(), "9".to_string());
@@ -1066,6 +1887,7 @@ mod tests {
         assert!(merged.contains("# Top comment"));
         assert!(merged.contains("CUSTOM_FLAG=keep-me"));
         assert!(merged.contains("ADMIN_PASSWORD=super-secret"));
+        assert!(merged.contains("DEPLOY_SSH_KEY=ssh-priv"));
         assert!(merged.contains("ELO_K_NORMAL=28"));
         assert!(merged.contains("MIN_CLAN_PLAYERS=9"));
 
@@ -1073,10 +1895,20 @@ mod tests {
         assert!(diff.contains("- ELO_K_NORMAL=20"));
         assert!(diff.contains("+ ELO_K_NORMAL=28"));
         assert!(!diff.contains("super-secret"));
+        assert!(!diff.contains("ssh-priv"));
+    }
+
+    #[test]
+    fn extracts_trycloudflare_url_from_cloudflared_log_line() {
+        let line = "2026-12-20T00:00:00Z INF |  https://gentle-river-42.trycloudflare.com   |";
+        let (url, host) = extract_trycloudflare_url(line).unwrap();
+        assert_eq!(url, "https://gentle-river-42.trycloudflare.com");
+        assert_eq!(host, "gentle-river-42.trycloudflare.com");
+        assert!(extract_trycloudflare_url("https://example.com").is_none());
     }
 
     #[tokio::test]
-    async fn tuner_guards_host_token_and_hashes_password_without_exposing_secrets() {
+    async fn tuner_guards_host_token_and_contributor_tunnel_auth() {
         let pool = db::init_pool("sqlite::memory:").await.unwrap();
         let tmp_dir = std::env::temp_dir().join(format!("hvn-tuner-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
@@ -1087,9 +1919,15 @@ mod tests {
         )
         .unwrap();
 
-        let (app, token) = build_tuner_router(pool, env_path.clone(), "sqlite::memory:", 3030)
-            .await
-            .unwrap();
+        let (app, token, state) = build_tuner_router(
+            pool,
+            env_path.clone(),
+            "sqlite::memory:",
+            3030,
+            "cloudflared".to_string(),
+        )
+        .await
+        .unwrap();
 
         // Wrong Host blocked (DNS rebinding guard).
         let res = app
@@ -1119,7 +1957,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-        // Valid state request masks secret password.
+        // Valid host state request masks secret password.
         let res = app
             .clone()
             .oneshot(
@@ -1137,27 +1975,142 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains("my-secret-pass"));
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["role"], "host");
         assert_eq!(json["secretStatus"]["adminPasswordMode"], "plaintext");
 
-        // Hash password endpoint returns valid 64-hex SHA-256.
+        // Simulate active Cloudflare Tunnel for contributor access (read-only mode).
+        {
+            let mut t = state.tunnel.write().await;
+            t.active = true;
+            t.mode = "quick";
+            t.allowed_hostname = Some("share-test.trycloudflare.com".to_string());
+            t.public_url = Some("https://share-test.trycloudflare.com".to_string());
+            t.password_sha256 = Some(sha256_hex(b"contrib-pass-99"));
+            t.allow_contributor_edit = false;
+        }
+
+        // Unauthenticated contributor visiting GET / receives the login gate (no token leaked).
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
-                    .uri("/tuner/api/hash-password")
-                    .header("host", "127.0.0.1:3030")
-                    .header("x-tuner-token", &token)
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"password":"new-strong-password"}"#))
+                    .uri("/")
+                    .header("host", "share-test.trycloudflare.com")
+                    .header("cf-connecting-ip", "203.0.113.10")
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let hash_json: serde_json::Value =
-            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(hash_json["sha256"].as_str().unwrap().len(), 64);
+        let gate_html =
+            String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes())
+                .to_string();
+        assert!(gate_html.contains("Unlock Tuner"));
+        assert!(!gate_html.contains(&token));
+
+        // Wrong contributor password rejected with 401.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/tuner/api/login")
+                    .header("host", "share-test.trycloudflare.com")
+                    .header("cf-connecting-ip", "203.0.113.10")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"password":"wrong-password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct contributor password mints __Host- Secure HttpOnly cookie.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/tuner/api/login")
+                    .header("host", "share-test.trycloudflare.com")
+                    .header("cf-connecting-ip", "203.0.113.10")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"password":"contrib-pass-99"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let set_cookie = res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.starts_with("__Host-tuner_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("Secure"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // Authenticated contributor loads index and receives per-session CSRF token (not host token).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "share-test.trycloudflare.com")
+                    .header("cf-connecting-ip", "203.0.113.10")
+                    .header("cookie", &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes())
+            .to_string();
+        let marker = r#"name="tuner-token" content=""#;
+        let idx = body.find(marker).unwrap() + marker.len();
+        let contrib_csrf = body[idx..idx + 64].to_string();
+        assert_ne!(contrib_csrf, token);
+
+        // Contributor cannot save .env in read-only mode (403) and cannot stop tunnel (403).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/tuner/api/env/save")
+                    .header("host", "share-test.trycloudflare.com")
+                    .header("cf-connecting-ip", "203.0.113.10")
+                    .header("cookie", &cookie_pair)
+                    .header("x-tuner-token", &contrib_csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"values":{"ELO_K_NORMAL":"25"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/tuner/api/tunnel/stop")
+                    .header("host", "share-test.trycloudflare.com")
+                    .header("cf-connecting-ip", "203.0.113.10")
+                    .header("cookie", &cookie_pair)
+                    .header("x-tuner-token", &contrib_csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
