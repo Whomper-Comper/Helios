@@ -490,7 +490,7 @@
   const bgFxEnabled = localStorage.getItem('hvn_bg_fx') !== 'off';
   const forceTrigger = new URLSearchParams(window.location.search).get('geminify') === '1';
 
-  if (!prefersReducedMotion && (forceTrigger || (bgFxEnabled && Math.random() < TRIGGER_CHANCE))) {
+  if (!prefersReducedMotion && (forceTrigger || (bgFxEnabled && window.__hvnGeminifyEnabled !== false && Math.random() < TRIGGER_CHANCE))) {
     const delay = forceTrigger ? 250 : 1200;
     setTimeout(() => {
       runGeminifyBackground();

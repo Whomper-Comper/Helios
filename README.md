@@ -2,26 +2,34 @@
 
 > **Unofficial Community Project:** HvN Elo is an independent, unofficial Human vs Nation tracker and is **not** affiliated with, endorsed by, or connected to OpenFront. Gambling, betting, odds, wagers, and staking are strictly prohibited.
 
-## Current Status: Phases 2–4 Complete & Live
-* **Backend (`src/`):** Rust (`axum 0.8`, `tokio`, `tower-http`) + SQLite (`sqlx`, WAL mode) serving read-only `/api/*` endpoints with 10-second in-memory response caching (capped at 512 entries, oldest evicted first) and HTTP security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Content-Security-Policy`).
+## Current Status: Phase 5 Complete & Live
+* **Backend (`src/`):** Rust (`axum 0.8`, `tokio`, `tower-http`) + SQLite (`sqlx`, WAL mode) serving read-only `/api/*` endpoints with 10-second in-memory response caching (capped at 512 entries, oldest evicted first) and hardened HTTP security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Content-Security-Policy` with `object-src 'none'`, `COOP`, `CORP`, `Permissions-Policy`).
+* **Admin & Theme Studio (`src/admin.rs`, `src/config.rs`, `src/assets.rs`, `/admin`):** Session-authenticated studio (`HttpOnly`, `SameSite=Strict`, `__Host-` + `Secure` on HTTPS, per-session CSRF token, `Sec-Fetch-Site` + `Origin` checks, global + per-IP rate limiting, session revocation, SQLite audit log) managing dual **Dark / Light** color profiles (`colorScheme: "dark" | "light" | "system"`), 14 dual-mode themes & palettes, seed generator, glow controls, **36 heading/body + 10 mono fonts** with lazy `&text=` previews, **13 button palettes**, 10 button shapes × 7 variants, layout/motion/background controls, and raster-only branding uploads (PNG/JPEG/WebP/GIF up to a 50 MiB safety cap and `2048×2048`; metadata-stripped PNG re-encode + animated WebP preservation for `header-logo` & `hero-emblem`; SVG blocked for XSS safety).
+* **Local `.env` & Calculation Tuner (`src/tuner.rs`, `tools/tuner/`, `--tuner`):** Strictly localhost-only (`127.0.0.1:3030`) tool for safely editing `.env`, hashing `ADMIN_PASSWORD_SHA256`, running read-only in-memory Elo replay & single-match diffs against your local SQLite DB, exporting secret-safe VM `/opt/hvn-elo/.env` snippets, and optionally backing up & replaying the local DB. Never mounted on the public server.
 * **OpenFront.io Poller (`src/ingest.rs`, `src/openfront.rs`):** Background `tokio` worker backfilling public Humans vs Nations matches from `2026-11-01T00:00:00Z` onward, then transitioning to continuous live polling. Games whose detail fetch fails (timeouts, 5xx, rate limits) go into a persisted retry queue (`sync_state.retry_game_ids`) that is retried at the start of each live cycle for up to 10 cycles; 404s and unparseable payloads are dropped. Pre-filters known match IDs against SQLite and enforces OpenFront.io's `~200 requests / 10 s` guideline via a shared 10-second sliding-window rate limiter (default `150 req / 10 s`, hard cap `180 req / 10 s`).
 * **Elo Engine (`src/elo.rs`, `hvn-teammate-v1`):** Teammate-comparison Elo. Only valid HvN matches are rated (minimum duration, unmodded rules, minimum active human team size). Each active human's per-match stats are normalized against the team average (capped at `ELO_MAX_STAT_RATIO`, log-flattened), combined into a weighted score (`combat`, `conquests`, `territory`, `economy`, `assets`) with early-death and betrayal multipliers, and turned into rating changes through pairwise teammate duels with placement/normal K-factors and a rating floor. Full raw `/public/game/{id}?turns=false` payloads are kept in `matches.raw_json`, so `hvn-elo --replay` can rebuild every derived table deterministically after a formula or schema change.
-* **Frontend (`public/`):** Midnight Liquid-Glass & hybrid Balatro-wave WebGL shader UI (`public/js/ambient-shader.js`: 3 soft paint-folding iterations feeding a 4-iteration cosine wave warp, with an 8-anchor 24h local-time spatial takeover palette `0:00` Dark Blue → `3:00` Black → `6:00` Blue → `9:00` Light Green → `12:00` Yellow → `15:00` Golden Orange → `18:00` Red → `21:00` Purple and `?tod=HH` preview override) wired to live `/api/*` data with server-side search, sortable columns, 50-row pagination, loading skeletons, retryable error bars, Chart.js trend/roster charts (self-hosted in `public/js/vendor/`, no CDN), and shareable deep links (`/players/:id`, `/nations/:id`, `/clans/:tag`, `/ai-maps/:map::difficulty`).
-* **Clan Elo:** Only clans with **11+ active players** (`MIN_CLAN_PLAYERS`) are ranked. A member counts as active when they played an HvN match in the last `CLAN_ACTIVE_DAYS` days (default 30; `0` = all stored members). Ranks are contiguous and global (computed before search/pagination). Smaller clans are hidden from the leaderboard but still open on a direct link (`/clans/:tag`) with an *Unranked* badge. The Clan Elo tab has a server-side tag search (case-insensitive, `%`/`_` matched literally, Esc or × clears), and clan tags on the Players leaderboard and player profiles are clickable and open the clan view.
+* **Frontend (`public/`):** Midnight Liquid-Glass & hybrid Balatro-wave WebGL shader UI (`public/js/ambient-shader.js` + `public/js/theme-runtime.js` dual-mode theme engine, dark mode default) with Live API Sync popover in the top bar, swapped nav (`Overview · Players · Clans · Nations · AI by Map · Matches`), clickable match scoreboards (`/matches/:id` with diverging Chart.js Elo swing chart), Community Pulse strip, Compare Players modal, ★ Starred Only filter, upgraded `/` (`Ctrl+K`) Command Palette, server-side search/sort/pagination, and shareable deep links (`/players/:id`, `/nations/:id`, `/clans/:tag`, `/ai-maps/:map::difficulty`, `/matches/:id`).
+* **Clan Elo:** Only clans with **11+ active players** (`MIN_CLAN_PLAYERS`) are ranked. A member counts as active when they played an HvN match in the last `CLAN_ACTIVE_DAYS` days (default 30; `0` = all stored members). Ranks are contiguous and global (computed before search/pagination). Smaller clans are hidden from the leaderboard but still open on a direct link (`/clans/:tag`) with an *Unranked* badge.
 * **AI Nations:** the *Nations* tab groups AI Nations by OpenFront difficulty. The *AI by Map* tab (`/ai-maps`) splits them by map + difficulty (e.g. *World (Hard)*): AI win-loss, AI win %, average duration and recent matches, ranked by AI win rate smoothed toward the global rate (10-game prior) so tiny samples cannot top the table. Per-name nation standings are not possible: OpenFront's `?turns=false` payload lists human players only (see *Open questions*).
-* **Operations (`deploy/`):** `hvn-elo.service` running behind Nginx HTTPS (`deploy/nginx-hvn-elo.conf`, `deploy/00-cloudflare.conf`, Let's Encrypt auto-renewal via `certbot-renew.timer`) on port `8080` (`8080/tcp` closed in `firewalld`), atomic update script with direct app-port `/api/health` rollback, and automated daily online SQLite backups (`hvn-elo-backup.timer`, 14-day retention).
+* **Operations (`deploy/`):** `hvn-elo.service` (`EnvironmentFile` overrides defaults) running behind Nginx HTTPS (`deploy/nginx-hvn-elo.conf` with `50m` upload body limit + `deploy/00-cloudflare.conf`, Let's Encrypt auto-renewal via `certbot-renew.timer`) on port `8080` (`8080/tcp` closed in `firewalld`), atomic update script with direct app-port `/api/health` rollback + `nginx -t` config rollback, and automated daily online SQLite backups (`hvn-elo-backup.timer`, 14-day retention).
 
 ## API Endpoints
 * `GET /api/health` — Service health, DB check, ingest mode, sync cursor, and tracked counts.
-* `GET /api/players?region=&q=&sort=&dir=&limit=&offset=` — Paginated, sortable, searchable player leaderboard (`q` matches handle, ID or clan tag; `%`/`_` are literal).
+* `GET /api/config` — Public active theme config (dual `darkColors` / `lightColors`, typography, layout, motion, branding asset metadata).
+* `GET /api/insights` — Community Pulse aggregate metrics (recent match volume, human win rate, most-played maps).
+* `GET /api/compare?ids=a,b` — Side-by-side player comparison across rating, win rate, and history.
+* `GET /api/assets/:slot` — Sanitized branding image (`header-logo`, `hero-emblem`, `favicon`) with `ETag`/`304` and CSP sandbox.
+* `GET /api/players?region=&q=&ids=&sort=&dir=&limit=&offset=` — Paginated, sortable, searchable player leaderboard (`ids` preserves global rank for starred filters).
 * `GET /api/players/:id` — Player profile, recent matches, and rating history points.
 * `GET /api/nations?sort=&dir=&limit=&offset=` — AI Nation standings (grouped by difficulty).
 * `GET /api/nations/:id` — AI Nation tier summary and recent matches.
-* `GET /api/ai-maps?q=&sort=&dir=&limit=&offset=` — AI Nations by map + difficulty (`sort`: `rank`, `map`, `difficulty`, `matches`, `winRate`, `avgDuration`; `q` searches map names, ranks stay global).
+* `GET /api/ai-maps?q=&sort=&dir=&limit=&offset=` — AI Nations by map + difficulty.
 * `GET /api/ai-maps/:id` — One group (`id` = `"{map}::{difficulty}"`, URL-encoded) with its 25 latest matches.
-* `GET /api/clans?q=&sort=&dir=&limit=&offset=` — Ranked Clan Elo leaderboard (clans with `MIN_CLAN_PLAYERS`+ active players). `q` searches tags; response includes `minClanPlayers` and `clanActiveDays`. Each clan has `activePlayers` (members active in the window, used for ranking) and `members` (all stored members).
-* `GET /api/clans/:tag` — Clan summary and top roster. Works for unranked clans too (`rank: null`, `isRanked: false`).
-* `GET /api/matches?limit=&offset=` — Recent ingested Humans vs Nations matches.
+* `GET /api/clans?q=&ids=&sort=&dir=&limit=&offset=` — Ranked Clan Elo leaderboard (clans with `MIN_CLAN_PLAYERS`+ active players).
+* `GET /api/clans/:tag` — Clan summary and top roster (works for unranked clans too).
+* `GET /api/matches?q=&map=&difficulty=&outcome=&rated=&limit=&offset=` — Filtered recent Humans vs Nations matches.
+* `GET /api/matches/:id` — Detailed match scoreboard with per-player Elo before/after/delta.
+* `/api/admin/*` — Authenticated, CSRF-protected theme/branding/diagnostics/session/audit routes used by `/admin`.
 
 ## Local Development
 ```powershell
@@ -30,7 +38,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 tesla run . --mode full --strict --json
-cargo run
+cargo run -- --tuner   # Localhost-only .env & Elo simulator on http://127.0.0.1:3030 (--tuner-port <port>)
+cargo run              # Main site on http://127.0.0.1:3000
 ```
 Open `http://127.0.0.1:3000` in your browser (default `PORT=3000`, `DATABASE_URL=sqlite://./data/hvn-elo.db?mode=rwc`). Set `INGEST_ENABLED=false` to run locally without polling OpenFront.io.
 

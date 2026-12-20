@@ -3,3 +3,4 @@
 *.service text eol=lf
 *.timer text eol=lf
 *.sql text eol=lf
+*.conf text eol=lf

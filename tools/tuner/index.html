@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="tuner-token" content="__TUNER_TOKEN__" />
+  <title>HvN Elo — Local .env &amp; Calculation Tuner</title>
+  <link rel="stylesheet" href="/tuner.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-tag">LOCAL ONLY</span>
+      <h1>HvN Elo Tuner</h1>
+      <span id="meta-summary" class="muted">Loading local database...</span>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" id="btn-run-sim" class="btn btn-primary">Run Dry-Run Replay</button>
+      <button type="button" id="btn-open-apply" class="btn btn-danger">Apply &amp; Replay DB</button>
+    </div>
+  </header>
+
+  <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+
+  <nav class="tabs" role="tablist" aria-label="Tuner workspaces">
+    <button type="button" role="tab" class="tab active" data-tab="formula" aria-selected="true" aria-controls="pane-formula">Elo &amp; Clan Formula Lab</button>
+    <button type="button" role="tab" class="tab" data-tab="match" aria-selected="false" aria-controls="pane-match">Single-Match Lab</button>
+    <button type="button" role="tab" class="tab" data-tab="env" aria-selected="false" aria-controls="pane-env">.env Editor</button>
+    <button type="button" role="tab" class="tab" data-tab="deploy" aria-selected="false" aria-controls="pane-deploy">Sync to Production VM</button>
+  </nav>
+
+  <main class="container">
+    <!-- Tab 1: Formula Lab -->
+    <section id="pane-formula" class="pane active" role="tabpanel">
+      <div class="toolbar">
+        <div class="preset-group" aria-label="Formula presets">
+          <span class="muted label-sm">Presets:</span>
+          <button type="button" class="btn btn-sm" data-preset="current">Current .env</button>
+          <button type="button" class="btn btn-sm" data-preset="default">Default v1</button>
+          <button type="button" class="btn btn-sm" data-preset="combat">Combat-Focused</button>
+          <button type="button" class="btn btn-sm" data-preset="fast">Fast Placement</button>
+          <button type="button" class="btn btn-sm" data-preset="strict">Strict Filter</button>
+        </div>
+        <div class="toolbar-right">
+          <span id="sim-timing" class="muted mono">No simulation run yet</span>
+        </div>
+      </div>
+
+      <div class="split-grid">
+        <div class="panel">
+          <h2>Category Weights</h2>
+          <p class="hint">Normalized automatically across categories present in a match.</p>
+          <div id="weight-bar" class="weight-bar" aria-label="Normalized category weights distribution"></div>
+          <div id="weight-legend" class="weight-legend"></div>
+          <div id="controls-weights" class="controls-list"></div>
+
+          <h2>Match Filters &amp; Clan Rules</h2>
+          <div id="controls-filters" class="controls-list"></div>
+
+          <h2>Penalties &amp; Curve</h2>
+          <div id="controls-penalties" class="controls-list"></div>
+
+          <h2>Ratings &amp; K-Factors</h2>
+          <div id="controls-ratings" class="controls-list"></div>
+        </div>
+
+        <div class="panel results-panel">
+          <div class="kpi-grid" id="sim-kpis">
+            <div class="kpi"><span class="kpi-label">Rated Matches</span><strong id="kpi-rated">—</strong><small id="kpi-rated-diff" class="muted"></small></div>
+            <div class="kpi"><span class="kpi-label">Unrated</span><strong id="kpi-unrated">—</strong><small id="kpi-unrated-diff" class="muted"></small></div>
+            <div class="kpi"><span class="kpi-label">Avg / Median Elo</span><strong id="kpi-mean">—</strong><small id="kpi-max" class="muted"></small></div>
+            <div class="kpi"><span class="kpi-label">Ranked Clans</span><strong id="kpi-clans">—</strong><small id="kpi-clans-diff" class="muted"></small></div>
+            <div class="kpi"><span class="kpi-label">S / A / B / C Tiers</span><strong id="kpi-tiers">—</strong><small id="kpi-stddev" class="muted"></small></div>
+          </div>
+
+          <div class="subtabs" role="tablist" aria-label="Simulation diff views">
+            <button type="button" class="subtab active" data-subtab="top-players">Top 50 Players Diff</button>
+            <button type="button" class="subtab" data-subtab="climbers">Biggest Climbers</button>
+            <button type="button" class="subtab" data-subtab="fallers">Biggest Fallers</button>
+            <button type="button" class="subtab" data-subtab="clans">Top 25 Clans Diff</button>
+          </div>
+
+          <div id="subpane-players" class="table-wrapper" tabindex="0" role="region" aria-labelledby="diff-table-caption">
+            <table>
+              <caption id="diff-table-caption" class="visually-hidden">Simulated player rating diff</caption>
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Shift</th>
+                  <th>Player</th>
+                  <th>Clan</th>
+                  <th class="num">Base</th>
+                  <th class="num">Tweaked</th>
+                  <th class="num">Diff</th>
+                  <th class="num">Games</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-player-diff">
+                <tr><td colspan="8" class="muted center">Click "Run Dry-Run Replay" to preview changes (read-only).</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div id="subpane-clans" class="table-wrapper" tabindex="0" role="region" aria-labelledby="clan-table-caption" hidden>
+            <table>
+              <caption id="clan-table-caption" class="visually-hidden">Simulated ranked clan diff</caption>
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Shift</th>
+                  <th>Clan</th>
+                  <th class="num">Base Avg</th>
+                  <th class="num">New Avg</th>
+                  <th class="num">Diff</th>
+                  <th class="num">Active</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-clan-diff">
+                <tr><td colspan="7" class="muted center">Click "Run Dry-Run Replay" to preview ranked clans.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Single-Match Lab -->
+    <section id="pane-match" class="pane" role="tabpanel" hidden>
+      <div class="panel">
+        <div class="toolbar">
+          <search>
+            <form id="match-search-form" class="inline-form">
+              <label for="match-search">Filter matches</label>
+              <input id="match-search" type="search" placeholder="gameID, map, or difficulty..." autocomplete="off" />
+              <button type="submit" class="btn btn-sm">Filter</button>
+            </form>
+          </search>
+          <div class="inline-form">
+            <label for="match-select">Match</label>
+            <select id="match-select"></select>
+            <button type="button" id="btn-sim-match" class="btn btn-primary btn-sm">Compare Match</button>
+          </div>
+        </div>
+
+        <div id="match-meta" class="match-meta muted">Pick a match and click "Compare Match" to compare baseline vs tweaked Elo deltas using full chronological history up to that game.</div>
+
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="match-table-caption">
+          <table>
+            <caption id="match-table-caption" class="visually-hidden">Single match Elo comparison</caption>
+            <thead>
+              <tr>
+                <th>Player</th>
+                <th>Clan</th>
+                <th>State</th>
+                <th class="num">Base Score</th>
+                <th class="num">New Score</th>
+                <th class="num">Base Δ</th>
+                <th class="num">New Δ</th>
+                <th class="num">Δ Diff</th>
+                <th class="num">New Rating</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-match-diff">
+              <tr><td colspan="9" class="muted center">No match compared yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: .env Editor -->
+    <section id="pane-env" class="pane" role="tabpanel" hidden>
+      <form id="env-form" class="panel" aria-label="Environment configuration editor">
+        <div class="toolbar">
+          <div>
+            <h2>Local <code>.env</code> Configuration</h2>
+            <p class="hint" id="env-path-hint">Comments and unknown variables are preserved. Backed up to <code>.env.bak</code> before saving.</p>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" id="btn-env-reset" class="btn btn-sm">Reset to .env</button>
+            <button type="button" id="btn-env-defaults" class="btn btn-sm">Load Defaults</button>
+            <button type="button" id="btn-env-preview" class="btn btn-sm">Preview Diff</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save .env</button>
+          </div>
+        </div>
+
+        <div class="env-grid">
+          <fieldset>
+            <legend>Server &amp; Paths</legend>
+            <div class="field-row"><label for="env-HOST">HOST</label><input id="env-HOST" name="HOST" type="text" autocorrect="off" spellcheck="false" /></div>
+            <div class="field-row"><label for="env-PORT">PORT</label><input id="env-PORT" name="PORT" type="number" min="1" max="65535" /></div>
+            <div class="field-row"><label for="env-DATABASE_URL">DATABASE_URL</label><input id="env-DATABASE_URL" name="DATABASE_URL" type="text" autocorrect="off" spellcheck="false" /></div>
+            <div class="field-row"><label for="env-PUBLIC_DIR">PUBLIC_DIR</label><input id="env-PUBLIC_DIR" name="PUBLIC_DIR" type="text" autocorrect="off" spellcheck="false" /></div>
+            <div class="field-row"><label for="env-RUST_LOG">RUST_LOG</label><input id="env-RUST_LOG" name="RUST_LOG" type="text" autocorrect="off" spellcheck="false" /></div>
+          </fieldset>
+
+          <fieldset>
+            <legend>OpenFront.io Poller</legend>
+            <div class="field-row"><label for="env-INGEST_ENABLED">INGEST_ENABLED</label>
+              <select id="env-INGEST_ENABLED" name="INGEST_ENABLED"><option value="false">false</option><option value="true">true</option></select>
+            </div>
+            <div class="field-row"><label for="env-OPENFRONT_API_BASE">OPENFRONT_API_BASE</label><input id="env-OPENFRONT_API_BASE" name="OPENFRONT_API_BASE" type="url" autocorrect="off" spellcheck="false" /></div>
+            <div class="field-row"><label for="env-INGEST_MAX_REQ_PER_10S">INGEST_MAX_REQ_PER_10S (max 180)</label><input id="env-INGEST_MAX_REQ_PER_10S" name="INGEST_MAX_REQ_PER_10S" type="number" min="1" max="180" /></div>
+            <div class="field-row"><label for="env-INGEST_CONCURRENCY">INGEST_CONCURRENCY (1–16)</label><input id="env-INGEST_CONCURRENCY" name="INGEST_CONCURRENCY" type="number" min="1" max="16" /></div>
+            <div class="field-row"><label for="env-INGEST_LIVE_POLL_SECS">INGEST_LIVE_POLL_SECS (min 15)</label><input id="env-INGEST_LIVE_POLL_SECS" name="INGEST_LIVE_POLL_SECS" type="number" min="15" max="3600" /></div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Admin &amp; Security</legend>
+            <div class="field-row"><label for="env-ADMIN_USERNAME">ADMIN_USERNAME</label><input id="env-ADMIN_USERNAME" name="ADMIN_USERNAME" type="text" autocomplete="off" autocorrect="off" spellcheck="false" /></div>
+            <div class="field-row"><label for="env-ADMIN_SESSION_TTL_SECS">ADMIN_SESSION_TTL_SECS</label><input id="env-ADMIN_SESSION_TTL_SECS" name="ADMIN_SESSION_TTL_SECS" type="number" min="300" max="604800" /></div>
+            <div class="field-row"><label for="env-ADMIN_COOKIE_SECURE">ADMIN_COOKIE_SECURE</label>
+              <select id="env-ADMIN_COOKIE_SECURE" name="ADMIN_COOKIE_SECURE"><option value="">auto (recommended)</option><option value="true">true</option><option value="false">false</option></select>
+            </div>
+            <p class="hint" id="secret-status-line">Password status: checking...</p>
+            <div class="field-row">
+              <label for="new-admin-pw">New Password (leave blank to keep)</label>
+              <div class="pw-row">
+                <input id="new-admin-pw" type="password" autocomplete="new-password" placeholder="Min 8 chars..." />
+                <button type="button" id="btn-toggle-pw" class="btn btn-sm" aria-pressed="false">Show</button>
+                <button type="button" id="btn-hash-pw" class="btn btn-sm">Hash SHA-256</button>
+              </div>
+            </div>
+            <div class="field-row">
+              <label for="new-admin-sha">ADMIN_PASSWORD_SHA256 (preferred)</label>
+              <input id="new-admin-sha" type="text" readonly class="mono" placeholder="Click 'Hash SHA-256' above to generate" />
+            </div>
+            <label class="check-row"><input id="clear-admin-pw" type="checkbox" /> Clear stored admin password on save</label>
+          </fieldset>
+
+          <fieldset>
+            <legend>Elo &amp; Clan Summary</legend>
+            <p class="hint">These mirror the sliders in the <strong>Elo &amp; Clan Formula Lab</strong> tab and save together.</p>
+            <div class="field-row"><label for="env-ELO_VERSION">ELO_VERSION</label><input id="env-ELO_VERSION" name="ELO_VERSION" type="text" autocorrect="off" spellcheck="false" /></div>
+            <div class="field-row"><label for="env-MIN_CLAN_PLAYERS">MIN_CLAN_PLAYERS</label><input id="env-MIN_CLAN_PLAYERS" name="MIN_CLAN_PLAYERS" type="number" min="1" max="1000" /></div>
+            <div class="field-row"><label for="env-CLAN_ACTIVE_DAYS">CLAN_ACTIVE_DAYS (0 = all)</label><input id="env-CLAN_ACTIVE_DAYS" name="CLAN_ACTIVE_DAYS" type="number" min="0" max="3650" /></div>
+          </fieldset>
+        </div>
+
+        <div class="diff-box-wrap">
+          <div class="diff-head"><strong>Pending Diff vs Current <code>.env</code></strong><span class="muted">Secrets always redacted</span></div>
+          <pre id="env-diff-pre" class="code-box">Click "Preview Diff" or edit fields above.</pre>
+        </div>
+      </form>
+    </section>
+
+    <!-- Tab 4: Production Sync -->
+    <section id="pane-deploy" class="pane" role="tabpanel" hidden>
+      <div class="panel">
+        <div class="toolbar">
+          <div>
+            <h2>Sync Settings to Production VM</h2>
+            <p class="hint">Auto-deploy never overwrites <code>/opt/hvn-elo/.env</code>, <code>/var/lib/hvn-elo/hvn-elo.db</code>, or backups.</p>
+          </div>
+          <button type="button" id="btn-copy-vm" class="btn btn-primary btn-sm">Copy .env Snippet</button>
+        </div>
+        <pre id="vm-snippet-pre" class="code-box">Click "Preview Diff" in .env Editor or open this tab to generate your secret-safe snippet.</pre>
+
+        <h3>Oracle VM Checklist (when changing Elo formula or unlocking /admin)</h3>
+        <pre class="code-box"># 1. Back up the live database first
+sudo /opt/hvn-elo/bin/hvn-elo-backup.sh
+
+# 2. Edit /opt/hvn-elo/.env and paste the snippet above
+sudo nano /opt/hvn-elo/.env
+
+# 3. Only if you changed ELO_* calculation rules: rebuild ratings canonically
+sudo systemctl stop hvn-elo.service
+sudo -u hvn-elo /opt/hvn-elo/bin/hvn-elo --replay
+sudo systemctl start hvn-elo.service
+
+# 4. Verify live health
+curl -fsS https://helios.numb.dev/api/health</pre>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="confirm-replay-dialog" aria-labelledby="confirm-replay-title">
+    <h1 id="confirm-replay-title">Apply Formula &amp; Replay Local DB?</h1>
+    <p>This will:</p>
+    <ul class="dialog-list">
+      <li>Back up your local SQLite database to <code>*.pre-replay-*.bak</code>.</li>
+      <li>Back up <code>.env</code> to <code>.env.bak</code> and write the current tuner values.</li>
+      <li>Wipe derived player/clan/history tables in your <strong>local</strong> DB and deterministically replay all stored matches.</li>
+    </ul>
+    <p class="muted">Production (<code>helios.numb.dev</code>) is never modified by this button.</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn" autofocus>Cancel</button>
+      <button type="submit" value="confirm" class="btn btn-danger">Backup &amp; Replay Local DB</button>
+    </form>
+  </dialog>
+
+  <script src="/tuner.js"></script>
+</body>
+</html>

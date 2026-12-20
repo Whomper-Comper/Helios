@@ -28,10 +28,15 @@
     uniform vec3 u_nextA;
     uniform vec3 u_nextB;
     uniform float u_blend;
+    uniform float u_pixelSize;
+    uniform float u_scanlines;
+    uniform float u_vignette;
+    uniform float u_swirl;
+    uniform float u_brightness;
 
     void main() {
-      // 4px pixelation quantization
-      float pixelSize = 4.0;
+      // Pixelation quantization
+      float pixelSize = max(1.0, u_pixelSize);
       vec2 fragCoord = floor(gl_FragCoord.xy / pixelSize) * pixelSize;
 
       vec2 uv = fragCoord / u_resolution.xy;
@@ -43,21 +48,21 @@
 
       // Gentle Balatro-style swirl + 3 soft paint folds (organic eddies & collisions)
       float len = length(p);
-      float ang = -len * 0.75 + sin(speed * 0.22 + len * 0.6) * 0.4 + 0.12 * speed;
+      float ang = (-len * 0.75 + sin(speed * 0.22 + len * 0.6) * 0.4 + 0.12 * speed) * u_swirl;
       float cs = cos(ang), sn = sin(ang);
       vec2 swirl = mat2(cs, -sn, sn, cs) * p * 0.95;
       vec2 swirl2 = vec2(swirl.x + swirl.y);
       for (int j = 0; j < 3; j++) {
         swirl2 += sin(max(swirl.x, swirl.y)) + swirl;
-        swirl += 0.45 * vec2(
+        swirl += 0.45 * u_swirl * vec2(
           cos(5.1123314 + 0.353 * swirl2.y + speed * 0.131121),
           sin(swirl2.x - 0.113 * speed)
         );
-        swirl -= 0.75 * (cos(swirl.x + swirl.y) - sin(swirl.x * 0.711 - swirl.y));
+        swirl -= 0.75 * u_swirl * (cos(swirl.x + swirl.y) - sin(swirl.x * 0.711 - swirl.y));
       }
 
       // Feed the swirled liquid field into the original up/down & side/side wave warp
-      vec2 pos = mix(p, swirl * 0.42, 0.42);
+      vec2 pos = mix(p, swirl * 0.42, clamp(0.42 * u_swirl, 0.0, 0.7));
       for (float i = 1.0; i < 5.0; i++) {
         pos.x += 0.6 / i * cos(i * 2.5 * pos.y + t);
         pos.y += 0.6 / i * cos(i * 1.5 * pos.x + t);
@@ -91,14 +96,15 @@
       vec3 col = mix(currCol, nextCol, mask);
 
       // Subtle CRT scanline overlay
-      float scanline = sin(gl_FragCoord.y * 1.5) * 0.04;
+      float scanline = sin(gl_FragCoord.y * 1.5) * u_scanlines;
       col -= scanline;
 
-      // Radial edge vignette
-      float vignette = 1.0 - smoothstep(0.5, 1.5, length(p));
-      col *= vignette + 0.3;
+      // Radial edge vignette (softened so UI cards/buttons stay even near edges)
+      float vignette = 1.0 - smoothstep(0.65, 1.75, length(p));
+      col *= mix(1.0, vignette * 0.5 + 0.55, u_vignette);
+      col *= u_brightness;
 
-      gl_FragColor = vec4(col, 1.0);
+      gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
     }
   `;
 
@@ -149,6 +155,11 @@
     gl.getUniformLocation(program, 'u_nextB')
   ];
   const blendLoc = gl.getUniformLocation(program, 'u_blend');
+  const pixelSizeLoc = gl.getUniformLocation(program, 'u_pixelSize');
+  const scanlinesLoc = gl.getUniformLocation(program, 'u_scanlines');
+  const vignetteLoc = gl.getUniformLocation(program, 'u_vignette');
+  const swirlLoc = gl.getUniformLocation(program, 'u_swirl');
+  const brightnessLoc = gl.getUniformLocation(program, 'u_brightness');
 
   // ── Time-of-day spatial takeover schedule ─────────────────────────
   // [hour, label, base, accentA, accentB]. Hour 0 and 24 wrap identically.
@@ -164,6 +175,20 @@
     [24, 'Dark Blue',     '#04091a', '#16316e', '#1e4280']
   ];
 
+  // Light mode 24h color scheme: distinct daylight/pastel-editorial palette
+  // inspired by the dark schedule (channels <= #c2 so 1.3x center never clips white).
+  const TOD_ANCHORS_LIGHT = [
+    [0,  'Periwinkle Dusk',    '#3e4f7a', '#6b85bf', '#80a2c2'],
+    [3,  'Cool Mist',          '#647080', '#8fa0b3', '#a4b3bf'],
+    [6,  'Morning Horizon',    '#45779e', '#66a5bf', '#74bfba'],
+    [9,  'Botanical Mint',     '#467d69', '#68b091', '#8ec282'],
+    [12, 'Warm Sand',          '#998e58', '#c2af65', '#91b8a8'],
+    [15, 'Terracotta Apricot', '#8f5e4d', '#bd805a', '#c2a167'],
+    [18, 'Sunset Rose',        '#874d61', '#bd6f7f', '#c28d7a'],
+    [21, 'Twilight Iris',      '#5d4c85', '#8c72bf', '#a884bd'],
+    [24, 'Periwinkle Dusk',    '#3e4f7a', '#6b85bf', '#80a2c2']
+  ];
+
   function hexToRgb(hex) {
     const n = parseInt(hex.slice(1), 16);
     return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
@@ -173,6 +198,12 @@
     label,
     cols: cols.map(hexToRgb)
   }));
+  const TOD_RGB_LIGHT = TOD_ANCHORS_LIGHT.map(([h, label, ...cols]) => ({
+    h,
+    label,
+    cols: cols.map(hexToRgb)
+  }));
+  let isLightMode = document.documentElement.dataset.themeScheme === 'light';
 
   function wrapHour(h) {
     return ((h % 24) + 24) % 24;
@@ -193,9 +224,10 @@
 
   function segmentAt(hour) {
     const h = wrapHour(hour);
-    for (let i = 0; i < TOD_RGB.length - 1; i++) {
-      const a = TOD_RGB[i];
-      const b = TOD_RGB[i + 1];
+    const table = isLightMode ? TOD_RGB_LIGHT : TOD_RGB;
+    for (let i = 0; i < table.length - 1; i++) {
+      const a = table[i];
+      const b = table[i + 1];
       if (h >= a.h && h < b.h) {
         return {
           hour: h,
@@ -209,8 +241,8 @@
         };
       }
     }
-    const a = TOD_RGB[0];
-    const b = TOD_RGB[1];
+    const a = table[0];
+    const b = table[1];
     return {
       hour: h,
       curr: a.cols,
@@ -224,13 +256,30 @@
   }
 
   let currentSeg = segmentAt(localHour());
+  let shaderPaletteMode = 'tod'; // 'tod' | 'theme' | 'custom'
+  let customShaderCols = null;
   function refreshPalette() {
+    if (shaderPaletteMode !== 'tod' && Array.isArray(customShaderCols) && customShaderCols.length === 3) {
+      currentSeg = {
+        hour: localHour(),
+        curr: customShaderCols,
+        next: customShaderCols,
+        currLabel: shaderPaletteMode === 'theme' ? 'Active Theme' : 'Custom',
+        nextLabel: shaderPaletteMode === 'theme' ? 'Active Theme' : 'Custom',
+        currHour: 0,
+        nextHour: 0,
+        blend: 0
+      };
+      return;
+    }
     currentSeg = segmentAt(localHour());
-    // Keep the solid (shader off) background in step with the base takeover.
+    // Keep the solid fallback background in step with the active base color only in TOD mode.
     const r = Math.round((currentSeg.curr[0][0] + (currentSeg.next[0][0] - currentSeg.curr[0][0]) * currentSeg.blend) * 255);
     const g = Math.round((currentSeg.curr[0][1] + (currentSeg.next[0][1] - currentSeg.curr[0][1]) * currentSeg.blend) * 255);
     const b = Math.round((currentSeg.curr[0][2] + (currentSeg.next[0][2] - currentSeg.curr[0][2]) * currentSeg.blend) * 255);
-    document.documentElement.style.setProperty('--bg-color', `rgb(${r}, ${g}, ${b})`);
+    if (shaderPaletteMode === 'tod' && !isLightMode) {
+      document.documentElement.style.setProperty('--bg-color', `rgb(${r}, ${g}, ${b})`);
+    }
   }
   refreshPalette();
   setInterval(() => {
@@ -255,6 +304,11 @@
   let enabled = localStorage.getItem('hvn_bg_fx') !== 'off';
   let animTimeSec = 0;
   let animTimeScale = 1;
+  let pixelSize = 4.0;
+  let scanlines = 0.04;
+  let vignetteStrength = 0.85;
+  let swirlStrength = 1.0;
+  let brightness = 1.0;
   let lastFrameMs = null;
 
   function drawFrame() {
@@ -265,6 +319,11 @@
       gl.uniform3fv(nextLocs[k], currentSeg.next[k]);
     }
     gl.uniform1f(blendLoc, currentSeg.blend);
+    gl.uniform1f(pixelSizeLoc, pixelSize);
+    gl.uniform1f(scanlinesLoc, scanlines);
+    gl.uniform1f(vignetteLoc, vignetteStrength);
+    gl.uniform1f(swirlLoc, swirlStrength);
+    gl.uniform1f(brightnessLoc, brightness);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 
@@ -324,6 +383,63 @@
   window.setAmbientBgEnabled = function setAmbientBgEnabled(next) {
     enabled = Boolean(next);
     applyEnabledState();
+  };
+
+  // Runtime theme configuration hook driven by theme-runtime.js and /admin preview.
+  window.setAmbientBgConfig = function setAmbientBgConfig(cfg, options) {
+    if (!cfg || typeof cfg !== 'object') return;
+    const opts = options || {};
+    if (typeof cfg.timeScale === 'number' && Number.isFinite(cfg.timeScale)) {
+      animTimeScale = Math.max(0, Math.min(4, cfg.timeScale));
+    }
+    if (typeof cfg.pixelSize === 'number' && Number.isFinite(cfg.pixelSize)) {
+      pixelSize = Math.max(1, Math.min(12, cfg.pixelSize));
+    }
+    if (typeof cfg.scanlines === 'number' && Number.isFinite(cfg.scanlines)) {
+      scanlines = Math.max(0, Math.min(0.2, cfg.scanlines));
+    }
+    if (typeof cfg.vignette === 'number' && Number.isFinite(cfg.vignette)) {
+      vignetteStrength = Math.max(0, Math.min(1.5, cfg.vignette));
+    }
+    if (typeof cfg.swirlStrength === 'number' && Number.isFinite(cfg.swirlStrength)) {
+      swirlStrength = Math.max(0, Math.min(1.5, cfg.swirlStrength));
+    }
+    if (typeof cfg.brightness === 'number' && Number.isFinite(cfg.brightness)) {
+      brightness = Math.max(0.5, Math.min(1.5, cfg.brightness));
+    }
+    if (cfg.shaderPaletteMode === 'theme' || cfg.shaderPaletteMode === 'custom' || cfg.shaderPaletteMode === 'tod') {
+      shaderPaletteMode = cfg.shaderPaletteMode;
+    }
+    if (Array.isArray(cfg.resolvedShaderHex) && cfg.resolvedShaderHex.length === 3 && cfg.resolvedShaderHex.every(h => /^#[0-9a-f]{6}$/i.test(h))) {
+      customShaderCols = cfg.resolvedShaderHex.map(hexToRgb);
+    } else if (shaderPaletteMode === 'tod') {
+      customShaderCols = null;
+    }
+    if (cfg.todMode === 'fixed' && typeof cfg.fixedHour === 'number' && Number.isFinite(cfg.fixedHour)) {
+      todOverride = wrapHour(cfg.fixedHour);
+    } else if (cfg.todMode === 'auto' && !new URLSearchParams(window.location.search).has('tod')) {
+      todOverride = null;
+    }
+    if (typeof cfg.lightMode === 'boolean') {
+      isLightMode = cfg.lightMode;
+    }
+    refreshPalette();
+
+    const userPref = localStorage.getItem('hvn_bg_fx');
+    const isShaderMode = cfg.mode === 'shader' || !cfg.mode;
+    if (!isShaderMode) {
+      enabled = false;
+      applyEnabledState();
+    } else if (opts.forceMode || userPref === null) {
+      enabled = true;
+      applyEnabledState();
+    } else if (userPref !== 'off' && !enabled) {
+      enabled = true;
+      applyEnabledState();
+    }
+    if (enabled && (prefersReducedMotion || document.hidden || animTimeScale === 0)) {
+      drawFrame();
+    }
   };
 
   // Lightweight preview hook used by local animation demos (no production impact).

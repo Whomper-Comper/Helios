@@ -3,10 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hvn_elo::admin::AdminAuth;
 use hvn_elo::api::ResponseCache;
-use hvn_elo::elo;
-use hvn_elo::ingest::{self, IngestConfig};
-use hvn_elo::{build_app, db};
+use hvn_elo::{build_app_with_admin, db, elo, ingest::IngestConfig, tuner};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -51,7 +50,28 @@ async fn main() {
         "loaded HvN Elo configuration"
     );
 
-    if std::env::args().any(|a| a == "--replay") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--tuner") {
+        let mut tuner_port: u16 = 3030;
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--tuner-port"
+                && let Some(p) = args.get(i + 1).and_then(|v| v.parse::<u16>().ok())
+                && p > 0
+            {
+                tuner_port = p;
+                i += 1;
+            }
+            i += 1;
+        }
+        let env_path = PathBuf::from(".env");
+        tuner::serve_tuner(pool, env_path, &database_url, tuner_port)
+            .await
+            .expect("tuner server failed");
+        return;
+    }
+
+    if args.iter().any(|a| a == "--replay") {
         let started = std::time::Instant::now();
         info!("starting deterministic full match replay from matches.raw_json...");
         let summary = db::replay_all_matches(&pool)
@@ -77,7 +97,7 @@ async fn main() {
         let poller_pool = pool.clone();
         let poller_cache = cache.clone();
         Some(tokio::spawn(async move {
-            ingest::run_poller(poller_pool, poller_cache, cfg, shutdown_rx).await;
+            hvn_elo::ingest::run_poller(poller_pool, poller_cache, cfg, shutdown_rx).await;
         }))
     } else {
         info!("OpenFront background poller disabled via INGEST_ENABLED=false");
@@ -87,7 +107,12 @@ async fn main() {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .expect("valid HOST:PORT socket address");
-    let app = build_app(public_dir, pool, cache);
+    let admin = Arc::new(AdminAuth::from_env());
+    info!(
+        admin_configured = admin.is_configured(),
+        "admin panel configuration initialized"
+    );
+    let app = build_app_with_admin(public_dir, pool, cache, admin);
 
     info!("HvN Elo (Phase 2 — Live Backend & Poller) listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr)
@@ -145,8 +170,298 @@ mod tests {
     async fn test_app() -> (axum::Router, sqlx::SqlitePool) {
         let pool = db::init_pool("sqlite::memory:").await.unwrap();
         let cache = Arc::new(ResponseCache::default());
-        let app = build_app(PathBuf::from("public"), pool.clone(), cache);
+        let admin = Arc::new(AdminAuth::for_tests("admin", "test-pass-123"));
+        let app = build_app_with_admin(PathBuf::from("public"), pool.clone(), cache, admin);
         (app, pool)
+    }
+
+    #[tokio::test]
+    async fn admin_auth_and_config_lifecycle() {
+        let (app, _pool) = test_app().await;
+
+        // Public config serves default theme.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let pub_cfg: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(pub_cfg["config"]["presetName"], "midnight-glass");
+
+        // Unauthenticated admin config access is rejected.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong password returns 401.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"username":"admin","password":"wrong-password"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid login mints session cookie.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"username":"admin","password":"test-pass-123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let set_cookie = res
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let login_body: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let csrf_token = login_body["csrfToken"].as_str().unwrap().to_string();
+        assert_eq!(csrf_token.len(), 64);
+
+        // Fetch admin config + diagnostics.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/config")
+                    .header("cookie", &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut admin_cfg: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(admin_cfg["diagnostics"]["dbOk"], true);
+        assert_eq!(admin_cfg["diagnostics"]["activeSessions"], 1);
+
+        // Mutating admin call without CSRF header is blocked (403).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/config")
+                    .header("content-type", "application/json")
+                    .header("cookie", &cookie_pair)
+                    .body(Body::from(admin_cfg["config"].to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Reject invalid hex color.
+        let mut bad_cfg = admin_cfg["config"].clone();
+        bad_cfg["colors"]["accentPrimary"] = serde_json::json!("red");
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/config")
+                    .header("content-type", "application/json")
+                    .header("cookie", &cookie_pair)
+                    .header("x-csrf-token", &csrf_token)
+                    .body(Body::from(bad_cfg.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // Save valid custom dual-mode palette + font.
+        let updated = &mut admin_cfg["config"];
+        updated["presetName"] = serde_json::json!("emerald-night");
+        updated["colors"]["accentPrimary"] = serde_json::json!("#34d399");
+        updated["darkColors"]["accentPrimary"] = serde_json::json!("#34d399");
+        updated["lightColors"]["accentPrimary"] = serde_json::json!("#047857");
+        updated["typography"]["fontHeading"] = serde_json::json!("Space Grotesk");
+        updated["layout"]["buttonStyle"] = serde_json::json!("chamfer");
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/config")
+                    .header("content-type", "application/json")
+                    .header("cookie", &cookie_pair)
+                    .header("x-csrf-token", &csrf_token)
+                    .body(Body::from(updated.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Public config reflects saved update immediately (cache invalidated).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let pub_after: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(pub_after["config"]["presetName"], "emerald-night");
+        assert_eq!(pub_after["config"]["colors"]["accentPrimary"], "#34d399");
+        assert_eq!(
+            pub_after["config"]["typography"]["fontHeading"],
+            "Space Grotesk"
+        );
+        assert_eq!(pub_after["config"]["layout"]["buttonStyle"], "chamfer");
+
+        // Block SVG upload on asset endpoint.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/assets/header-logo")
+                    .header("cookie", &cookie_pair)
+                    .header("x-csrf-token", &csrf_token)
+                    .body(Body::from(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // Audit log records actions.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/audit")
+                    .header("cookie", &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let audit_json: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(!audit_json["items"].as_array().unwrap().is_empty());
+
+        // Clear cache succeeds.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/cache/clear")
+                    .header("cookie", &cookie_pair)
+                    .header("x-csrf-token", &csrf_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Reset restores defaults.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/config/reset")
+                    .header("cookie", &cookie_pair)
+                    .header("x-csrf-token", &csrf_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let pub_reset: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(pub_reset["config"]["presetName"], "midnight-glass");
+
+        // Logout revokes session.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/logout")
+                    .header("cookie", &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/config")
+                    .header("cookie", &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -303,6 +618,7 @@ mod tests {
 
         // GET /api/matches
         let res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/matches?limit=10")
@@ -316,6 +632,55 @@ mod tests {
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(matches_json["total"], 1);
         assert_eq!(matches_json["items"][0]["externalId"], "gApi1");
+
+        // GET /api/matches/gApi1 (scoreboard with Elo deltas)
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/matches/gApi1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let md: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(md["summary"]["rated"], true);
+        assert_eq!(md["participants"].as_array().unwrap().len(), 5);
+        assert!(md["participants"][0]["delta"].as_f64().is_some());
+
+        // GET /api/insights
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/insights")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ins: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(ins["totalMatches"], 1);
+
+        // GET /api/compare?a=pub1&b=pub2
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/compare?a=pub1&b=pub2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let cmp: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(cmp["shared"]["sharedMatchesCount"], 1);
     }
 
     #[tokio::test]
@@ -343,7 +708,10 @@ mod tests {
             "/clans",
             "/clans/JK",
             "/matches",
+            "/matches/gApi1",
             "/legal",
+            "/cookies",
+            "/admin",
         ] {
             let (app, _pool) = test_app().await;
             let response = app

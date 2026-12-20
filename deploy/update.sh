@@ -98,6 +98,20 @@ if [[ -f /etc/systemd/system/hvn-elo-backup.timer ]]; then
   systemctl enable --now hvn-elo-backup.timer
 fi
 
+NGINX_SITE="/etc/nginx/conf.d/hvn-elo.conf"
+if [[ -f deploy/nginx-hvn-elo.conf && -f "$NGINX_SITE" ]]; then
+  echo "==> Syncing Nginx site config ($NGINX_SITE)..."
+  cp -a "$NGINX_SITE" "${NGINX_SITE}.prev"
+  install -m 0644 deploy/nginx-hvn-elo.conf "$NGINX_SITE"
+  if nginx -t >/dev/null 2>&1; then
+    systemctl reload nginx || true
+    rm -f "${NGINX_SITE}.prev"
+  else
+    echo "!! nginx -t failed after updating $NGINX_SITE — rolling back nginx config..." >&2
+    mv -f "${NGINX_SITE}.prev" "$NGINX_SITE"
+  fi
+fi
+
 echo "==> Restarting hvn-elo.service..."
 systemctl restart hvn-elo.service
 

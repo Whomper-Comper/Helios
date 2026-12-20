@@ -8,3 +8,5 @@ POST_PHASE1_IMPLEMENTATION_PLAN.md
 HANDOFF.md
 IMPLEMENTATION_PLAN.md
 .env
+.env.bak
+.env.*.bak

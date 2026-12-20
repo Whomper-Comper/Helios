@@ -1,14 +1,16 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-btn-shape="pill" data-btn-variant="gradient" data-logo-shape="original">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <title>HvN Elo — Unofficial Human vs Nation Tracker</title>
+  <link id="site-favicon" rel="icon" href="data:," />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0" rel="stylesheet" />
-  <link rel="stylesheet" href="/css/theme.css" />
+  <link rel="stylesheet" href="/css/theme.css?v=5.0" />
 </head>
 <body>
   <div class="app-container">
@@ -16,29 +18,56 @@
       <div class="header-inner">
         <div class="top-bar-left">
           <a class="logo" href="/" data-route="/">
-            <svg viewBox="0 0 24 24" class="logo-icon" fill="currentColor" aria-hidden="true">
+            <img id="header-logo-img" class="logo-img hidden" alt="" />
+            <svg id="header-logo-svg" viewBox="0 0 24 24" class="logo-icon" fill="currentColor" aria-hidden="true">
               <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5zm0 2.18l7 3.89v4.93c0 4.41-3.02 8.53-7 9.75-3.98-1.22-7-5.34-7-9.75V8.07l7-3.89z" />
             </svg>
             <span class="logo-text">HvN Elo</span>
+            <span id="canary-env-badge" class="canary-badge hidden" title="Temporary canary testing branch">Canary</span>
           </a>
           <nav class="header-nav" aria-label="Primary navigation">
             <a class="nav-link" href="/" data-route="/">Overview</a>
             <a class="nav-link" href="/players" data-route="/players">Players</a>
+            <a class="nav-link" href="/clans" data-route="/clans">Clans</a>
             <a class="nav-link" href="/nations" data-route="/nations">Nations</a>
             <a class="nav-link" href="/ai-maps" data-route="/ai-maps">AI by Map</a>
-            <a class="nav-link" href="/clans" data-route="/clans">Clans</a>
             <a class="nav-link" href="/matches" data-route="/matches">Matches</a>
           </nav>
-          <button type="button" class="search-pill" id="search-pill" aria-label="Filter visible table rows">
+          <button type="button" class="search-pill" id="search-pill" aria-label="Search players, clans, or filter table">
             <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">search</span>
-            <span>Filter</span>
+            <span>Search</span>
             <kbd class="search-kbd">/</kbd>
           </button>
         </div>
         <div class="top-bar-right">
+          <button type="button" id="topbar-sync-btn" class="sync-pill" popovertarget="sync-popover" aria-label="Live API Sync status">
+            <span class="hero-tag-dot" id="topbar-sync-dot"></span>
+            <span id="topbar-sync-label">Live Sync</span>
+          </button>
+          <div id="sync-popover" popover="auto" class="sync-popover sleek-card" aria-label="Live API Sync telemetry">
+            <div class="sync-popover-head">
+              <strong><span class="material-symbols-outlined" style="font-size:16px;color:var(--accent-blue);vertical-align:-3px" aria-hidden="true">sync</span> Live API Sync</strong>
+              <span class="badge" id="sync-pop-mode">checking</span>
+            </div>
+            <p class="sync-popover-desc" id="sync-pop-desc">Rate-limited OpenFront.io poller (&lt;200 req / 10 s) syncing public HvN matches from Nov 1, 2026 onward.</p>
+            <dl class="sync-popover-stats">
+              <div><dt>Last Sync</dt><dd id="sync-pop-time">—</dd></div>
+              <div><dt>Cursor</dt><dd id="sync-pop-cursor">—</dd></div>
+              <div><dt>Matches</dt><dd id="sync-pop-matches">—</dd></div>
+              <div><dt>Players</dt><dd id="sync-pop-players">—</dd></div>
+              <div><dt>Clans</dt><dd id="sync-pop-clans">—</dd></div>
+              <div><dt>Formula</dt><dd id="sync-pop-elo">hvn-teammate-v1</dd></div>
+            </dl>
+            <div class="sync-popover-foot">
+              <button type="button" class="page-btn" data-route="/matches">View Matches</button>
+            </div>
+          </div>
+
+          <select id="visitor-theme-select" class="compact-select hidden" aria-label="Switch visual theme" title="Choose theme"></select>
+
           <button type="button" id="bg-toggle-btn" class="compact-btn bg-toggle-btn" aria-pressed="true" title="Toggle solid or animated background">
             <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">blur_on</span>
-            <span id="bg-toggle-label">BG: Shader</span>
+            <span id="bg-toggle-label">Shader</span>
           </button>
           <div class="inline-input-group">
             <input type="text" id="profile-input" class="compact-input" placeholder="Track handle" aria-label="Track handle" />
@@ -46,16 +75,32 @@
               <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">person_pin</span>
             </button>
           </div>
+          <button type="button" id="theme-mode-btn" class="compact-btn theme-mode-btn" aria-pressed="false" title="Switch to Light Mode" aria-label="Switch to Light Mode">
+            <span class="material-symbols-outlined" style="font-size:18px" aria-hidden="true">light_mode</span>
+          </button>
         </div>
       </div>
     </header>
 
-    <!-- Quick Filter Overlay (/) -->
+    <!-- Optional Admin Announcement Banner -->
+    <div id="site-announcement" class="site-announcement hidden" role="status" aria-live="polite" data-tone="info">
+      <div class="site-announcement-inner">
+        <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">campaign</span>
+        <span id="site-announcement-text"></span>
+        <a id="site-announcement-link" class="announcement-link hidden" href="/">Learn more</a>
+        <button type="button" id="site-announcement-dismiss" class="announcement-dismiss hidden" aria-label="Dismiss announcement" title="Dismiss">✕</button>
+      </div>
+    </div>
+
+    <!-- Command Palette / Quick Filter Overlay (/ or Ctrl+K) -->
     <div id="search-overlay" class="search-overlay hidden">
-      <div class="search-bar">
-        <span class="material-symbols-outlined" style="font-size:20px;color:var(--text-muted)" aria-hidden="true">search</span>
-        <input type="text" id="search-input" placeholder="Filter visible players, nations, or matches…" autocomplete="off" aria-label="Filter visible table rows" />
-        <kbd class="search-kbd" style="cursor:pointer" id="search-close">ESC</kbd>
+      <div class="search-palette sleek-card">
+        <div class="search-bar">
+          <span class="material-symbols-outlined" style="font-size:20px;color:var(--text-muted)" aria-hidden="true">search</span>
+          <input type="text" id="search-input" placeholder="Jump to player or clan, or filter current table…" autocomplete="off" aria-label="Search players, clans, or filter visible table rows" />
+          <kbd class="search-kbd" style="cursor:pointer" id="search-close">ESC</kbd>
+        </div>
+        <div id="search-results" class="search-results hidden"></div>
       </div>
     </div>
 
@@ -64,12 +109,8 @@
       <section id="panel-home" class="tab-panel active">
         <div class="hero-container">
           <div class="hero-content">
-            <div class="hero-tag" id="hero-sync-tag">
-              <span class="hero-tag-dot" id="hero-sync-dot"></span>
-              <span id="hero-sync-text">Connecting to Live HvN Feed…</span>
-            </div>
             <h1 class="hero-title">HvN Elo</h1>
-            <p class="hero-subtitle">
+            <p class="hero-subtitle" id="hero-subtitle-text">
               Community Human vs Nation leaderboard, clan/nation standings, and live match telemetry ingested from OpenFront.io's public API.
             </p>
             <div class="live-stats-strip" id="live-stats-strip">
@@ -81,22 +122,18 @@
             <div class="hero-disclaimer">
               <strong>Unofficial Community Site:</strong> HvN Elo is an independent fan project and is not affiliated with, endorsed by, or connected to OpenFront. Ratings use the HvN teammate-comparison Elo formula (<code>hvn-teammate-v1</code>) computed from public match statistics; raw match payloads are preserved for deterministic replay.
             </div>
-            <div class="hero-buttons">
-              <button class="btn-hero btn-hero-secondary" data-route="/players">Player Rankings</button>
-              <button class="btn-hero btn-hero-secondary" data-route="/nations">Nation Standings</button>
-              <button class="btn-hero btn-hero-secondary" data-route="/clans">Clan Standings</button>
-              <button class="btn-hero btn-hero-secondary" data-route="/matches">Recent Matches</button>
-            </div>
           </div>
           <div class="hero-graphic">
             <div class="glowing-shape-container">
-              <svg class="glowing-shape" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <img id="hero-emblem-img" class="glowing-shape glowing-img hidden" alt="HvN Elo emblem" />
+              <svg id="hero-emblem-svg" class="glowing-shape" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                 <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5zm0 3.18L18 8.5v4.5c0 3.92-2.58 7.57-6 8.72-3.42-1.15-6-4.8-6-8.72V8.5l6-3.32zM11 8v6h2V8h-2zm0 8v2h2v-2h-2z" />
               </svg>
             </div>
           </div>
         </div>
 
+        <!-- 4-Card Navigation Grid (Clan Standings swapped with Nation Standings) -->
         <div class="feature-grid">
           <div class="feature-card" data-route="/players">
             <div class="feature-icon-wrap" style="color:var(--accent-blue)">
@@ -106,14 +143,6 @@
             <p>Live Human vs Nation player rankings with search, sortable columns, rating history charts, and handle tracking.</p>
             <div class="feature-card-meta" id="card-players-meta">Loading live roster…</div>
           </div>
-          <div class="feature-card" data-route="/nations">
-            <div class="feature-icon-wrap" style="color:var(--accent-purp)">
-              <span class="material-symbols-outlined">flag</span>
-            </div>
-            <h3>Nation Standings</h3>
-            <p>AI Nations performance by difficulty tier, benchmark ratings, win rates, and match durations.</p>
-            <div class="feature-card-meta" id="card-nations-meta">Loading AI nations…</div>
-          </div>
           <div class="feature-card" data-route="/clans">
             <div class="feature-icon-wrap" style="color:var(--green)">
               <span class="material-symbols-outlined">groups</span>
@@ -122,23 +151,43 @@
             <p>Aggregate human clan ratings, active rosters, win rates, and member breakdowns across HvN matches.</p>
             <div class="feature-card-meta" id="card-clans-meta">Loading active clans…</div>
           </div>
+          <div class="feature-card" data-route="/nations">
+            <div class="feature-icon-wrap" style="color:var(--accent-purp)">
+              <span class="material-symbols-outlined">flag</span>
+            </div>
+            <h3>Nation Standings</h3>
+            <p>AI Nations performance by difficulty tier, benchmark ratings, win rates, and match durations.</p>
+            <div class="feature-card-meta" id="card-nations-meta">Loading AI nations…</div>
+          </div>
           <div class="feature-card" data-route="/matches">
             <div class="feature-icon-wrap" style="color:var(--gold)">
               <span class="material-symbols-outlined">history</span>
             </div>
             <h3>Recent Matches</h3>
-            <p>Completed public Humans vs Nations lobbies, maps, difficulties, durations, and rating swings.</p>
+            <p>Completed public Humans vs Nations lobbies, maps, difficulties, durations, and full Elo scoreboards.</p>
             <div class="feature-card-meta" id="card-matches-meta">Loading match feed…</div>
           </div>
-          <div class="feature-card" id="live-sync-card" data-route="/matches">
-            <div class="feature-icon-wrap" style="color:#9d4edd">
-              <span class="material-symbols-outlined">auto_awesome</span>
-            </div>
-            <h3>Live API Sync</h3>
-            <p id="live-sync-desc">Rate-limited OpenFront.io poller (<200 req / 10 s) syncing public HvN matches from Nov 1, 2026 onward.</p>
-            <div class="feature-card-meta" id="card-sync-meta">Checking sync status…</div>
-          </div>
         </div>
+
+        <!-- Community Pulse Strip (Insights) -->
+        <section id="home-insights-strip" class="insights-strip sleek-card" aria-label="Community Pulse">
+          <div class="insights-balance">
+            <div class="insights-balance-head">
+              <strong>Humans vs Nations Balance</strong>
+              <span id="ins-balance-text" class="panel-meta">Loading stats…</span>
+            </div>
+            <div class="balance-bar" role="img" aria-label="Humans vs Nations win rate">
+              <div id="ins-balance-humans" class="balance-fill-humans" style="width:50%"></div>
+              <div id="ins-balance-nations" class="balance-fill-nations" style="width:50%"></div>
+            </div>
+          </div>
+          <div class="insights-chips" id="ins-chips">
+            <div class="insight-chip"><span class="insight-label">7d Top Climber</span><strong id="ins-climber">—</strong></div>
+            <div class="insight-chip"><span class="insight-label">Hottest Streak</span><strong id="ins-streak">—</strong></div>
+            <div class="insight-chip"><span class="insight-label">Most Played</span><strong id="ins-popular-map">—</strong></div>
+            <div class="insight-chip"><span class="insight-label">Hardest Map</span><strong id="ins-hardest-map">—</strong></div>
+          </div>
+        </section>
       </section>
 
       <!-- Players Panel -->
@@ -149,6 +198,12 @@
             <div class="panel-meta" id="players-meta">Loading live player rankings…</div>
           </div>
           <div class="panel-controls">
+            <button type="button" id="players-starred-btn" class="page-btn filter-toggle-btn" aria-pressed="false" title="Show only starred players">
+              <span aria-hidden="true">★</span> Starred
+            </button>
+            <button type="button" id="players-compare-btn" class="page-btn" title="Compare two players side by side">
+              <span class="material-symbols-outlined" style="font-size:15px;vertical-align:-3px" aria-hidden="true">compare_arrows</span> Compare
+            </button>
             <div class="control-pair">
               <label for="players-search-input">Find:</label>
               <input type="search" id="players-search-input" class="compact-input" style="width:170px" placeholder="Handle, ID, or tag…" />
@@ -181,6 +236,54 @@
           </table>
           <div class="pagination-bar" id="players-pagination"></div>
           <p class="table-hint">Click any player row to inspect rating trend &amp; match history</p>
+        </div>
+      </section>
+
+      <!-- Clans Panel -->
+      <section id="panel-clans" class="tab-panel">
+        <div class="panel-header">
+          <div class="panel-title-area">
+            <h2><span class="material-symbols-outlined panel-icon" style="color:var(--green)">groups</span> Clan Standings</h2>
+            <div class="panel-meta" id="clans-meta">Loading live clan standings…</div>
+            <div class="panel-subtitle" id="clans-threshold-note">Only clans with 11+ active players are ranked.</div>
+          </div>
+          <div class="panel-controls">
+            <button type="button" id="clans-starred-btn" class="page-btn filter-toggle-btn" aria-pressed="false" title="Show only starred clans">
+              <span aria-hidden="true">★</span> Starred
+            </button>
+            <div class="control-pair">
+              <label for="clans-search-input">Find:</label>
+              <span class="search-input-wrap">
+                <input type="search" id="clans-search-input" class="compact-input" style="width:170px" placeholder="Search clan tag…" autocomplete="off" />
+                <button type="button" id="clans-search-clear" class="search-clear-btn hidden" aria-label="Clear clan search" title="Clear (Esc)">×</button>
+              </span>
+            </div>
+            <button class="refresh-btn" data-refresh="clans" title="Refresh clans">
+              <span class="material-symbols-outlined">refresh</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="clans-status" class="status-bar error hidden"></div>
+
+        <div class="table-container sleek-card">
+          <table>
+            <thead>
+              <tr>
+                <th class="th-center" style="width:44px">★</th>
+                <th class="sortable th-center" data-table="clans" data-key="rank" style="width:68px">Rank</th>
+                <th class="sortable th-left" data-table="clans" data-key="name">Clan</th>
+                <th class="sortable th-right col-divider sorted-desc" data-table="clans" data-key="avgRating" style="width:120px">Avg Rating</th>
+                <th class="sortable th-right col-divider" data-table="clans" data-key="delta" style="width:95px">Delta</th>
+                <th class="sortable th-right col-divider" data-table="clans" data-key="activePlayers" style="width:110px">Players</th>
+                <th class="th-right col-divider" style="width:110px">W-L</th>
+                <th class="sortable th-right col-divider" data-table="clans" data-key="winRate" style="width:100px">Win %</th>
+              </tr>
+            </thead>
+            <tbody id="clans-tbody"></tbody>
+          </table>
+          <div class="pagination-bar" id="clans-pagination"></div>
+          <p class="table-hint">Click any clan row to inspect top roster &amp; rating breakdown</p>
         </div>
       </section>
 
@@ -264,51 +367,6 @@
         </div>
       </section>
 
-      <!-- Clans Panel -->
-      <section id="panel-clans" class="tab-panel">
-        <div class="panel-header">
-          <div class="panel-title-area">
-            <h2><span class="material-symbols-outlined panel-icon" style="color:var(--green)">groups</span> Clan Standings</h2>
-            <div class="panel-meta" id="clans-meta">Loading live clan standings…</div>
-            <div class="panel-subtitle" id="clans-threshold-note">Only clans with 11+ active players are ranked.</div>
-          </div>
-          <div class="panel-controls">
-            <div class="control-pair">
-              <label for="clans-search-input">Find:</label>
-              <span class="search-input-wrap">
-                <input type="search" id="clans-search-input" class="compact-input" style="width:170px" placeholder="Search clan tag…" autocomplete="off" />
-                <button type="button" id="clans-search-clear" class="search-clear-btn hidden" aria-label="Clear clan search" title="Clear (Esc)">×</button>
-              </span>
-            </div>
-            <button class="refresh-btn" data-refresh="clans" title="Refresh clans">
-              <span class="material-symbols-outlined">refresh</span>
-            </button>
-          </div>
-        </div>
-
-        <div id="clans-status" class="status-bar error hidden"></div>
-
-        <div class="table-container sleek-card">
-          <table>
-            <thead>
-              <tr>
-                <th class="th-center" style="width:44px">★</th>
-                <th class="sortable th-center" data-table="clans" data-key="rank" style="width:68px">Rank</th>
-                <th class="sortable th-left" data-table="clans" data-key="name">Clan</th>
-                <th class="sortable th-right col-divider sorted-desc" data-table="clans" data-key="avgRating" style="width:120px">Avg Rating</th>
-                <th class="sortable th-right col-divider" data-table="clans" data-key="delta" style="width:95px">Delta</th>
-                <th class="sortable th-right col-divider" data-table="clans" data-key="activePlayers" style="width:110px">Players</th>
-                <th class="th-right col-divider" style="width:110px">W-L</th>
-                <th class="sortable th-right col-divider" data-table="clans" data-key="winRate" style="width:100px">Win %</th>
-              </tr>
-            </thead>
-            <tbody id="clans-tbody"></tbody>
-          </table>
-          <div class="pagination-bar" id="clans-pagination"></div>
-          <p class="table-hint">Click any clan row to inspect top roster &amp; rating breakdown</p>
-        </div>
-      </section>
-
       <!-- Matches Panel -->
       <section id="panel-matches" class="tab-panel">
         <div class="panel-header">
@@ -317,6 +375,22 @@
             <div class="panel-meta" id="matches-meta">Loading recent HvN matches…</div>
           </div>
           <div class="panel-controls">
+            <span class="search-input-wrap">
+              <input type="search" id="matches-search-input" class="compact-input" style="width:170px" placeholder="Map, player, ID…" autocomplete="off" aria-label="Search matches" />
+              <button type="button" id="matches-search-clear" class="search-clear-btn hidden" aria-label="Clear match search" title="Clear (Esc)">×</button>
+            </span>
+            <select id="matches-difficulty-filter" class="styled-select" aria-label="Filter by difficulty">
+              <option value="ALL">All Difficulties</option>
+              <option value="Easy">Easy</option>
+              <option value="Medium">Medium</option>
+              <option value="Hard">Hard</option>
+              <option value="Impossible">Impossible</option>
+            </select>
+            <select id="matches-winner-filter" class="styled-select" aria-label="Filter by winner">
+              <option value="ALL">All Winners</option>
+              <option value="humans">Humans Won</option>
+              <option value="nations">Nations Won</option>
+            </select>
             <button class="refresh-btn" data-refresh="matches" title="Refresh matches">
               <span class="material-symbols-outlined">refresh</span>
             </button>
@@ -342,7 +416,7 @@
             <tbody id="matches-tbody"></tbody>
           </table>
           <div class="pagination-bar" id="matches-pagination"></div>
-          <p class="table-hint">Live OpenFront.io public Humans vs Nations match feed · Teammate-Comparison Elo (hvn-teammate-v1)</p>
+          <p class="table-hint">Click any match row to inspect every player and their Elo gained/lost</p>
         </div>
       </section>
 
@@ -350,11 +424,11 @@
       <section id="panel-legal" class="tab-panel">
         <div class="panel-header">
           <div class="panel-title-area">
-            <h2><span class="material-symbols-outlined panel-icon" style="color:var(--accent-blue)">gavel</span> Legal, Disclaimer & Cookies</h2>
+            <h2><span class="material-symbols-outlined panel-icon" style="color:var(--accent-blue)">gavel</span> Legal, Disclaimer &amp; Cookies</h2>
             <div class="panel-meta">Unofficial notice, cached public API data details, and browser storage policy</div>
           </div>
           <div class="panel-controls">
-            <button class="btn-hero btn-hero-secondary" data-route="/">Back to Home</button>
+            <button type="button" class="btn-hero btn-hero-secondary" data-route="/">Back to Home</button>
           </div>
         </div>
 
@@ -372,13 +446,13 @@
           </article>
 
           <article class="legal-card sleek-card">
-            <h3><span class="material-symbols-outlined" style="color:var(--accent-purp)">shield</span> Public API Caching & Privacy</h3>
-            <p>HvN Elo caches public Humans vs Nations match summaries, clan tags, and aggregate leaderboard statistics fetched from OpenFront.io's public API within their rate-limit guidelines (<200 requests / 10 s).</p>
+            <h3><span class="material-symbols-outlined" style="color:var(--accent-purp)">shield</span> Public API Caching &amp; Privacy</h3>
+            <p>HvN Elo caches public Humans vs Nations match summaries, clan tags, and aggregate leaderboard statistics fetched from OpenFront.io's public API within their rate-limit guidelines (&lt;200 requests / 10 s).</p>
             <p>No user accounts, passwords, emails, or personal tracking profiles are collected. Content is provided "as is" without warranty regarding uptime or rating accuracy.</p>
           </article>
 
           <article class="legal-card sleek-card">
-            <h3><span class="material-symbols-outlined" style="color:var(--green)">verified_user</span> Fair Use & No Gambling</h3>
+            <h3><span class="material-symbols-outlined" style="color:var(--green)">verified_user</span> Fair Use &amp; No Gambling</h3>
             <p>HvN Elo strictly prohibits betting, wagers, odds, staking, or any form of gambling. This site is solely for community match tracking and leaderboard visualization.</p>
           </article>
         </div>
@@ -400,7 +474,7 @@
           <article class="legal-card sleek-card">
             <h3><span class="material-symbols-outlined" style="color:var(--gold)" aria-hidden="true">cookie</span> No Tracking or Ad Cookies</h3>
             <p>HvN Elo does <strong>not</strong> use advertising cookies, cross-site trackers, or third-party analytics.</p>
-            <p>Essential browser storage is used strictly on your device to remember your local preferences, such as starred players and nations, your optional tracked handle, and your background display setting.</p>
+            <p>Essential browser storage is used strictly on your device to remember your local preferences, such as starred players and clans, your optional tracked handle, and your background display setting.</p>
             <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:8px;">
               <button type="button" id="clear-storage-btn" class="btn-hero btn-hero-secondary">Clear Local Preferences</button>
               <span id="clear-storage-status" class="panel-meta" aria-live="polite"></span>
@@ -414,6 +488,866 @@
         </div>
       </section>
 
+      <!-- Admin & Theme Studio Panel -->
+      <section id="panel-admin" class="tab-panel">
+        <!-- Sign-In Card -->
+        <div id="admin-login-view" class="admin-auth-card sleek-card hidden">
+          <div class="admin-auth-header">
+            <h2><span class="material-symbols-outlined" style="color:var(--accent-blue)" aria-hidden="true">admin_panel_settings</span> Admin Sign In</h2>
+            <p class="panel-meta">Authenticate using the credentials saved in your <code>.env</code> file (<code>ADMIN_USERNAME</code> and <code>ADMIN_PASSWORD</code>).</p>
+          </div>
+          <div id="admin-login-alert" class="admin-msg error hidden" role="alert"></div>
+          <form id="admin-login-form" class="admin-form" novalidate>
+            <div class="admin-field">
+              <label for="admin-username">Username</label>
+              <input type="text" id="admin-username" name="username" class="admin-input" autocomplete="username" spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="next" required />
+            </div>
+            <div class="admin-field">
+              <label for="admin-password">Password</label>
+              <div class="admin-password-wrap">
+                <input type="password" id="admin-password" name="password" class="admin-input" autocomplete="current-password" enterkeyhint="done" required />
+                <button type="button" id="admin-pw-toggle" class="admin-pw-toggle" aria-label="Show password" aria-pressed="false">
+                  <span class="material-symbols-outlined" style="font-size:18px" aria-hidden="true">visibility</span>
+                </button>
+              </div>
+            </div>
+            <button type="submit" id="admin-login-submit" class="btn-hero btn-hero-primary">Sign In</button>
+          </form>
+          <p class="panel-meta">Protected by <code>HttpOnly</code> <code>SameSite=Strict</code> cookies, CSRF tokens, Fetch-Metadata checks, and brute-force rate limiting.</p>
+        </div>
+
+        <!-- Authenticated Studio -->
+        <div id="admin-studio-view" class="hidden">
+          <div class="panel-header">
+            <div class="panel-title-area">
+              <h2><span class="material-symbols-outlined panel-icon" style="color:var(--accent-blue)" aria-hidden="true">palette</span> Admin &amp; Theme Studio</h2>
+              <div class="panel-meta" id="admin-session-meta">Signed in · Live edits preview immediately across all pages</div>
+            </div>
+            <div class="panel-controls">
+              <span id="admin-dirty-pill" class="admin-status-pill saved">Published</span>
+              <button type="button" id="admin-logout-btn" class="btn-hero btn-hero-secondary admin-btn-sm">Sign Out</button>
+            </div>
+          </div>
+
+          <div class="admin-toolbar sleek-card">
+            <div class="admin-toolbar-actions">
+              <button type="button" id="admin-save-btn" class="btn-hero btn-hero-primary admin-btn-sm">Save &amp; Publish</button>
+              <button type="button" id="admin-undo-btn" class="page-btn" disabled title="Undo (Ctrl+Z)">↶ Undo</button>
+              <button type="button" id="admin-redo-btn" class="page-btn" disabled title="Redo (Ctrl+Y)">↷ Redo</button>
+              <button type="button" id="admin-diff-btn" class="page-btn" popovertarget="admin-diff-popover">Changes <span id="admin-diff-count" class="diff-count">0</span></button>
+              <div id="admin-diff-popover" popover="auto" class="diff-popover sleek-card">
+                <div class="sync-popover-head"><strong>Pending Changes</strong></div>
+                <div id="admin-diff-list" class="diff-list">No unsaved changes.</div>
+              </div>
+              <button type="button" id="admin-discard-btn" class="page-btn">Discard</button>
+              <button type="button" id="admin-reset-btn" class="page-btn">Reset Defaults</button>
+            </div>
+            <div class="admin-toolbar-actions">
+              <button type="button" id="admin-export-btn" class="page-btn">Export JSON</button>
+              <button type="button" id="admin-import-btn" class="page-btn">Import JSON</button>
+              <input type="file" id="admin-import-file" accept="application/json,.json" class="hidden" />
+              <button type="button" id="admin-clear-cache-btn" class="page-btn">Clear Cache</button>
+              <button type="button" class="page-btn" data-route="/">Preview Home</button>
+            </div>
+          </div>
+
+          <div id="admin-feedback" class="admin-msg hidden" role="status" aria-live="polite" style="margin-bottom:14px"></div>
+
+          <!-- Dual Dark / Light Profile Editing Bar -->
+          <div id="admin-mode-bar" class="admin-mode-bar sleek-card">
+            <div class="admin-mode-pills">
+              <span class="admin-mode-label">Editing Profile:</span>
+              <button type="button" class="mode-pill active" data-edit-scheme="dark">Dark Mode</button>
+              <button type="button" class="mode-pill" data-edit-scheme="light">Light Mode</button>
+            </div>
+            <div class="admin-mode-actions">
+              <button type="button" id="admin-derive-mode-btn" class="page-btn" title="Auto-generate the opposite mode palette from the current mode's accent colors">Auto-Derive Opposite</button>
+              <label class="switch-inline" for="cfg-color-scheme">Default:
+                <select id="cfg-color-scheme" class="compact-select">
+                  <option value="dark">Dark</option>
+                  <option value="light">Light</option>
+                  <option value="system">System OS</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div class="admin-studio-shell">
+            <!-- 8-Section Sidebar Tab Navigation -->
+            <nav class="admin-sidebar sleek-card" role="tablist" aria-label="Admin studio sections">
+              <button type="button" class="admin-nav-btn" role="tab" aria-selected="true" data-admin-tab="themes">
+                <span class="material-symbols-outlined" aria-hidden="true">palette</span>
+                <span>Themes &amp; Palettes</span>
+              </button>
+              <button type="button" class="admin-nav-btn" role="tab" aria-selected="false" data-admin-tab="typography">
+                <span class="material-symbols-outlined" aria-hidden="true">text_fields</span>
+                <span>Typography &amp; Fonts</span>
+              </button>
+              <button type="button" class="admin-nav-btn" role="tab" aria-selected="false" data-admin-tab="buttons">
+                <span class="material-symbols-outlined" aria-hidden="true">smart_button</span>
+                <span>Buttons &amp; Controls</span>
+              </button>
+              <button type="button" class="admin-nav-btn" role="tab" aria-selected="false" data-admin-tab="layout">
+                <span class="material-symbols-outlined" aria-hidden="true">dashboard_customize</span>
+                <span>Layout &amp; Surfaces</span>
+              </button>
+              <button type="button" class="admin-nav-btn" role="tab" aria-selected="false" data-admin-tab="glow">
+                <span class="material-symbols-outlined" aria-hidden="true">flare</span>
+                <span>Glow &amp; Motion</span>
+              </button>
+              <button type="button" class="admin-nav-btn" role="tab" aria-selected="false" data-admin-tab="background">
+                <span class="material-symbols-outlined" aria-hidden="true">auto_awesome</span>
+                <span>Background &amp; Shader</span>
+              </button>
+              <button type="button" class="admin-nav-btn" role="tab" aria-selected="false" data-admin-tab="branding">
+                <span class="material-symbols-outlined" aria-hidden="true">image</span>
+                <span>Logos &amp; Branding</span>
+              </button>
+              <button type="button" class="admin-nav-btn" role="tab" aria-selected="false" data-admin-tab="security">
+                <span class="material-symbols-outlined" aria-hidden="true">security</span>
+                <span>Security &amp; Server</span>
+              </button>
+            </nav>
+
+            <!-- Center Editor Column -->
+            <div class="admin-editor-col">
+              <!-- Tab 1: Themes & Dual-Mode Palettes -->
+              <div id="admin-tab-themes" class="admin-tab-pane active" role="tabpanel">
+                <div class="sleek-card admin-section">
+                  <div class="section-head-inline">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">style</span> Curated Themes (14 Dual-Mode)</h3>
+                    <label class="switch-inline"><input type="checkbox" id="cfg-keep-bg-on-preset" checked /> Keep current BG/shader</label>
+                  </div>
+                  <div class="preset-grid" id="admin-preset-grid"></div>
+                </div>
+
+                <div class="sleek-card admin-section">
+                  <div class="section-head-inline">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-purp)" aria-hidden="true">color_lens</span> Dual-Mode Palette Picker (14)</h3>
+                    <div class="mood-chips" id="palette-mood-filters">
+                      <button type="button" class="mood-chip active" data-mood="all">All</button>
+                      <button type="button" class="mood-chip" data-mood="dark">Dark</button>
+                      <button type="button" class="mood-chip" data-mood="light">Light</button>
+                      <button type="button" class="mood-chip" data-mood="vibrant">Vibrant</button>
+                      <button type="button" class="mood-chip" data-mood="tactical">Tactical</button>
+                    </div>
+                  </div>
+                  <p class="admin-section-desc">Each card shows its paired Dark (top) and Light (bottom) profiles — applying sets both modes cleanly.</p>
+                  <div class="palette-grid" id="admin-palette-grid"></div>
+                </div>
+
+                <div class="sleek-card admin-section">
+                  <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--gold)" aria-hidden="true">auto_fix_high</span> Dual Seed-Color Generator</h3>
+                  <p class="admin-section-desc">Pick one seed color to auto-generate matching Dark &amp; Light mode palettes with WCAG-safe button text.</p>
+                  <div class="seed-gen-row">
+                    <label class="color-swatch-wrap" for="seed-color-input" title="Pick seed color">
+                      <input type="color" id="seed-color-input" class="color-picker-native" value="#38bdf8" />
+                    </label>
+                    <input type="text" id="seed-hex-input" class="color-hex-input" value="#38bdf8" maxlength="7" aria-label="Seed hex color" />
+                    <select id="seed-harmony-select" class="admin-select" style="width:auto">
+                      <option value="analogous">Analogous</option>
+                      <option value="complementary">Complementary</option>
+                      <option value="triadic">Triadic</option>
+                      <option value="mono">Monochromatic</option>
+                    </select>
+                    <button type="button" id="seed-generate-btn" class="btn-hero btn-hero-primary admin-btn-sm">Generate Both Modes</button>
+                  </div>
+                </div>
+
+                <div class="sleek-card admin-section">
+                  <div class="section-head-inline">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--green)" aria-hidden="true">bookmark</span> Saved Dual-Mode Palettes</h3>
+                    <div style="display:flex;gap:8px;align-items:center">
+                      <input type="text" id="save-palette-name" class="compact-input" placeholder="Palette name…" maxlength="40" style="width:150px" />
+                      <button type="button" id="save-palette-btn" class="page-btn">Save Both Modes</button>
+                    </div>
+                  </div>
+                  <div id="admin-saved-palettes" class="saved-palettes-list"></div>
+                </div>
+
+                <div class="color-controls-col" id="admin-color-groups"></div>
+              </div>
+
+              <!-- Tab 2: Typography & Live Font Preview Browser -->
+              <div id="admin-tab-typography" class="admin-tab-pane" role="tabpanel">
+                <div class="sleek-card admin-section">
+                  <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">auto_awesome</span> 1-Click Font Pairings</h3>
+                  <div id="admin-font-pairings" class="font-pairing-row"></div>
+                </div>
+
+                <div class="sleek-card admin-section">
+                  <div class="section-head-inline">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-purp)" aria-hidden="true">font_download</span> Visual Font Browser (36 + 10 Mono)</h3>
+                    <div class="font-slot-tabs" id="font-slot-tabs">
+                      <button type="button" class="mood-chip active" data-font-slot="heading">Heading</button>
+                      <button type="button" class="mood-chip" data-font-slot="body">Body</button>
+                      <button type="button" class="mood-chip" data-font-slot="mono">Mono</button>
+                    </div>
+                  </div>
+                  <div class="font-slot-bar">
+                    <div class="mood-chips" id="font-cat-filters">
+                      <button type="button" class="mood-chip active" data-font-cat="all">All</button>
+                      <button type="button" class="mood-chip" data-font-cat="sans">Sans</button>
+                      <button type="button" class="mood-chip" data-font-cat="tech">Tech</button>
+                      <button type="button" class="mood-chip" data-font-cat="display">Display</button>
+                      <button type="button" class="mood-chip" data-font-cat="serif">Serif</button>
+                    </div>
+                    <input type="search" id="font-search-input" class="compact-input" placeholder="Search fonts…" style="width:150px" />
+                  </div>
+                  <div class="admin-field">
+                    <label for="font-specimen-input">Custom Preview Text</label>
+                    <input type="text" id="font-specimen-input" class="admin-input" value="HvN Elo 1,642.5" maxlength="48" />
+                  </div>
+                  <div id="admin-font-browser" class="font-browser-grid"></div>
+                </div>
+
+                <div class="admin-grid">
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">tune</span> Type Scale &amp; Spacing</h3>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Global Font Scale</span><strong id="val-font-scale">100%</strong></div>
+                      <input type="range" id="cfg-font-scale" min="0.85" max="1.25" step="0.01" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Heading Weight</span><strong id="val-heading-weight">700</strong></div>
+                      <input type="range" id="cfg-heading-weight" min="500" max="800" step="100" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Heading Tracking</span><strong id="val-heading-tracking">-0.01em</strong></div>
+                      <input type="range" id="cfg-heading-tracking" min="-0.04" max="0.14" step="0.005" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Body Line Height</span><strong id="val-line-height">1.55</strong></div>
+                      <input type="range" id="cfg-line-height" min="1.3" max="1.85" step="0.05" />
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-heading-transform">Heading Case</label>
+                      <select id="cfg-heading-transform" class="admin-select">
+                        <option value="none">Normal</option>
+                        <option value="uppercase">UPPERCASE</option>
+                        <option value="capitalize">Capitalize</option>
+                      </select>
+                    </div>
+                    <label class="switch-row">
+                      <span>Monospace Leaderboard Numbers</span>
+                      <input type="checkbox" id="cfg-mono-ratings" />
+                    </label>
+                  </div>
+
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--gold)" aria-hidden="true">preview</span> Active Pairing Specimen</h3>
+                    <div class="font-specimen">
+                      <div class="font-specimen-heading" id="specimen-heading-text">HvN Elo Leaderboard</div>
+                      <div class="font-specimen-body" id="specimen-body-text">The quick brown fox climbed 42 rating points across 8 Humans vs Nations matches.</div>
+                      <div class="font-specimen-mono" id="specimen-mono-text">1,542.8 (+18.4) · hvn-teammate-v1</div>
+                    </div>
+                    <div class="panel-meta" id="active-font-summary">Heading: Outfit · Body: Inter · Mono: UI Monospace</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 3: Button Palettes, Shapes & Controls -->
+              <div id="admin-tab-buttons" class="admin-tab-pane" role="tabpanel">
+                <div class="sleek-card admin-section">
+                  <div class="section-head-inline">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--gold)" aria-hidden="true">colorize</span> Button Palettes (13 Dual-Mode)</h3>
+                    <label class="switch-inline"><input type="checkbox" id="cfg-btn-pal-both-modes" checked /> Apply to both Dark &amp; Light</label>
+                  </div>
+                  <div id="admin-button-palettes" class="btn-palette-grid"></div>
+                </div>
+
+                <div class="sleek-card admin-section">
+                  <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">crop_square</span> Button Shape (10)</h3>
+                  <div id="admin-button-shapes" class="style-picker-grid"></div>
+                </div>
+
+                <div class="sleek-card admin-section">
+                  <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-purp)" aria-hidden="true">layers</span> Button Surface Style (7)</h3>
+                  <div id="admin-button-variants" class="style-picker-grid"></div>
+                </div>
+
+                <div class="sleek-card admin-section">
+                  <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--green)" aria-hidden="true">tune</span> Button Sizing, Motion &amp; Gradient</h3>
+                  <div class="admin-grid">
+                    <div class="admin-field">
+                      <label for="cfg-button-size">Button Size</label>
+                      <select id="cfg-button-size" class="admin-select">
+                        <option value="compact">Compact</option>
+                        <option value="normal">Normal</option>
+                        <option value="large">Large</option>
+                      </select>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-button-hover">Hover Motion</label>
+                      <select id="cfg-button-hover" class="admin-select">
+                        <option value="lift">Lift Up</option>
+                        <option value="scale">Scale Pop</option>
+                        <option value="glow">Glow Pulse</option>
+                        <option value="shine">Metallic Shine</option>
+                        <option value="press">Tactile Press</option>
+                        <option value="none">None</option>
+                      </select>
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Gradient Angle</span><strong id="val-btn-angle">135°</strong></div>
+                      <input type="range" id="cfg-btn-angle" min="0" max="360" step="5" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Button Border Width</span><strong id="val-btn-border-w">1px</strong></div>
+                      <input type="range" id="cfg-btn-border-w" min="0" max="3" step="1" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Button Font Weight</span><strong id="val-btn-weight">600</strong></div>
+                      <input type="range" id="cfg-btn-weight" min="500" max="800" step="100" />
+                    </div>
+                    <label class="switch-row">
+                      <span>Uppercase Button Labels</span>
+                      <input type="checkbox" id="cfg-btn-uppercase" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 4: Layout, Surfaces & Tables -->
+              <div id="admin-tab-layout" class="admin-tab-pane" role="tabpanel">
+                <div class="admin-grid">
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">dashboard</span> Shell &amp; Navigation</h3>
+                    <div class="admin-field">
+                      <label for="cfg-card-style">Card Surface Style</label>
+                      <select id="cfg-card-style" class="admin-select">
+                        <option value="glass">Glass</option>
+                        <option value="flat">Flat</option>
+                        <option value="elevated">Elevated Shadow</option>
+                        <option value="outlined">Outlined Wireframe</option>
+                        <option value="tinted">Accent Tinted</option>
+                        <option value="brutalist">Neo-Brutalist</option>
+                      </select>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-header-style">Header Style</label>
+                      <select id="cfg-header-style" class="admin-select">
+                        <option value="sticky">Sticky Bar</option>
+                        <option value="floating">Floating Dock</option>
+                        <option value="static">Static Top</option>
+                      </select>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-nav-style">Navigation Link Style</label>
+                      <select id="cfg-nav-style" class="admin-select">
+                        <option value="pills">Pills</option>
+                        <option value="underline">Underline</option>
+                        <option value="boxed">Boxed</option>
+                        <option value="minimal">Minimal</option>
+                      </select>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-hero-layout">Hero Layout</label>
+                      <select id="cfg-hero-layout" class="admin-select">
+                        <option value="split">Split (Text + Emblem)</option>
+                        <option value="centered">Centered</option>
+                        <option value="compact">Compact</option>
+                      </select>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-hero-title-style">Hero Title Treatment</label>
+                      <select id="cfg-hero-title-style" class="admin-select">
+                        <option value="gradient">Subtle Text Gradient</option>
+                        <option value="solid">Solid Color</option>
+                        <option value="accent-gradient">Accent Gradient</option>
+                        <option value="glow">Soft Glow</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-purp)" aria-hidden="true">rounded_corner</span> Geometry &amp; Glass</h3>
+                    <div class="admin-field">
+                      <label for="cfg-density">Layout Density</label>
+                      <select id="cfg-density" class="admin-select">
+                        <option value="compact">Compact</option>
+                        <option value="comfortable">Comfortable</option>
+                        <option value="spacious">Spacious</option>
+                      </select>
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Max Width (0 = Full)</span><strong id="val-max-width">1400px</strong></div>
+                      <input type="range" id="cfg-max-width" min="1120" max="1680" step="20" />
+                    </div>
+                    <label class="switch-row">
+                      <span>Full-Width Content</span>
+                      <input type="checkbox" id="cfg-full-width" />
+                    </label>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Card Radius</span><strong id="val-radius">16px</strong></div>
+                      <input type="range" id="cfg-radius" min="0" max="28" step="1" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Control Radius</span><strong id="val-radius-sm">8px</strong></div>
+                      <input type="range" id="cfg-radius-sm" min="0" max="16" step="1" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Border Width</span><strong id="val-border-width">1px</strong></div>
+                      <input type="range" id="cfg-border-width" min="0" max="3" step="1" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Card Opacity</span><strong id="val-card-opacity">100%</strong></div>
+                      <input type="range" id="cfg-card-opacity" min="0.45" max="1" step="0.01" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Backdrop Blur</span><strong id="val-card-blur">0px</strong></div>
+                      <input type="range" id="cfg-card-blur" min="0" max="24" step="1" />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="admin-grid">
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--green)" aria-hidden="true">table_rows</span> Leaderboard Tables</h3>
+                    <label class="switch-row"><span>Striped Alternating Rows</span><input type="checkbox" id="cfg-table-striped" /></label>
+                    <label class="switch-row"><span>Show Column Dividers</span><input type="checkbox" id="cfg-table-dividers" /></label>
+                    <label class="switch-row"><span>Accent Bar on Row Hover</span><input type="checkbox" id="cfg-table-hover-bar" /></label>
+                  </div>
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--gold)" aria-hidden="true">visibility</span> Overview Modules</h3>
+                    <label class="switch-row"><span>Show Hero Emblem</span><input type="checkbox" id="cfg-show-emblem" /></label>
+                    <label class="switch-row"><span>Show Live Stats Strip</span><input type="checkbox" id="cfg-show-stats-strip" /></label>
+                    <label class="switch-row"><span>Show 4 Navigation Cards</span><input type="checkbox" id="cfg-show-feature-cards" /></label>
+                    <label class="switch-row"><span>Show Community Pulse Strip</span><input type="checkbox" id="cfg-show-insights-strip" /></label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 5: Glow & Motion Management -->
+              <div id="admin-tab-glow" class="admin-tab-pane" role="tabpanel">
+                <div class="sleek-card admin-section">
+                  <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">flare</span> Glow Presets</h3>
+                  <div class="glow-preset-row" id="admin-glow-presets">
+                    <button type="button" class="page-btn" data-glow-preset="none">None (Flat)</button>
+                    <button type="button" class="page-btn" data-glow-preset="subtle">Subtle</button>
+                    <button type="button" class="page-btn" data-glow-preset="glass">Liquid Glass</button>
+                    <button type="button" class="page-btn" data-glow-preset="neon">Neon Bloom</button>
+                    <button type="button" class="page-btn" data-glow-preset="radiant">Radiant</button>
+                  </div>
+                </div>
+
+                <div class="admin-grid">
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-purp)" aria-hidden="true">tune</span> Global Glow Controls</h3>
+                    <label class="switch-row">
+                      <span><strong>Enable Glow Effects</strong></span>
+                      <input type="checkbox" id="cfg-glow-enabled" />
+                    </label>
+                    <div class="admin-field">
+                      <label for="cfg-glow-color-mode">Glow Color Source</label>
+                      <select id="cfg-glow-color-mode" class="admin-select">
+                        <option value="dual">Dual Accent (Primary + Secondary)</option>
+                        <option value="accent">Primary Accent Only</option>
+                        <option value="custom">Custom Glow Color</option>
+                      </select>
+                    </div>
+                    <div class="color-item" id="glow-custom-color-row">
+                      <div class="color-item-info">
+                        <label for="cfg-glow-custom-color" class="color-item-name">Custom Glow Tint</label>
+                        <span class="color-item-hint">Used when color source is Custom</span>
+                      </div>
+                      <div class="color-control">
+                        <label class="color-swatch-wrap" for="cfg-glow-custom-color">
+                          <input type="color" id="cfg-glow-custom-color" class="color-picker-native" />
+                        </label>
+                        <input type="text" id="cfg-glow-custom-hex" class="color-hex-input" maxlength="7" aria-label="Custom glow hex" />
+                      </div>
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Master Intensity</span><strong id="val-glow-intensity">100%</strong></div>
+                      <input type="range" id="cfg-glow-intensity" min="0" max="2" step="0.05" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Glow Spread</span><strong id="val-glow-spread">24px</strong></div>
+                      <input type="range" id="cfg-glow-spread" min="0" max="64" step="1" />
+                    </div>
+                  </div>
+
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--gold)" aria-hidden="true">wb_twilight</span> Per-Surface Glow &amp; Motion</h3>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Hero Emblem Glow</span><strong id="val-glow-hero">100%</strong></div>
+                      <input type="range" id="cfg-glow-hero" min="0" max="2" step="0.05" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Card Hover Glow</span><strong id="val-glow-card">35%</strong></div>
+                      <input type="range" id="cfg-glow-card" min="0" max="2" step="0.05" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Button Hover Glow</span><strong id="val-glow-btn">45%</strong></div>
+                      <input type="range" id="cfg-glow-btn" min="0" max="2" step="0.05" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Active Nav Glow</span><strong id="val-glow-nav">30%</strong></div>
+                      <input type="range" id="cfg-glow-nav" min="0" max="2" step="0.05" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Card Elevation Shadow</span><strong id="val-shadow-intensity">45%</strong></div>
+                      <input type="range" id="cfg-shadow-intensity" min="0" max="1.5" step="0.05" />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="sleek-card admin-section">
+                  <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--green)" aria-hidden="true">animation</span> Motion &amp; Animation</h3>
+                  <div class="admin-grid">
+                    <div class="admin-field">
+                      <label for="cfg-motion-level">Motion Level</label>
+                      <select id="cfg-motion-level" class="admin-select">
+                        <option value="full">Full Animations</option>
+                        <option value="reduced">Reduced</option>
+                        <option value="none">None (Static)</option>
+                      </select>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-emblem-anim">Hero Emblem Animation</label>
+                      <select id="cfg-emblem-anim" class="admin-select">
+                        <option value="float">Float</option>
+                        <option value="pulse">Pulse</option>
+                        <option value="spin-slow">Slow Orbit</option>
+                        <option value="none">Static</option>
+                      </select>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-card-lift">Card Hover Lift</label>
+                      <select id="cfg-card-lift" class="admin-select">
+                        <option value="lift">Lift Up</option>
+                        <option value="subtle">Subtle</option>
+                        <option value="pop">Pop Scale</option>
+                        <option value="none">None</option>
+                      </select>
+                    </div>
+                    <label class="switch-row">
+                      <span>Animate Table Row Entrance</span>
+                      <input type="checkbox" id="cfg-row-anim" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 6: Background & Shader -->
+              <div id="admin-tab-background" class="admin-tab-pane" role="tabpanel">
+                <div class="admin-grid">
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">blur_on</span> Background Mode &amp; Palette</h3>
+                    <div class="admin-field">
+                      <label for="cfg-bg-mode">Background Mode</label>
+                      <select id="cfg-bg-mode" class="admin-select">
+                        <option value="shader">Animated WebGL Shader</option>
+                        <option value="gradient">CSS Ambient Gradient</option>
+                        <option value="grid">Tactical Grid</option>
+                        <option value="solid">Solid Color</option>
+                      </select>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-shader-pal-mode">Shader Color Source</label>
+                      <select id="cfg-shader-pal-mode" class="admin-select">
+                        <option value="tod">24h Time-of-Day Cycle</option>
+                        <option value="theme">Match Active Theme Accents</option>
+                        <option value="custom">Custom 3-Color (per Dark/Light)</option>
+                      </select>
+                    </div>
+                    <div id="shader-custom-colors-row" class="color-list">
+                      <div class="color-item">
+                        <span class="color-item-name">Shader Base</span>
+                        <input type="color" id="cfg-shader-base" class="color-picker-native" />
+                      </div>
+                      <div class="color-item">
+                        <span class="color-item-name">Shader Accent A</span>
+                        <input type="color" id="cfg-shader-a" class="color-picker-native" />
+                      </div>
+                      <div class="color-item">
+                        <span class="color-item-name">Shader Accent B</span>
+                        <input type="color" id="cfg-shader-b" class="color-picker-native" />
+                      </div>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-tod-mode">Time-of-Day Schedule</label>
+                      <select id="cfg-tod-mode" class="admin-select">
+                        <option value="auto">Auto (Visitor Local Time)</option>
+                        <option value="fixed">Fixed Hour</option>
+                      </select>
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Pinned Shader Hour</span><strong id="val-fixed-hour">0:00 (Dark Blue)</strong></div>
+                      <input type="range" id="cfg-fixed-hour" min="0" max="23.9" step="0.25" />
+                    </div>
+                    <label class="switch-row">
+                      <span>Enable Random Geminify Easter Egg</span>
+                      <input type="checkbox" id="cfg-geminify" />
+                    </label>
+                    <button type="button" id="admin-test-geminify-btn" class="btn-hero btn-hero-secondary admin-btn-sm">Test Geminify Animation</button>
+                  </div>
+
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-purp)" aria-hidden="true">tune</span> Shader &amp; Gradient Tuning</h3>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Swirl Strength</span><strong id="val-swirl">1.00</strong></div>
+                      <input type="range" id="cfg-swirl" min="0" max="1.5" step="0.05" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Brightness</span><strong id="val-brightness">100%</strong></div>
+                      <input type="range" id="cfg-brightness" min="0.5" max="1.5" step="0.05" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>CSS Gradient Angle</span><strong id="val-bg-angle">135°</strong></div>
+                      <input type="range" id="cfg-bg-angle" min="0" max="360" step="5" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Animation Speed</span><strong id="val-time-scale">1.00×</strong></div>
+                      <input type="range" id="cfg-time-scale" min="0" max="4" step="0.05" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Pixelation Size</span><strong id="val-pixel-size">4.0px</strong></div>
+                      <input type="range" id="cfg-pixel-size" min="1" max="12" step="0.5" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>CRT Scanlines</span><strong id="val-scanlines">0.04</strong></div>
+                      <input type="range" id="cfg-scanlines" min="0" max="0.2" step="0.01" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Edge Vignette</span><strong id="val-vignette">0.85</strong></div>
+                      <input type="range" id="cfg-vignette" min="0" max="1.5" step="0.05" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 5: Logos & Branding -->
+              <div id="admin-tab-branding" class="admin-tab-pane" role="tabpanel">
+                <div class="sleek-card admin-section">
+                  <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">upload_file</span> Secure Logo, Emblem &amp; Favicon Uploads</h3>
+                  <p class="admin-section-desc">Accepts PNG, JPEG, WebP (animated supported for Logo &amp; Hero Emblem), or GIF (max 2048×2048). Metadata and trailing payloads are stripped server-side. Static images are resized and re-encoded to PNG. SVG is blocked for XSS safety.</p>
+                  <div class="asset-upload-grid">
+                    <div class="asset-slot-card" data-slot="header-logo">
+                      <div class="asset-slot-title">Header Logo</div>
+                      <div class="asset-preview-box checkerboard" id="preview-slot-header-logo">
+                        <span class="panel-meta">Default Shield</span>
+                      </div>
+                      <div class="asset-meta" id="meta-slot-header-logo">PNG/WebP (animated WebP supported)</div>
+                      <div class="asset-actions">
+                        <input type="file" id="file-slot-header-logo" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
+                        <button type="button" class="page-btn" data-upload-slot="header-logo">Upload</button>
+                        <button type="button" class="page-btn" data-delete-slot="header-logo">Restore Default</button>
+                      </div>
+                    </div>
+
+                    <div class="asset-slot-card" data-slot="hero-emblem">
+                      <div class="asset-slot-title">Hero Emblem</div>
+                      <div class="asset-preview-box checkerboard" id="preview-slot-hero-emblem">
+                        <span class="panel-meta">Default Emblem</span>
+                      </div>
+                      <div class="asset-meta" id="meta-slot-hero-emblem">Max 512×512 PNG (or animated WebP)</div>
+                      <div class="asset-actions">
+                        <input type="file" id="file-slot-hero-emblem" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
+                        <button type="button" class="page-btn" data-upload-slot="hero-emblem">Upload</button>
+                        <button type="button" class="page-btn" data-delete-slot="hero-emblem">Restore Default</button>
+                      </div>
+                    </div>
+
+                    <div class="asset-slot-card" data-slot="favicon">
+                      <div class="asset-slot-title">Site Favicon</div>
+                      <div class="asset-preview-box checkerboard" id="preview-slot-favicon">
+                        <span class="panel-meta">None</span>
+                      </div>
+                      <div class="asset-meta" id="meta-slot-favicon">Auto-fit to 64×64 square PNG</div>
+                      <div class="asset-actions">
+                        <input type="file" id="file-slot-favicon" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
+                        <button type="button" class="page-btn" data-upload-slot="favicon">Upload</button>
+                        <button type="button" class="page-btn" data-delete-slot="favicon">Restore Default</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="admin-grid" style="margin-top:6px">
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Header Logo Height</span><strong id="val-logo-height">24px</strong></div>
+                      <input type="range" id="cfg-logo-height" min="20" max="40" step="1" />
+                    </div>
+                    <div class="slider-row">
+                      <div class="slider-row-head"><span>Hero Emblem Size</span><strong id="val-emblem-size">240px</strong></div>
+                      <input type="range" id="cfg-emblem-size" min="140" max="300" step="4" />
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-logo-shape">Logo Frame Shape</label>
+                      <select id="cfg-logo-shape" class="admin-select">
+                        <option value="original">Original (no crop)</option>
+                        <option value="rounded">Rounded Square</option>
+                        <option value="circle">Circle</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="admin-grid">
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">badge</span> Copy &amp; Options</h3>
+                    <p class="admin-section-desc">Mandatory "Unofficial community project — not affiliated with OpenFront" notices remain locked.</p>
+                    <div class="admin-field">
+                      <label for="cfg-hero-subtitle">Hero Subtitle</label>
+                      <textarea id="cfg-hero-subtitle" class="admin-textarea" maxlength="240"></textarea>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-footer-note">Footer Status Prefix</label>
+                      <input type="text" id="cfg-footer-note" class="admin-input" maxlength="140" />
+                    </div>
+                    <label class="switch-row">
+                      <span>Show Canary Badge in Header</span>
+                      <input type="checkbox" id="cfg-canary-badge" />
+                    </label>
+                    <label class="switch-row">
+                      <span>Allow Visitors to Switch Curated Themes</span>
+                      <input type="checkbox" id="cfg-allow-visitor-themes" />
+                    </label>
+                  </div>
+
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--gold)" aria-hidden="true">campaign</span> Announcement Banner</h3>
+                    <label class="switch-row">
+                      <span>Show Top Announcement Banner</span>
+                      <input type="checkbox" id="cfg-ann-enabled" />
+                    </label>
+                    <div class="admin-field">
+                      <label for="cfg-ann-tone">Banner Tone</label>
+                      <select id="cfg-ann-tone" class="admin-select">
+                        <option value="info">Info (Accent)</option>
+                        <option value="success">Success (Green)</option>
+                        <option value="warning">Warning (Gold)</option>
+                        <option value="danger">Alert (Red)</option>
+                      </select>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-ann-text">Banner Text</label>
+                      <textarea id="cfg-ann-text" class="admin-textarea" maxlength="200" placeholder="e.g. Canary testing build — experimenting with new themes!"></textarea>
+                    </div>
+                    <div class="admin-field">
+                      <label for="cfg-ann-link">Optional Link (<code>/path</code> or <code>https://...</code>)</label>
+                      <input type="text" id="cfg-ann-link" class="admin-input" maxlength="200" placeholder="/clans or https://..." />
+                    </div>
+                    <label class="switch-row">
+                      <span>Allow Visitors to Dismiss Banner</span>
+                      <input type="checkbox" id="cfg-ann-dismissible" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 6: Security, Audit Log & Server -->
+              <div id="admin-tab-security" class="admin-tab-pane" role="tabpanel">
+                <div class="admin-grid">
+                  <div class="sleek-card admin-section">
+                    <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--green)" aria-hidden="true">shield</span> Session Security</h3>
+                    <p class="admin-section-desc">Admin sessions use opaque CSPRNG tokens (SHA-256 hashed server-side), <code>SameSite=Strict</code> <code>HttpOnly</code> cookies, per-session CSRF tokens, Fetch-Metadata checks, and global + per-IP brute-force throttling.</p>
+                    <div class="diag-grid" style="grid-template-columns:1fr 1fr">
+                      <div class="diag-stat">
+                        <div class="diag-stat-label">Active Sessions</div>
+                        <div class="diag-stat-value" id="sec-active-sessions">—</div>
+                      </div>
+                      <div class="diag-stat">
+                        <div class="diag-stat-label">Retry Queue</div>
+                        <div class="diag-stat-value" id="sec-retry-queue">—</div>
+                      </div>
+                    </div>
+                    <button type="button" id="admin-revoke-sessions-btn" class="btn-hero btn-hero-secondary admin-btn-sm">Revoke All Other Sessions</button>
+                  </div>
+
+                  <div class="sleek-card admin-section">
+                    <h3>
+                      <span class="material-symbols-outlined" style="font-size:18px;color:var(--accent-blue)" aria-hidden="true">monitoring</span>
+                      Server &amp; Elo Diagnostics
+                      <button type="button" id="admin-refresh-diag-btn" class="page-btn" style="margin-left:auto">Refresh</button>
+                    </h3>
+                    <div id="admin-diag-grid" class="diag-grid">
+                      <div class="diag-stat"><div class="diag-stat-label">Status</div><div class="diag-stat-value">—</div></div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="sleek-card admin-section">
+                  <h3><span class="material-symbols-outlined" style="font-size:18px;color:var(--gold)" aria-hidden="true">receipt_long</span> Recent Admin Audit Log</h3>
+                  <div class="modal-mini-table-wrap">
+                    <table class="modal-mini-table">
+                      <thead>
+                        <tr>
+                          <th class="th-left">Time</th>
+                          <th class="th-left">Actor</th>
+                          <th class="th-left">Action</th>
+                          <th class="th-left">Detail</th>
+                          <th class="th-right">Client</th>
+                        </tr>
+                      </thead>
+                      <tbody id="admin-audit-tbody">
+                        <tr><td colspan="5" class="td-center" style="color:var(--text-muted)">No audit entries yet.</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Persistent Sticky Live Preview Column -->
+            <aside class="live-preview-col" aria-label="Live theme preview">
+              <div class="sleek-card live-preview-stage">
+                <div class="preview-stage-head">
+                  <strong><span class="material-symbols-outlined" style="font-size:17px;color:var(--accent-blue);vertical-align:-3px" aria-hidden="true">visibility</span> Live Preview</strong>
+                  <button type="button" id="preview-scheme-toggle-btn" class="page-btn preview-scheme-toggle" title="Toggle Dark/Light preview">Dark</button>
+                </div>
+
+                <div class="preview-mini-nav">
+                  <span class="preview-mini-brand">HvN Elo</span>
+                  <span class="preview-nav-pill active">Players</span>
+                  <span class="preview-nav-pill">Clans</span>
+                  <span class="preview-nav-pill">Nations</span>
+                </div>
+
+                <div class="preview-hero-box">
+                  <div class="preview-hero-title">Clan Standings</div>
+                  <div class="preview-hero-sub">Secondary labels and descriptions on cards.</div>
+                  <div class="preview-hero-hint">Subtle hint text and captions.</div>
+                  <div class="preview-btn-row">
+                    <button type="button" class="btn-hero btn-hero-primary admin-btn-sm">Primary</button>
+                    <button type="button" class="btn-hero btn-hero-secondary admin-btn-sm">Secondary</button>
+                    <button type="button" class="page-btn">Page 1</button>
+                  </div>
+                </div>
+
+                <div class="preview-table-box">
+                  <div class="preview-table-head">
+                    <span>Player</span>
+                    <span>Tier</span>
+                    <span style="text-align:right">Rating</span>
+                  </div>
+                  <div class="preview-table-row">
+                    <span><span class="preview-star">★</span> Galway <span class="clan-tag-link" style="margin-left:4px">JK</span></span>
+                    <span><span class="badge badge-tier-s">S</span></span>
+                    <span class="preview-num">1,642.5 <span class="val-pos">+18.4</span></span>
+                  </div>
+                  <div class="preview-table-row is-hover-demo">
+                    <span>Prussia <span class="preview-row-tag">(hover)</span></span>
+                    <span><span class="badge badge-tier-a">A</span></span>
+                    <span class="preview-num">1,518.0 <span class="val-neg">-9.2</span></span>
+                  </div>
+                </div>
+
+                <div class="preview-status-row">
+                  <div class="status-bar info" style="margin:0;padding:8px 10px;font-size:12px">Notice / highlight bar</div>
+                  <div class="status-bar error" style="margin:0;padding:8px 10px;font-size:12px">Alert / error bar</div>
+                </div>
+
+                <div class="preview-contrast-wrap">
+                  <div class="preview-contrast-title">Readability Check (WCAG AA)</div>
+                  <div id="admin-contrast-grid" class="contrast-grid-compact"></div>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </section>
+
       <!-- 404 Not Found Panel -->
       <section id="panel-not-found" class="tab-panel">
         <div class="not-found-card sleek-card">
@@ -421,8 +1355,8 @@
           <h2>Page Not Found</h2>
           <p>The route <code id="not-found-path"></code> does not exist in HvN Elo.</p>
           <div class="hero-buttons" style="justify-content:center;margin-top:8px;">
-            <button class="btn-hero btn-hero-primary" data-route="/">Back to Home</button>
-            <button class="btn-hero btn-hero-secondary" data-route="/players">Player Rankings</button>
+            <button type="button" class="btn-hero btn-hero-primary" data-route="/">Back to Home</button>
+            <button type="button" class="btn-hero btn-hero-secondary" data-route="/players">Player Rankings</button>
           </div>
         </div>
       </section>
@@ -436,13 +1370,15 @@
           <span class="footer-sep">·</span>
           <a href="/cookies" data-route="/cookies">Cookies &amp; Storage</a>
           <span class="footer-sep">·</span>
+          <a href="/admin" data-route="/admin">Admin</a>
+          <span class="footer-sep">·</span>
           <span id="footer-sync-badge">Live API Sync · HvN Elo (hvn-teammate-v1)</span>
         </div>
       </div>
     </footer>
   </div>
 
-  <!-- Detail Modal -->
+  <!-- Detail Modal (Player, Clan, Nation, AI Map, Match Scoreboard, Compare) -->
   <dialog id="detail-modal" class="modal sleek-card" aria-labelledby="modal-title" closedby="any">
     <button type="button" id="modal-close" class="modal-close" aria-label="Close">✕</button>
     <h1 id="modal-title" class="modal-title">Details</h1>
@@ -456,9 +1392,19 @@
     </div>
   </dialog>
 
+  <!-- Floating Live Preview Bar (shown when browsing public routes with unsaved theme edits) -->
+  <div id="admin-preview-bar" class="admin-preview-bar hidden" role="status" aria-live="polite">
+    <span><strong>Previewing unsaved theme</strong></span>
+    <button type="button" class="page-btn" data-route="/admin">Back to Admin</button>
+    <button type="button" id="preview-bar-save" class="btn-hero btn-hero-primary admin-btn-sm" style="padding:5px 12px;font-size:12px">Save &amp; Publish</button>
+    <button type="button" id="preview-bar-discard" class="page-btn">Discard</button>
+  </div>
+
   <script src="/js/vendor/chart.umd.js"></script>
-  <script src="/js/ambient-shader.js"></script>
-  <script src="/js/geminify-bg.js"></script>
-  <script src="/js/ui.js"></script>
+  <script src="/js/ambient-shader.js?v=5.0"></script>
+  <script src="/js/geminify-bg.js?v=5.0"></script>
+  <script src="/js/theme-runtime.js?v=5.0"></script>
+  <script src="/js/ui.js?v=5.0"></script>
+  <script src="/js/admin.js?v=5.0"></script>
 </body>
 </html>

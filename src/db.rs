@@ -184,14 +184,18 @@ struct PendingHistoryRow {
 }
 
 /// Deterministically wipe derived ratings/tables and replay all stored `matches.raw_json`
-/// in strict chronological order `(started_at ASC, external_id ASC)`.
-///
-/// Streams raw match payloads in bounded chunks and batches derived table writes so
-/// replaying tens of thousands of stored matches completes quickly with low memory usage.
+/// in strict chronological order `(started_at ASC, external_id ASC)` using the active env config.
 pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx::Error> {
+    replay_all_matches_with_config(pool, elo::active_config()).await
+}
+
+/// Same as [`replay_all_matches`], using an explicit [`EloConfig`] (used by the local tuner).
+pub async fn replay_all_matches_with_config(
+    pool: &SqlitePool,
+    cfg: &elo::EloConfig,
+) -> Result<ReplaySummary, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let cfg = elo::active_config();
-    let elo_version = elo::active_elo_version();
+    let elo_version = cfg.elo_version.as_str();
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let match_order = sqlx::query(
@@ -538,6 +542,710 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
         unrated_matches,
         players: players_by_ext.len(),
         nations: nation_members.len(),
+    })
+}
+
+/// Pre-parsed match loaded from SQLite in strict chronological order for read-only simulation.
+pub struct CachedMatch {
+    pub id: i64,
+    pub external_id: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub parsed: ParsedMatch,
+}
+
+/// Summary metadata for a match shown in the local tuner's Single-Match Lab picker.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchPickerItem {
+    pub external_id: String,
+    pub map: String,
+    pub difficulty: String,
+    pub duration_secs: i64,
+    pub num_players: i64,
+    pub humans_won: bool,
+    pub ended_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TierCounts {
+    pub s: usize,
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimPlayerStanding {
+    pub rank: usize,
+    pub external_id: String,
+    pub handle: String,
+    pub clan_tag: Option<String>,
+    pub rating: f64,
+    pub wins: i64,
+    pub losses: i64,
+    pub games_played: i64,
+    pub streak: i64,
+    pub tier: String,
+    pub last_played_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimClanStanding {
+    pub rank: usize,
+    pub tag: String,
+    pub avg_rating: f64,
+    pub active_players: i64,
+    pub members: i64,
+    pub wins: i64,
+    pub losses: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaySimulation {
+    pub total_matches: usize,
+    pub rated_matches: usize,
+    pub unrated_matches: usize,
+    pub total_players: usize,
+    pub total_clans: usize,
+    pub ranked_clans_count: usize,
+    pub mean_rating: f64,
+    pub median_rating: f64,
+    pub min_rating: f64,
+    pub max_rating: f64,
+    pub std_dev: f64,
+    pub tiers: TierCounts,
+    pub players: Vec<SimPlayerStanding>,
+    pub ranked_clans: Vec<SimClanStanding>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerDiffRow {
+    pub external_id: String,
+    pub handle: String,
+    pub clan_tag: Option<String>,
+    pub baseline_rank: Option<usize>,
+    pub candidate_rank: Option<usize>,
+    pub rank_change: Option<i64>,
+    pub baseline_rating: Option<f64>,
+    pub candidate_rating: Option<f64>,
+    pub rating_diff: f64,
+    pub games_played: i64,
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClanDiffRow {
+    pub tag: String,
+    pub baseline_rank: Option<usize>,
+    pub candidate_rank: Option<usize>,
+    pub rank_change: Option<i64>,
+    pub baseline_avg: Option<f64>,
+    pub candidate_avg: Option<f64>,
+    pub rating_diff: f64,
+    pub baseline_active: i64,
+    pub candidate_active: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulationSummary {
+    pub total_matches: usize,
+    pub rated_matches: usize,
+    pub unrated_matches: usize,
+    pub total_players: usize,
+    pub ranked_clans_count: usize,
+    pub mean_rating: f64,
+    pub median_rating: f64,
+    pub min_rating: f64,
+    pub max_rating: f64,
+    pub std_dev: f64,
+    pub tiers: TierCounts,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulationDiff {
+    pub baseline: SimulationSummary,
+    pub candidate: SimulationSummary,
+    pub top_players: Vec<PlayerDiffRow>,
+    pub climbers: Vec<PlayerDiffRow>,
+    pub fallers: Vec<PlayerDiffRow>,
+    pub top_clans: Vec<ClanDiffRow>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleMatchPlayerDiff {
+    pub external_id: String,
+    pub handle: String,
+    pub clan_tag: Option<String>,
+    pub won: bool,
+    pub active: bool,
+    pub baseline_score: Option<f64>,
+    pub candidate_score: Option<f64>,
+    pub baseline_before: f64,
+    pub baseline_delta: f64,
+    pub baseline_after: f64,
+    pub candidate_before: f64,
+    pub candidate_delta: f64,
+    pub candidate_after: f64,
+    pub delta_diff: f64,
+    pub baseline_games: i64,
+    pub candidate_games: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleMatchComparison {
+    pub external_id: String,
+    pub map: String,
+    pub difficulty: String,
+    pub duration_secs: i64,
+    pub num_turns: i64,
+    pub is_modded_rules: bool,
+    pub humans_won: bool,
+    pub ended_at: String,
+    pub baseline_rated: bool,
+    pub candidate_rated: bool,
+    pub baseline_swing: String,
+    pub candidate_swing: String,
+    pub players: Vec<SingleMatchPlayerDiff>,
+    pub elapsed_ms: f64,
+}
+
+/// Load and parse all matches chronologically once (strictly read-only).
+pub async fn load_chronological_matches(
+    pool: &SqlitePool,
+) -> Result<Vec<CachedMatch>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, external_id, started_at, ended_at, openfront_numeric_id, raw_json
+         FROM matches
+         ORDER BY started_at ASC, external_id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id: i64 = row.get("id");
+        let external_id: String = row.get("external_id");
+        let started_at: String = row.get("started_at");
+        let ended_at: String = row.get("ended_at");
+        let numeric_id: Option<String> = row.get("openfront_numeric_id");
+        let raw_json: String = row.get("raw_json");
+        if let Ok(mut parsed) = openfront::parse_game_detail(&raw_json, None) {
+            parsed.openfront_numeric_id = numeric_id;
+            out.push(CachedMatch {
+                id,
+                external_id,
+                started_at,
+                ended_at,
+                parsed,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Build a read-only in-memory replay matching `replay_all_matches_with_config` deterministically.
+pub fn simulate_replay_in_memory(
+    matches: &[CachedMatch],
+    cfg: &elo::EloConfig,
+) -> ReplaySimulation {
+    struct SimPlayer {
+        handle: String,
+        clan_tag: Option<String>,
+        state: PlayerRatingState,
+        last_played_at: String,
+    }
+
+    let mut players_map: HashMap<String, SimPlayer> = HashMap::new();
+    let mut rated_matches = 0usize;
+    let mut unrated_matches = 0usize;
+    let mut latest_ended: Option<&str> = None;
+
+    for m in matches {
+        let elo_inputs: Vec<MatchParticipantInput> = m
+            .parsed
+            .participants
+            .iter()
+            .map(|p| {
+                let state = players_map
+                    .get(&p.external_id)
+                    .map(|sp| sp.state.clone())
+                    .unwrap_or_else(|| PlayerRatingState::with_config(&p.external_id, cfg));
+                MatchParticipantInput {
+                    state,
+                    won: p.won,
+                    stats: p.active_stats.clone(),
+                }
+            })
+            .collect();
+
+        let ctx = MatchContext {
+            duration_secs: m.parsed.duration_secs,
+            num_turns: m.parsed.num_turns,
+            is_modded_rules: m.parsed.is_modded_rules,
+        };
+        let eval = elo::evaluate_match_with_config(ctx, &elo_inputs, cfg);
+        if !eval.rated {
+            unrated_matches += 1;
+            continue;
+        }
+        rated_matches += 1;
+
+        if latest_ended.is_none_or(|cur| m.parsed.ended_at.as_str() > cur) {
+            latest_ended = Some(&m.parsed.ended_at);
+        }
+
+        for (p, upd) in m.parsed.participants.iter().zip(eval.updates.iter()) {
+            if !upd.rated {
+                continue;
+            }
+            let entry = players_map
+                .entry(p.external_id.clone())
+                .or_insert_with(|| SimPlayer {
+                    handle: p.handle.clone(),
+                    clan_tag: p.clan_tag.clone(),
+                    state: PlayerRatingState::with_config(&p.external_id, cfg),
+                    last_played_at: m.parsed.ended_at.clone(),
+                });
+            entry.handle = p.handle.clone();
+            if p.clan_tag.is_some() {
+                entry.clan_tag = p.clan_tag.clone();
+            }
+            entry.state.rating = upd.rating_after;
+            entry.state.rd = upd.rd_after;
+            entry.state.wins = upd.wins_after;
+            entry.state.losses = upd.losses_after;
+            entry.state.streak = upd.streak_after;
+            entry.state.games_played = upd.games_played_after;
+            entry.last_played_at = m.parsed.ended_at.clone();
+        }
+    }
+
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut ratings: Vec<f64> = Vec::with_capacity(players_map.len());
+    let mut tiers = TierCounts {
+        s: 0,
+        a: 0,
+        b: 0,
+        c: 0,
+    };
+
+    let cutoff = if cfg.clan_active_days > 0 {
+        let anchor = latest_ended
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        Some(
+            (anchor - chrono::Duration::days(cfg.clan_active_days))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
+    } else {
+        None
+    };
+
+    struct ClanAccum {
+        members: i64,
+        active_players: i64,
+        rating_sum: f64,
+        wins: i64,
+        losses: i64,
+    }
+    let mut clans_map: HashMap<String, ClanAccum> = HashMap::new();
+
+    let mut players: Vec<SimPlayerStanding> = players_map
+        .into_iter()
+        .map(|(ext_id, sp)| {
+            let r = sp.state.rating;
+            ratings.push(r);
+            let tier = elo::rating_tier(r);
+            match tier {
+                "S" => tiers.s += 1,
+                "A" => tiers.a += 1,
+                "B" => tiers.b += 1,
+                _ => tiers.c += 1,
+            }
+            if let Some(tag) = sp.clan_tag.as_deref() {
+                let c = clans_map.entry(tag.to_string()).or_insert(ClanAccum {
+                    members: 0,
+                    active_players: 0,
+                    rating_sum: 0.0,
+                    wins: 0,
+                    losses: 0,
+                });
+                c.members += 1;
+                let is_active = cutoff
+                    .as_deref()
+                    .is_none_or(|cut| sp.last_played_at.as_str() >= cut);
+                if is_active {
+                    c.active_players += 1;
+                    c.rating_sum += r;
+                    c.wins += sp.state.wins;
+                    c.losses += sp.state.losses;
+                }
+            }
+            SimPlayerStanding {
+                rank: 0,
+                external_id: ext_id,
+                handle: sp.handle,
+                clan_tag: sp.clan_tag,
+                rating: round2(r),
+                wins: sp.state.wins,
+                losses: sp.state.losses,
+                games_played: sp.state.games_played,
+                streak: sp.state.streak,
+                tier: tier.to_string(),
+                last_played_at: sp.last_played_at,
+            }
+        })
+        .collect();
+
+    players.sort_by(|a, b| {
+        b.rating
+            .total_cmp(&a.rating)
+            .then_with(|| b.wins.cmp(&a.wins))
+            .then_with(|| a.external_id.cmp(&b.external_id))
+    });
+    for (i, p) in players.iter_mut().enumerate() {
+        p.rank = i + 1;
+    }
+
+    let total_clans = clans_map.len();
+    let min_p = cfg.min_clan_players.max(1);
+    let mut ranked_clans: Vec<SimClanStanding> = clans_map
+        .into_iter()
+        .filter(|(_, c)| c.active_players >= min_p)
+        .map(|(tag, c)| SimClanStanding {
+            rank: 0,
+            tag,
+            avg_rating: round2(c.rating_sum / c.active_players as f64),
+            active_players: c.active_players,
+            members: c.members,
+            wins: c.wins,
+            losses: c.losses,
+        })
+        .collect();
+    ranked_clans.sort_by(|a, b| {
+        b.avg_rating
+            .total_cmp(&a.avg_rating)
+            .then_with(|| b.active_players.cmp(&a.active_players))
+            .then_with(|| a.tag.cmp(&b.tag))
+    });
+    for (i, c) in ranked_clans.iter_mut().enumerate() {
+        c.rank = i + 1;
+    }
+
+    let (mean_rating, median_rating, min_rating, max_rating, std_dev) = if ratings.is_empty() {
+        (
+            cfg.initial_rating,
+            cfg.initial_rating,
+            cfg.initial_rating,
+            cfg.initial_rating,
+            0.0,
+        )
+    } else {
+        ratings.sort_by(|a, b| a.total_cmp(b));
+        let n = ratings.len() as f64;
+        let mean = ratings.iter().sum::<f64>() / n;
+        let mid = ratings.len() / 2;
+        let median = if ratings.len().is_multiple_of(2) {
+            (ratings[mid - 1] + ratings[mid]) / 2.0
+        } else {
+            ratings[mid]
+        };
+        let var = ratings.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / n;
+        (
+            round2(mean),
+            round2(median),
+            round2(*ratings.first().unwrap_or(&cfg.initial_rating)),
+            round2(*ratings.last().unwrap_or(&cfg.initial_rating)),
+            round2(var.sqrt()),
+        )
+    };
+
+    ReplaySimulation {
+        total_matches: matches.len(),
+        rated_matches,
+        unrated_matches,
+        total_players: players.len(),
+        total_clans,
+        ranked_clans_count: ranked_clans.len(),
+        mean_rating,
+        median_rating,
+        min_rating,
+        max_rating,
+        std_dev,
+        tiers,
+        players,
+        ranked_clans,
+    }
+}
+
+fn summarize_sim(sim: &ReplaySimulation) -> SimulationSummary {
+    SimulationSummary {
+        total_matches: sim.total_matches,
+        rated_matches: sim.rated_matches,
+        unrated_matches: sim.unrated_matches,
+        total_players: sim.total_players,
+        ranked_clans_count: sim.ranked_clans_count,
+        mean_rating: sim.mean_rating,
+        median_rating: sim.median_rating,
+        min_rating: sim.min_rating,
+        max_rating: sim.max_rating,
+        std_dev: sim.std_dev,
+        tiers: sim.tiers.clone(),
+    }
+}
+
+/// Compare two in-memory replay simulations and return leaderboard/clan diffs.
+pub fn diff_simulations(
+    baseline: &ReplaySimulation,
+    candidate: &ReplaySimulation,
+    top_players: usize,
+    top_clans: usize,
+    elapsed_ms: f64,
+) -> SimulationDiff {
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let base_players: HashMap<&str, &SimPlayerStanding> = baseline
+        .players
+        .iter()
+        .map(|p| (p.external_id.as_str(), p))
+        .collect();
+
+    let mut all_diffs: Vec<PlayerDiffRow> = candidate
+        .players
+        .iter()
+        .map(|cp| {
+            let bp = base_players.get(cp.external_id.as_str()).copied();
+            let b_rank = bp.map(|p| p.rank);
+            let b_rat = bp.map(|p| p.rating);
+            PlayerDiffRow {
+                external_id: cp.external_id.clone(),
+                handle: cp.handle.clone(),
+                clan_tag: cp.clan_tag.clone(),
+                baseline_rank: b_rank,
+                candidate_rank: Some(cp.rank),
+                rank_change: b_rank.map(|br| br as i64 - cp.rank as i64),
+                baseline_rating: b_rat,
+                candidate_rating: Some(cp.rating),
+                rating_diff: round2(cp.rating - b_rat.unwrap_or(cp.rating)),
+                games_played: cp.games_played,
+                tier: cp.tier.clone(),
+            }
+        })
+        .collect();
+
+    let top_p = all_diffs.iter().take(top_players).cloned().collect();
+
+    all_diffs.sort_by(|a, b| {
+        b.rating_diff
+            .total_cmp(&a.rating_diff)
+            .then_with(|| a.external_id.cmp(&b.external_id))
+    });
+    let climbers: Vec<PlayerDiffRow> = all_diffs
+        .iter()
+        .filter(|r| r.rating_diff > 0.0)
+        .take(15)
+        .cloned()
+        .collect();
+
+    all_diffs.sort_by(|a, b| {
+        a.rating_diff
+            .total_cmp(&b.rating_diff)
+            .then_with(|| a.external_id.cmp(&b.external_id))
+    });
+    let fallers: Vec<PlayerDiffRow> = all_diffs
+        .iter()
+        .filter(|r| r.rating_diff < 0.0)
+        .take(15)
+        .cloned()
+        .collect();
+
+    let base_clans: HashMap<&str, &SimClanStanding> = baseline
+        .ranked_clans
+        .iter()
+        .map(|c| (c.tag.as_str(), c))
+        .collect();
+    let top_c: Vec<ClanDiffRow> = candidate
+        .ranked_clans
+        .iter()
+        .take(top_clans)
+        .map(|cc| {
+            let bc = base_clans.get(cc.tag.as_str()).copied();
+            ClanDiffRow {
+                tag: cc.tag.clone(),
+                baseline_rank: bc.map(|c| c.rank),
+                candidate_rank: Some(cc.rank),
+                rank_change: bc.map(|c| c.rank as i64 - cc.rank as i64),
+                baseline_avg: bc.map(|c| c.avg_rating),
+                candidate_avg: Some(cc.avg_rating),
+                rating_diff: round2(cc.avg_rating - bc.map_or(cc.avg_rating, |c| c.avg_rating)),
+                baseline_active: bc.map_or(0, |c| c.active_players),
+                candidate_active: cc.active_players,
+            }
+        })
+        .collect();
+
+    SimulationDiff {
+        baseline: summarize_sim(baseline),
+        candidate: summarize_sim(candidate),
+        top_players: top_p,
+        climbers,
+        fallers,
+        top_clans: top_c,
+        elapsed_ms: round2(elapsed_ms),
+    }
+}
+
+/// Replay chronologically up to `match_external_id` under both configs and compare that match.
+pub fn simulate_single_match(
+    matches: &[CachedMatch],
+    match_external_id: &str,
+    baseline_cfg: &elo::EloConfig,
+    candidate_cfg: &elo::EloConfig,
+) -> Option<SingleMatchComparison> {
+    let started = std::time::Instant::now();
+    let target_idx = matches
+        .iter()
+        .position(|m| m.external_id == match_external_id)?;
+
+    let run_until = |cfg: &elo::EloConfig| -> (elo::MatchEvaluation, Vec<i64>) {
+        let mut states: HashMap<&str, PlayerRatingState> = HashMap::new();
+        for m in &matches[..target_idx] {
+            let inputs: Vec<MatchParticipantInput> = m
+                .parsed
+                .participants
+                .iter()
+                .map(|p| {
+                    let st = states
+                        .get(p.external_id.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| PlayerRatingState::with_config(&p.external_id, cfg));
+                    MatchParticipantInput {
+                        state: st,
+                        won: p.won,
+                        stats: p.active_stats.clone(),
+                    }
+                })
+                .collect();
+            let ctx = MatchContext {
+                duration_secs: m.parsed.duration_secs,
+                num_turns: m.parsed.num_turns,
+                is_modded_rules: m.parsed.is_modded_rules,
+            };
+            let eval = elo::evaluate_match_with_config(ctx, &inputs, cfg);
+            if eval.rated {
+                for (p, upd) in m.parsed.participants.iter().zip(eval.updates.iter()) {
+                    if !upd.rated {
+                        continue;
+                    }
+                    let entry = states
+                        .entry(p.external_id.as_str())
+                        .or_insert_with(|| PlayerRatingState::with_config(&p.external_id, cfg));
+                    entry.rating = upd.rating_after;
+                    entry.rd = upd.rd_after;
+                    entry.wins = upd.wins_after;
+                    entry.losses = upd.losses_after;
+                    entry.streak = upd.streak_after;
+                    entry.games_played = upd.games_played_after;
+                }
+            }
+        }
+
+        let target = &matches[target_idx];
+        let mut games_before = Vec::with_capacity(target.parsed.participants.len());
+        let inputs: Vec<MatchParticipantInput> = target
+            .parsed
+            .participants
+            .iter()
+            .map(|p| {
+                let st = states
+                    .get(p.external_id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| PlayerRatingState::with_config(&p.external_id, cfg));
+                games_before.push(st.games_played);
+                MatchParticipantInput {
+                    state: st,
+                    won: p.won,
+                    stats: p.active_stats.clone(),
+                }
+            })
+            .collect();
+        let ctx = MatchContext {
+            duration_secs: target.parsed.duration_secs,
+            num_turns: target.parsed.num_turns,
+            is_modded_rules: target.parsed.is_modded_rules,
+        };
+        (
+            elo::evaluate_match_with_config(ctx, &inputs, cfg),
+            games_before,
+        )
+    };
+
+    let (base_eval, base_games) = run_until(baseline_cfg);
+    let (cand_eval, cand_games) = run_until(candidate_cfg);
+    let target = &matches[target_idx];
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    let mut players: Vec<SingleMatchPlayerDiff> = target
+        .parsed
+        .participants
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let bu = &base_eval.updates[i];
+            let cu = &cand_eval.updates[i];
+            SingleMatchPlayerDiff {
+                external_id: p.external_id.clone(),
+                handle: p.handle.clone(),
+                clan_tag: p.clan_tag.clone(),
+                won: p.won,
+                active: p.active_stats.is_some(),
+                baseline_score: bu.performance_score,
+                candidate_score: cu.performance_score,
+                baseline_before: bu.rating_before,
+                baseline_delta: bu.delta,
+                baseline_after: bu.rating_after,
+                candidate_before: cu.rating_before,
+                candidate_delta: cu.delta,
+                candidate_after: cu.rating_after,
+                delta_diff: round2(cu.delta - bu.delta),
+                baseline_games: base_games[i],
+                candidate_games: cand_games[i],
+            }
+        })
+        .collect();
+    players.sort_by(|a, b| {
+        b.candidate_delta
+            .total_cmp(&a.candidate_delta)
+            .then_with(|| a.external_id.cmp(&b.external_id))
+    });
+
+    Some(SingleMatchComparison {
+        external_id: target.external_id.clone(),
+        map: target.parsed.map.clone(),
+        difficulty: target.parsed.difficulty.clone(),
+        duration_secs: target.parsed.duration_secs,
+        num_turns: target.parsed.num_turns,
+        is_modded_rules: target.parsed.is_modded_rules,
+        humans_won: target.parsed.humans_won,
+        ended_at: target.ended_at.clone(),
+        baseline_rated: base_eval.rated,
+        candidate_rated: cand_eval.rated,
+        baseline_swing: elo::format_rating_swing(&base_eval),
+        candidate_swing: elo::format_rating_swing(&cand_eval),
+        players,
+        elapsed_ms: round2(started.elapsed().as_secs_f64() * 1000.0),
     })
 }
 
@@ -928,6 +1636,7 @@ pub struct PlayersPage {
 pub struct PlayersFilter {
     pub region: Option<String>,
     pub q: Option<String>,
+    pub ids: Option<Vec<String>>,
     pub sort: Option<String>,
     pub dir: Option<String>,
     pub limit: i64,
@@ -944,6 +1653,17 @@ pub async fn list_players(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"));
     let search = normalized_search(f.q.as_deref()).map(|s| like_contains_pattern(&s));
+    let id_list = normalized_id_list(f.ids.as_deref());
+    if matches!(&id_list, Some(list) if list.is_empty()) {
+        return Ok(PlayersPage {
+            total: 0,
+            limit: f.limit,
+            offset: f.offset,
+            elo_version: elo::active_elo_version(),
+            last_sync_at: get_sync_state(pool, "last_sync_at").await.ok().flatten(),
+            items: Vec::new(),
+        });
+    }
 
     let dir_sql = match f.dir.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("asc") => "ASC",
@@ -985,6 +1705,14 @@ pub async fn list_players(
             .push_bind(pat)
             .push(" ESCAPE '\\')");
     }
+    if let Some(ref ids) = id_list {
+        count_qb.push(" AND p.external_id IN (");
+        let mut sep = count_qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id.clone());
+        }
+        sep.push_unseparated(")");
+    }
     let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
 
     let mut qb = QueryBuilder::<Sqlite>::new(
@@ -1013,6 +1741,14 @@ pub async fn list_players(
             .push(" ESCAPE '\\' OR COALESCE(r.nation_name, '') LIKE ")
             .push_bind(pat)
             .push(" ESCAPE '\\')");
+    }
+    if let Some(ref ids) = id_list {
+        qb.push(" AND r.external_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id.clone());
+        }
+        sep.push_unseparated(")");
     }
     qb.push(" ORDER BY ").push(order_sql);
     qb.push(" LIMIT ")
@@ -1259,6 +1995,7 @@ pub struct ClansPage {
 #[derive(Debug, Clone, Default)]
 pub struct ClansFilter {
     pub q: Option<String>,
+    pub ids: Option<Vec<String>>,
     pub sort: Option<String>,
     pub dir: Option<String>,
     pub limit: i64,
@@ -1285,6 +2022,19 @@ fn normalized_search(q: Option<&str>) -> Option<String> {
     q.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(64).collect())
+}
+
+/// Sanitize an optional ID filter list (capped at 50 entries).
+fn normalized_id_list(raw: Option<&[String]>) -> Option<Vec<String>> {
+    raw.map(|slice| {
+        slice
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .take(50)
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 /// ISO cutoff for "active" clan members (`""` = everyone counts).
@@ -1383,6 +2133,23 @@ pub async fn list_clans_with(
 ) -> Result<ClansPage, sqlx::Error> {
     let min_players = min_clan_players.max(1);
     let search = normalized_search(f.q.as_deref()).map(|s| like_contains_pattern(&s));
+    let id_list = normalized_id_list(f.ids.as_deref()).map(|list| {
+        list.into_iter()
+            .map(|s| s.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+    });
+    if matches!(&id_list, Some(list) if list.is_empty()) {
+        return Ok(ClansPage {
+            total: 0,
+            limit: f.limit,
+            offset: f.offset,
+            elo_version: elo::active_elo_version(),
+            last_sync_at: get_sync_state(pool, "last_sync_at").await.ok().flatten(),
+            min_clan_players: min_players,
+            clan_active_days: 0,
+            items: Vec::new(),
+        });
+    }
 
     let dir_sql = match f.dir.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("asc") => "ASC",
@@ -1413,6 +2180,14 @@ pub async fn list_clans_with(
             .push_bind(pat.clone())
             .push(") ESCAPE '\\'");
     }
+    if let Some(ref ids) = id_list {
+        count_qb.push(" AND UPPER(tag) IN (");
+        let mut sep = count_qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id.clone());
+        }
+        sep.push_unseparated(")");
+    }
     let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
 
     let mut qb = QueryBuilder::<Sqlite>::new("");
@@ -1425,6 +2200,14 @@ pub async fn list_clans_with(
         qb.push(" AND LOWER(tag) LIKE LOWER(")
             .push_bind(pat.clone())
             .push(") ESCAPE '\\'");
+    }
+    if let Some(ref ids) = id_list {
+        qb.push(" AND UPPER(tag) IN (");
+        let mut sep = qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id.clone());
+        }
+        sep.push_unseparated(")");
     }
     qb.push(" ORDER BY ").push(order_sql);
     qb.push(" LIMIT ")
@@ -2052,27 +2835,92 @@ pub struct MatchesPage {
     pub items: Vec<MatchRow>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MatchesFilter {
+    pub q: Option<String>,
+    pub difficulty: Option<String>,
+    pub winner: Option<String>, // "humans" | "nations"
+    pub limit: i64,
+    pub offset: i64,
+}
+
 pub async fn list_matches(
     pool: &SqlitePool,
     limit: i64,
     offset: i64,
 ) -> Result<MatchesPage, sqlx::Error> {
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM matches")
-        .fetch_one(pool)
-        .await?;
-
-    let rows = sqlx::query(
-        "SELECT id, external_id, map, mode, difficulty, num_players, max_players,
-                humans_won, winner_label, runner_up_label, duration_secs,
-                rating_swing, started_at, ended_at
-         FROM matches
-         ORDER BY ended_at DESC, id DESC
-         LIMIT ?1 OFFSET ?2",
+    list_matches_filtered(
+        pool,
+        &MatchesFilter {
+            limit,
+            offset,
+            ..Default::default()
+        },
     )
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?;
+    .await
+}
+
+pub async fn list_matches_filtered(
+    pool: &SqlitePool,
+    f: &MatchesFilter,
+) -> Result<MatchesPage, sqlx::Error> {
+    let search = normalized_search(f.q.as_deref()).map(|s| like_contains_pattern(&s));
+    let difficulty = f
+        .difficulty
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL"));
+    let humans_won_filter = match f
+        .winner
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("humans") => Some(1_i64),
+        Some("nations") => Some(0_i64),
+        _ => None,
+    };
+
+    let push_filters = |qb: &mut QueryBuilder<'_, Sqlite>| {
+        if let Some(diff) = difficulty {
+            qb.push(" AND UPPER(m.difficulty) = UPPER(")
+                .push_bind(diff.to_string())
+                .push(")");
+        }
+        if let Some(hw) = humans_won_filter {
+            qb.push(" AND m.humans_won = ").push_bind(hw);
+        }
+        if let Some(ref pat) = search {
+            qb.push(" AND (LOWER(m.map) LIKE LOWER(")
+                .push_bind(pat.clone())
+                .push(") ESCAPE '\\' OR LOWER(m.external_id) LIKE LOWER(")
+                .push_bind(pat.clone())
+                .push(") ESCAPE '\\' OR LOWER(m.winner_label) LIKE LOWER(")
+                .push_bind(pat.clone())
+                .push(") ESCAPE '\\' OR EXISTS (SELECT 1 FROM match_participants mp JOIN players p ON p.id = mp.player_id WHERE mp.match_id = m.id AND LOWER(p.handle) LIKE LOWER(")
+                .push_bind(pat.clone())
+                .push(") ESCAPE '\\'))");
+        }
+    };
+
+    let mut count_qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM matches m WHERE 1=1");
+    push_filters(&mut count_qb);
+    let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
+
+    let mut qb = QueryBuilder::<Sqlite>::new(
+        "SELECT m.id, m.external_id, m.map, m.mode, m.difficulty, m.num_players, m.max_players,
+                m.humans_won, m.winner_label, m.runner_up_label, m.duration_secs,
+                m.rating_swing, m.started_at, m.ended_at
+         FROM matches m
+         WHERE 1=1",
+    );
+    push_filters(&mut qb);
+    qb.push(" ORDER BY m.ended_at DESC, m.id DESC LIMIT ")
+        .push_bind(f.limit)
+        .push(" OFFSET ")
+        .push_bind(f.offset);
+
+    let rows = qb.build().fetch_all(pool).await?;
 
     let items = rows
         .into_iter()
@@ -2098,12 +2946,503 @@ pub async fn list_matches(
 
     Ok(MatchesPage {
         total,
-        limit,
-        offset,
+        limit: f.limit,
+        offset: f.offset,
         elo_version: elo::active_elo_version(),
         last_sync_at,
         items,
     })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchParticipantDetail {
+    pub external_id: String,
+    pub name: String,
+    pub clan_tag: Option<String>,
+    pub won: bool,
+    pub placement: i64,
+    pub final_tiles: Option<i64>,
+    pub killed_at_tick: Option<i64>,
+    pub rated: bool,
+    pub rating_before: Option<f64>,
+    pub rating_after: Option<f64>,
+    pub delta: Option<f64>,
+    pub tier_after: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchSwingLeader {
+    pub name: String,
+    pub external_id: String,
+    pub delta: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchDetailSummary {
+    pub rated: bool,
+    pub participant_count: usize,
+    pub avg_rating_before: Option<f64>,
+    pub biggest_gain: Option<MatchSwingLeader>,
+    pub biggest_drop: Option<MatchSwingLeader>,
+    pub total_elo_exchanged: f64,
+    pub unrated_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchDetailResponse {
+    pub r#match: MatchRow,
+    pub elo_version: String,
+    pub summary: MatchDetailSummary,
+    pub participants: Vec<MatchParticipantDetail>,
+}
+
+/// Detailed scoreboard for a single match (by `external_id` or numeric `id`).
+/// For rated matches returns exact Elo before/after/delta from `match_participants`;
+/// for unrated matches falls back to `matches.raw_json` so every lobby can be inspected.
+pub async fn get_match_detail(
+    pool: &SqlitePool,
+    id_or_external: &str,
+) -> Result<Option<MatchDetailResponse>, sqlx::Error> {
+    let trimmed = id_or_external.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed_id = trimmed.parse::<i64>().ok();
+    let row = sqlx::query(
+        "SELECT id, external_id, map, mode, difficulty, num_players, max_players,
+                humans_won, winner_label, runner_up_label, duration_secs,
+                rating_swing, started_at, ended_at, raw_json, elo_version
+         FROM matches
+         WHERE external_id = ?1 OR (?2 IS NOT NULL AND id = ?2)
+         ORDER BY (external_id = ?1) DESC
+         LIMIT 1",
+    )
+    .bind(trimmed)
+    .bind(parsed_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+
+    let match_id: i64 = r.get("id");
+    let raw_json: String = r.get("raw_json");
+    let elo_version: String = r.get("elo_version");
+    let m_row = MatchRow {
+        id: match_id,
+        external_id: r.get("external_id"),
+        map: r.get("map"),
+        mode: r.get("mode"),
+        difficulty: r.get("difficulty"),
+        num_players: r.get("num_players"),
+        max_players: r.get("max_players"),
+        humans_won: r.get::<i64, _>("humans_won") != 0,
+        winner: r.get("winner_label"),
+        runner_up: r.get("runner_up_label"),
+        duration_secs: r.get("duration_secs"),
+        rating_swing: r.get("rating_swing"),
+        started_at: r.get("started_at"),
+        ended_at: r.get("ended_at"),
+    };
+
+    let p_rows = sqlx::query(
+        "SELECT p.external_id, p.handle, COALESCE(n.tag, p.clan_tag) AS clan_tag,
+                mp.won, mp.placement, mp.final_tiles, mp.killed_at_tick,
+                mp.rating_before, mp.rating_after, mp.delta
+         FROM match_participants mp
+         JOIN players p ON p.id = mp.player_id
+         LEFT JOIN nations n ON n.id = mp.nation_id
+         WHERE mp.match_id = ?1
+         ORDER BY mp.delta DESC, mp.placement ASC, p.handle COLLATE NOCASE ASC",
+    )
+    .bind(match_id)
+    .fetch_all(pool)
+    .await?;
+
+    if !p_rows.is_empty() {
+        let mut participants = Vec::with_capacity(p_rows.len());
+        let mut sum_before = 0.0;
+        let mut total_exchanged = 0.0;
+        let mut biggest_gain: Option<MatchSwingLeader> = None;
+        let mut biggest_drop: Option<MatchSwingLeader> = None;
+
+        for pr in p_rows {
+            let ext_id: String = pr.get("external_id");
+            let name: String = pr.get("handle");
+            let rating_before: f64 = pr.get("rating_before");
+            let rating_after: f64 = pr.get("rating_after");
+            let delta: f64 = pr.get("delta");
+
+            sum_before += rating_before;
+            total_exchanged += delta.abs();
+
+            if biggest_gain.as_ref().is_none_or(|g| delta > g.delta) {
+                biggest_gain = Some(MatchSwingLeader {
+                    name: name.clone(),
+                    external_id: ext_id.clone(),
+                    delta,
+                });
+            }
+            if biggest_drop.as_ref().is_none_or(|d| delta < d.delta) {
+                biggest_drop = Some(MatchSwingLeader {
+                    name: name.clone(),
+                    external_id: ext_id.clone(),
+                    delta,
+                });
+            }
+
+            participants.push(MatchParticipantDetail {
+                external_id: ext_id,
+                name,
+                clan_tag: pr.get("clan_tag"),
+                won: pr.get::<i64, _>("won") != 0,
+                placement: pr.get("placement"),
+                final_tiles: pr.get("final_tiles"),
+                killed_at_tick: pr.get("killed_at_tick"),
+                rated: true,
+                rating_before: Some(rating_before),
+                rating_after: Some(rating_after),
+                delta: Some(delta),
+                tier_after: Some(elo::rating_tier(rating_after)),
+            });
+        }
+
+        let count = participants.len();
+        return Ok(Some(MatchDetailResponse {
+            r#match: m_row,
+            elo_version,
+            summary: MatchDetailSummary {
+                rated: true,
+                participant_count: count,
+                avg_rating_before: Some(round1(sum_before / count as f64)),
+                biggest_gain,
+                biggest_drop,
+                total_elo_exchanged: round1(total_exchanged * 0.5),
+                unrated_reason: None,
+            },
+            participants,
+        }));
+    }
+
+    // Fallback for unrated matches: parse stored raw_json to list participating humans.
+    let mut participants = Vec::new();
+    let mut unrated_reason =
+        "Unrated lobby (below minimum active team size, duration, or modded rules).";
+    if let Ok(parsed) = openfront::parse_game_detail(&raw_json, None) {
+        if parsed.is_modded_rules {
+            unrated_reason = "Unrated lobby (modded game rules enabled).";
+        }
+        for p in parsed.participants {
+            participants.push(MatchParticipantDetail {
+                external_id: p.external_id,
+                name: p.handle,
+                clan_tag: p.clan_tag,
+                won: p.won,
+                placement: p.placement,
+                final_tiles: p.final_tiles,
+                killed_at_tick: p.killed_at_tick,
+                rated: false,
+                rating_before: None,
+                rating_after: None,
+                delta: None,
+                tier_after: None,
+            });
+        }
+        participants.sort_by(|a, b| {
+            a.placement
+                .cmp(&b.placement)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+
+    Ok(Some(MatchDetailResponse {
+        r#match: m_row,
+        elo_version,
+        summary: MatchDetailSummary {
+            rated: false,
+            participant_count: participants.len(),
+            avg_rating_before: None,
+            biggest_gain: None,
+            biggest_drop: None,
+            total_elo_exchanged: 0.0,
+            unrated_reason: Some(unrated_reason),
+        },
+        participants,
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsightsClimber {
+    pub external_id: String,
+    pub name: String,
+    pub clan_tag: Option<String>,
+    pub net_delta: f64,
+    pub matches: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsightsStreak {
+    pub external_id: String,
+    pub name: String,
+    pub clan_tag: Option<String>,
+    pub streak: i64,
+    pub rating: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsightsMapStat {
+    pub id: String,
+    pub map: String,
+    pub difficulty: String,
+    pub matches: i64,
+    pub ai_win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommunityInsightsResponse {
+    pub total_matches: i64,
+    pub humans_wins: i64,
+    pub nations_wins: i64,
+    pub humans_win_rate: f64,
+    pub nations_win_rate: f64,
+    pub top_climber_7d: Option<InsightsClimber>,
+    pub hottest_streak: Option<InsightsStreak>,
+    pub most_played_map: Option<InsightsMapStat>,
+    pub hardest_map: Option<InsightsMapStat>,
+}
+
+/// Aggregate community telemetry for the Overview Pulse strip.
+pub async fn get_insights(pool: &SqlitePool) -> Result<CommunityInsightsResponse, sqlx::Error> {
+    let totals = sqlx::query(
+        "SELECT
+            COUNT(*) AS total_matches,
+            COALESCE(SUM(CASE WHEN humans_won = 1 THEN 1 ELSE 0 END), 0) AS humans_wins,
+            COALESCE(SUM(CASE WHEN humans_won = 0 THEN 1 ELSE 0 END), 0) AS nations_wins
+         FROM matches",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    let total_matches: i64 = totals.get("total_matches");
+    let humans_wins: i64 = totals.get("humans_wins");
+    let nations_wins: i64 = totals.get("nations_wins");
+    let humans_win_rate = if total_matches > 0 {
+        round1(humans_wins as f64 * 100.0 / total_matches as f64)
+    } else {
+        0.0
+    };
+    let nations_win_rate = if total_matches > 0 {
+        round1(nations_wins as f64 * 100.0 / total_matches as f64)
+    } else {
+        0.0
+    };
+
+    let cutoff_7d = (Utc::now() - chrono::Duration::days(7))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let climber_row = sqlx::query(
+        "SELECT p.external_id, p.handle, p.clan_tag,
+                SUM(rh.delta) AS net_delta, COUNT(*) AS matches
+         FROM rating_history rh
+         JOIN players p ON p.id = rh.player_id
+         WHERE rh.recorded_at >= ?1
+         GROUP BY rh.player_id
+         HAVING COUNT(*) >= 2
+         ORDER BY net_delta DESC
+         LIMIT 1",
+    )
+    .bind(&cutoff_7d)
+    .fetch_optional(pool)
+    .await?;
+
+    let top_climber_7d = climber_row.map(|r| InsightsClimber {
+        external_id: r.get("external_id"),
+        name: r.get("handle"),
+        clan_tag: r.get("clan_tag"),
+        net_delta: round1(r.get("net_delta")),
+        matches: r.get("matches"),
+    });
+
+    let streak_row = sqlx::query(
+        "SELECT external_id, handle, clan_tag, streak, rating
+         FROM players
+         WHERE streak > 0
+         ORDER BY streak DESC, rating DESC
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    let hottest_streak = streak_row.map(|r| InsightsStreak {
+        external_id: r.get("external_id"),
+        name: r.get("handle"),
+        clan_tag: r.get("clan_tag"),
+        streak: r.get("streak"),
+        rating: round1(r.get("rating")),
+    });
+
+    let ai_maps = ranked_ai_maps(pool).await?;
+    let most_played_map = ai_maps
+        .iter()
+        .max_by_key(|m| m.matches)
+        .map(|m| InsightsMapStat {
+            id: m.id.clone(),
+            map: m.map.clone(),
+            difficulty: m.difficulty.clone(),
+            matches: m.matches,
+            ai_win_rate: m.win_rate,
+        });
+    let hardest_map = ai_maps
+        .iter()
+        .filter(|m| m.matches >= 10)
+        .max_by(|a, b| {
+            a.win_rate
+                .total_cmp(&b.win_rate)
+                .then_with(|| a.matches.cmp(&b.matches))
+        })
+        .or_else(|| ai_maps.first())
+        .map(|m| InsightsMapStat {
+            id: m.id.clone(),
+            map: m.map.clone(),
+            difficulty: m.difficulty.clone(),
+            matches: m.matches,
+            ai_win_rate: m.win_rate,
+        });
+
+    Ok(CommunityInsightsResponse {
+        total_matches,
+        humans_wins,
+        nations_wins,
+        humans_win_rate,
+        nations_win_rate,
+        top_climber_7d,
+        hottest_streak,
+        most_played_map,
+        hardest_map,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMatchEntry {
+    pub external_id: String,
+    pub map: String,
+    pub difficulty: String,
+    pub won: bool,
+    pub a_delta: f64,
+    pub b_delta: f64,
+    pub ended_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedLobbyStats {
+    pub shared_matches_count: i64,
+    pub shared_wins: i64,
+    pub shared_losses: i64,
+    pub shared_win_rate: f64,
+    pub a_avg_delta_shared: f64,
+    pub b_avg_delta_shared: f64,
+    pub recent_shared: Vec<SharedMatchEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerCompareResponse {
+    pub player_a: PlayerDetailResponse,
+    pub player_b: PlayerDetailResponse,
+    pub shared: SharedLobbyStats,
+}
+
+/// Side-by-side comparison of two players including shared Humans vs Nations lobbies.
+pub async fn compare_players(
+    pool: &SqlitePool,
+    id_a: &str,
+    id_b: &str,
+) -> Result<Option<PlayerCompareResponse>, sqlx::Error> {
+    let Some(player_a) = get_player_detail(pool, id_a).await? else {
+        return Ok(None);
+    };
+    let Some(player_b) = get_player_detail(pool, id_b).await? else {
+        return Ok(None);
+    };
+
+    let pid_a = player_a.player.id;
+    let pid_b = player_b.player.id;
+
+    let agg_row = sqlx::query(
+        "SELECT
+            COUNT(*) AS cnt,
+            COALESCE(SUM(CASE WHEN a.won = 1 THEN 1 ELSE 0 END), 0) AS wins,
+            COALESCE(SUM(CASE WHEN a.won = 0 THEN 1 ELSE 0 END), 0) AS losses,
+            COALESCE(AVG(a.delta), 0.0) AS a_avg,
+            COALESCE(AVG(b.delta), 0.0) AS b_avg
+         FROM match_participants a
+         JOIN match_participants b ON b.match_id = a.match_id
+         WHERE a.player_id = ?1 AND b.player_id = ?2",
+    )
+    .bind(pid_a)
+    .bind(pid_b)
+    .fetch_one(pool)
+    .await?;
+
+    let cnt: i64 = agg_row.get("cnt");
+    let wins: i64 = agg_row.get("wins");
+    let losses: i64 = agg_row.get("losses");
+    let win_rate = if cnt > 0 {
+        round1(wins as f64 * 100.0 / cnt as f64)
+    } else {
+        0.0
+    };
+
+    let recent_rows = sqlx::query(
+        "SELECT m.external_id, m.map, m.difficulty, a.won, a.delta AS a_delta, b.delta AS b_delta, m.ended_at
+         FROM match_participants a
+         JOIN match_participants b ON b.match_id = a.match_id
+         JOIN matches m ON m.id = a.match_id
+         WHERE a.player_id = ?1 AND b.player_id = ?2
+         ORDER BY m.ended_at DESC, m.id DESC
+         LIMIT 10",
+    )
+    .bind(pid_a)
+    .bind(pid_b)
+    .fetch_all(pool)
+    .await?;
+
+    let recent_shared = recent_rows
+        .into_iter()
+        .map(|r| SharedMatchEntry {
+            external_id: r.get("external_id"),
+            map: r.get("map"),
+            difficulty: r.get("difficulty"),
+            won: r.get::<i64, _>("won") != 0,
+            a_delta: round1(r.get("a_delta")),
+            b_delta: round1(r.get("b_delta")),
+            ended_at: r.get("ended_at"),
+        })
+        .collect();
+
+    Ok(Some(PlayerCompareResponse {
+        player_a,
+        player_b,
+        shared: SharedLobbyStats {
+            shared_matches_count: cnt,
+            shared_wins: wins,
+            shared_losses: losses,
+            shared_win_rate: win_rate,
+            a_avg_delta_shared: round1(agg_row.get("a_avg")),
+            b_avg_delta_shared: round1(agg_row.get("b_avg")),
+            recent_shared,
+        },
+    }))
 }
 
 #[cfg(test)]
@@ -2663,5 +4002,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all.items[0].tag, "OLDGUARD");
+    }
+
+    #[tokio::test]
+    async fn in_memory_simulation_matches_db_replay_without_mutating_db() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let sample = r#"{
+            "info": {
+                "gameID": "simTest1",
+                "config": { "gameMap": "World", "gameMode": "Team", "difficulty": "Hard", "numPlayers": 5 },
+                "start": 1793500000000,
+                "end": 1793500500000,
+                "numTurns": 5000,
+                "winner": ["team", "Humans"],
+                "players": [
+                    { "clientID": "c1", "publicID": "p1", "username": "[CLN] Ace", "team": "Humans", "stats": { "attacks": [100000, 50000], "gold": [900000], "tiles": [20000, 15000] } },
+                    { "clientID": "c2", "publicID": "p2", "username": "[CLN] Bravo", "team": "Humans", "stats": { "attacks": [80000, 40000], "gold": [700000], "tiles": [18000, 12000] } },
+                    { "clientID": "c3", "publicID": "p3", "username": "Charlie", "team": "Humans", "stats": { "attacks": [60000, 30000], "gold": [500000], "tiles": [14000, 9000] } },
+                    { "clientID": "c4", "publicID": "p4", "username": "Delta", "team": "Humans", "stats": { "attacks": [40000, 20000], "gold": [300000], "tiles": [10000, 6000] } },
+                    { "clientID": "c5", "publicID": "p5", "username": "Echo", "team": "Humans", "stats": { "attacks": [20000, 10000], "gold": [100000], "tiles": [6000, 3000] } }
+                ]
+            }
+        }"#;
+        let parsed = openfront::parse_game_detail(sample, None).unwrap();
+        assert!(ingest_match(&pool, &parsed).await.unwrap());
+
+        let base_cfg = elo::EloConfig::default();
+        let cand_cfg = elo::EloConfig {
+            k_placement: 60.0,
+            weight_combat: 0.8,
+            weight_conquests: 0.05,
+            weight_territory: 0.05,
+            weight_economy: 0.05,
+            weight_assets: 0.05,
+            ..elo::EloConfig::default()
+        };
+
+        let cached = load_chronological_matches(&pool).await.unwrap();
+        assert_eq!(cached.len(), 1);
+        let sim_base = simulate_replay_in_memory(&cached, &base_cfg);
+        let sim_cand = simulate_replay_in_memory(&cached, &cand_cfg);
+        let diff = diff_simulations(&sim_base, &sim_cand, 50, 25, 1.0);
+        assert_eq!(diff.candidate.rated_matches, 1);
+        assert!(diff.top_players.iter().any(|r| r.rating_diff.abs() > 0.0));
+
+        let single = simulate_single_match(&cached, "simTest1", &base_cfg, &cand_cfg).unwrap();
+        assert!(single.baseline_rated && single.candidate_rated);
+        assert_eq!(single.players.len(), 5);
+
+        // Verify replay with candidate config matches in-memory simulation ratings.
+        let summary = replay_all_matches_with_config(&pool, &cand_cfg)
+            .await
+            .unwrap();
+        assert_eq!(summary.rated_matches, 1);
+        let db_players = list_players(
+            &pool,
+            &PlayersFilter {
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for sp in &sim_cand.players {
+            let dp = db_players
+                .items
+                .iter()
+                .find(|p| p.external_id == sp.external_id)
+                .unwrap();
+            assert!((dp.rating - sp.rating).abs() < 0.01);
+        }
     }
 }

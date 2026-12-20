@@ -9,7 +9,10 @@
 //! 4. Run pairwise teammate duels (`score_a^p / (score_a^p + score_b^p)`) with
 //!    placement vs. normal K-factors and rating floor clamping.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
 
 use crate::openfront::PlayerMatchStats;
 
@@ -21,7 +24,8 @@ pub const MIN_RATING: f64 = 100.0;
 static ACTIVE_CONFIG: OnceLock<EloConfig> = OnceLock::new();
 
 /// Tunable Elo parameters loaded from `.env` / process environment.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct EloConfig {
     pub elo_version: String,
     pub min_team_size: usize,
@@ -91,47 +95,6 @@ impl Default for EloConfig {
     }
 }
 
-fn env_f64(key: &str, default: f64) -> f64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(default)
-}
-
-fn env_i64(key: &str, default: i64) -> i64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .unwrap_or(default)
-}
-
-fn env_usize(key: &str, default: usize) -> usize {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(default)
-}
-
-fn env_bool(key: &str, default: bool) -> bool {
-    std::env::var(key)
-        .ok()
-        .map(|v| match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            _ => default,
-        })
-        .unwrap_or(default)
-}
-
-fn env_string(key: &str, default: &str) -> String {
-    std::env::var(key)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| default.to_string())
-}
-
 /// Default ranked-clan threshold: clans with 10 or fewer active players stay unranked.
 pub const DEFAULT_MIN_CLAN_PLAYERS: i64 = 11;
 
@@ -148,43 +111,280 @@ pub fn sanitize_min_clan_players(raw: Option<String>) -> i64 {
 impl EloConfig {
     /// Load calculation parameters from environment variables (falling back to defaults).
     pub fn from_env() -> Self {
+        let keys = [
+            "ELO_VERSION",
+            "ELO_MIN_TEAM_SIZE",
+            "ELO_MIN_DURATION_SECS",
+            "ELO_SKIP_MODDED_RULES",
+            "ELO_WEIGHT_COMBAT",
+            "ELO_WEIGHT_CONQUESTS",
+            "ELO_WEIGHT_TERRITORY",
+            "ELO_WEIGHT_ECONOMY",
+            "ELO_WEIGHT_ASSETS",
+            "ELO_MAX_STAT_RATIO",
+            "ELO_EARLY_DEATH_THRESHOLD_PCT",
+            "ELO_EARLY_DEATH_MULTIPLIER",
+            "ELO_BETRAYAL_PENALTY_PER",
+            "ELO_BETRAYAL_PENALTY_CAP",
+            "ELO_DUEL_EXPONENT",
+            "ELO_INITIAL_RATING",
+            "ELO_INITIAL_RD",
+            "ELO_MIN_RATING",
+            "ELO_PLACEMENT_GAMES",
+            "ELO_K_PLACEMENT",
+            "ELO_K_NORMAL",
+            "MIN_CLAN_PLAYERS",
+            "CLAN_ACTIVE_DAYS",
+        ];
+        let mut map = HashMap::new();
+        for k in keys {
+            if let Ok(v) = std::env::var(k) {
+                map.insert(k.to_string(), v);
+            }
+        }
+        Self::from_map(&map)
+    }
+
+    /// Load calculation parameters from an arbitrary key/value map (e.g. parsed `.env`).
+    pub fn from_map(map: &HashMap<String, String>) -> Self {
         let d = Self::default();
+        let get_f64 = |k: &str, def: f64| {
+            map.get(k)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(def)
+        };
+        let get_i64 = |k: &str, def: i64| {
+            map.get(k)
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(def)
+        };
+        let get_usize = |k: &str, def: usize| {
+            map.get(k)
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(def)
+        };
+        let get_bool = |k: &str, def: bool| {
+            map.get(k)
+                .map(|v| match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => true,
+                    "0" | "false" | "no" | "off" => false,
+                    _ => def,
+                })
+                .unwrap_or(def)
+        };
+        let get_string = |k: &str, def: &str| {
+            map.get(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| def.to_string())
+        };
+
         Self {
-            elo_version: env_string("ELO_VERSION", &d.elo_version),
-            min_team_size: env_usize("ELO_MIN_TEAM_SIZE", d.min_team_size).max(2),
-            min_duration_secs: env_i64("ELO_MIN_DURATION_SECS", d.min_duration_secs).max(0),
-            skip_modded_rules: env_bool("ELO_SKIP_MODDED_RULES", d.skip_modded_rules),
+            elo_version: get_string("ELO_VERSION", &d.elo_version),
+            min_team_size: get_usize("ELO_MIN_TEAM_SIZE", d.min_team_size),
+            min_duration_secs: get_i64("ELO_MIN_DURATION_SECS", d.min_duration_secs),
+            skip_modded_rules: get_bool("ELO_SKIP_MODDED_RULES", d.skip_modded_rules),
 
-            weight_combat: env_f64("ELO_WEIGHT_COMBAT", d.weight_combat).max(0.0),
-            weight_conquests: env_f64("ELO_WEIGHT_CONQUESTS", d.weight_conquests).max(0.0),
-            weight_territory: env_f64("ELO_WEIGHT_TERRITORY", d.weight_territory).max(0.0),
-            weight_economy: env_f64("ELO_WEIGHT_ECONOMY", d.weight_economy).max(0.0),
-            weight_assets: env_f64("ELO_WEIGHT_ASSETS", d.weight_assets).max(0.0),
+            weight_combat: get_f64("ELO_WEIGHT_COMBAT", d.weight_combat),
+            weight_conquests: get_f64("ELO_WEIGHT_CONQUESTS", d.weight_conquests),
+            weight_territory: get_f64("ELO_WEIGHT_TERRITORY", d.weight_territory),
+            weight_economy: get_f64("ELO_WEIGHT_ECONOMY", d.weight_economy),
+            weight_assets: get_f64("ELO_WEIGHT_ASSETS", d.weight_assets),
 
-            max_stat_ratio: env_f64("ELO_MAX_STAT_RATIO", d.max_stat_ratio).max(1.0),
-            early_death_threshold_pct: env_f64(
+            max_stat_ratio: get_f64("ELO_MAX_STAT_RATIO", d.max_stat_ratio),
+            early_death_threshold_pct: get_f64(
                 "ELO_EARLY_DEATH_THRESHOLD_PCT",
                 d.early_death_threshold_pct,
-            )
-            .clamp(0.0, 1.0),
-            early_death_multiplier: env_f64("ELO_EARLY_DEATH_MULTIPLIER", d.early_death_multiplier)
-                .clamp(0.01, 2.0),
-            betrayal_penalty_per: env_f64("ELO_BETRAYAL_PENALTY_PER", d.betrayal_penalty_per)
-                .clamp(0.0, 1.0),
-            betrayal_penalty_cap: env_f64("ELO_BETRAYAL_PENALTY_CAP", d.betrayal_penalty_cap)
-                .clamp(0.0, 1.0),
-            duel_exponent: env_f64("ELO_DUEL_EXPONENT", d.duel_exponent).max(0.1),
+            ),
+            early_death_multiplier: get_f64("ELO_EARLY_DEATH_MULTIPLIER", d.early_death_multiplier),
+            betrayal_penalty_per: get_f64("ELO_BETRAYAL_PENALTY_PER", d.betrayal_penalty_per),
+            betrayal_penalty_cap: get_f64("ELO_BETRAYAL_PENALTY_CAP", d.betrayal_penalty_cap),
+            duel_exponent: get_f64("ELO_DUEL_EXPONENT", d.duel_exponent),
 
-            initial_rating: env_f64("ELO_INITIAL_RATING", d.initial_rating),
-            initial_rd: env_f64("ELO_INITIAL_RD", d.initial_rd).max(1.0),
-            min_rating: env_f64("ELO_MIN_RATING", d.min_rating),
-            placement_games: env_i64("ELO_PLACEMENT_GAMES", d.placement_games).max(0),
-            k_placement: env_f64("ELO_K_PLACEMENT", d.k_placement).max(0.0),
-            k_normal: env_f64("ELO_K_NORMAL", d.k_normal).max(0.0),
+            initial_rating: get_f64("ELO_INITIAL_RATING", d.initial_rating),
+            initial_rd: get_f64("ELO_INITIAL_RD", d.initial_rd),
+            min_rating: get_f64("ELO_MIN_RATING", d.min_rating),
+            placement_games: get_i64("ELO_PLACEMENT_GAMES", d.placement_games),
+            k_placement: get_f64("ELO_K_PLACEMENT", d.k_placement),
+            k_normal: get_f64("ELO_K_NORMAL", d.k_normal),
 
-            min_clan_players: sanitize_min_clan_players(std::env::var("MIN_CLAN_PLAYERS").ok()),
-            clan_active_days: env_i64("CLAN_ACTIVE_DAYS", d.clan_active_days).max(0),
+            min_clan_players: sanitize_min_clan_players(map.get("MIN_CLAN_PLAYERS").cloned()),
+            clan_active_days: get_i64("CLAN_ACTIVE_DAYS", d.clan_active_days),
         }
+        .sanitize()
+    }
+
+    /// Clamp all fields to the same safe runtime bounds enforced by `from_env()`.
+    pub fn sanitize(mut self) -> Self {
+        let ver = self.elo_version.trim().to_string();
+        self.elo_version = if ver.is_empty() {
+            DEFAULT_ELO_VERSION.to_string()
+        } else {
+            ver.chars().take(64).collect()
+        };
+        self.min_team_size = self.min_team_size.clamp(2, 500);
+        self.min_duration_secs = self.min_duration_secs.max(0);
+        self.weight_combat = finite_or(self.weight_combat, 0.25).max(0.0);
+        self.weight_conquests = finite_or(self.weight_conquests, 0.25).max(0.0);
+        self.weight_territory = finite_or(self.weight_territory, 0.20).max(0.0);
+        self.weight_economy = finite_or(self.weight_economy, 0.15).max(0.0);
+        self.weight_assets = finite_or(self.weight_assets, 0.15).max(0.0);
+        self.max_stat_ratio = finite_or(self.max_stat_ratio, 4.0).max(1.0);
+        self.early_death_threshold_pct =
+            finite_or(self.early_death_threshold_pct, 0.25).clamp(0.0, 1.0);
+        self.early_death_multiplier = finite_or(self.early_death_multiplier, 0.88).clamp(0.01, 2.0);
+        self.betrayal_penalty_per = finite_or(self.betrayal_penalty_per, 0.05).clamp(0.0, 1.0);
+        self.betrayal_penalty_cap = finite_or(self.betrayal_penalty_cap, 0.25).clamp(0.0, 1.0);
+        self.duel_exponent = finite_or(self.duel_exponent, 2.0).max(0.1);
+        self.initial_rating = finite_or(self.initial_rating, INITIAL_RATING);
+        self.initial_rd = finite_or(self.initial_rd, INITIAL_RD).max(1.0);
+        self.min_rating = finite_or(self.min_rating, MIN_RATING);
+        self.placement_games = self.placement_games.max(0);
+        self.k_placement = finite_or(self.k_placement, 36.0).max(0.0);
+        self.k_normal = finite_or(self.k_normal, 20.0).max(0.0);
+        self.min_clan_players = self.min_clan_players.max(1);
+        self.clan_active_days = self.clan_active_days.max(0);
+        self
+    }
+
+    /// Validate parameters strictly for interactive editors before saving or simulating.
+    pub fn validate(&self) -> Result<(), String> {
+        let ver = self.elo_version.trim();
+        if ver.is_empty() || ver.len() > 64 {
+            return Err("ELO_VERSION must be 1–64 characters.".to_string());
+        }
+        if !ver
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(
+                "ELO_VERSION may contain only letters, numbers, '.', '_', and '-'.".to_string(),
+            );
+        }
+        if self.min_team_size < 2 || self.min_team_size > 500 {
+            return Err("ELO_MIN_TEAM_SIZE must be between 2 and 500.".to_string());
+        }
+        if self.min_duration_secs < 0 || self.min_duration_secs > 86_400 {
+            return Err("ELO_MIN_DURATION_SECS must be between 0 and 86400.".to_string());
+        }
+        for (name, v) in [
+            ("ELO_WEIGHT_COMBAT", self.weight_combat),
+            ("ELO_WEIGHT_CONQUESTS", self.weight_conquests),
+            ("ELO_WEIGHT_TERRITORY", self.weight_territory),
+            ("ELO_WEIGHT_ECONOMY", self.weight_economy),
+            ("ELO_WEIGHT_ASSETS", self.weight_assets),
+        ] {
+            if !v.is_finite() || v < 0.0 || v > 10.0 {
+                return Err(format!("{name} must be a number between 0 and 10."));
+            }
+        }
+        let weight_sum = self.weight_combat
+            + self.weight_conquests
+            + self.weight_territory
+            + self.weight_economy
+            + self.weight_assets;
+        if weight_sum <= 0.0 {
+            return Err("At least one category weight must be greater than 0.".to_string());
+        }
+        if !self.max_stat_ratio.is_finite()
+            || self.max_stat_ratio < 1.0
+            || self.max_stat_ratio > 100.0
+        {
+            return Err("ELO_MAX_STAT_RATIO must be between 1.0 and 100.0.".to_string());
+        }
+        if !self.early_death_threshold_pct.is_finite()
+            || !(0.0..=1.0).contains(&self.early_death_threshold_pct)
+        {
+            return Err("ELO_EARLY_DEATH_THRESHOLD_PCT must be between 0.0 and 1.0.".to_string());
+        }
+        if !self.early_death_multiplier.is_finite()
+            || !(0.01..=2.0).contains(&self.early_death_multiplier)
+        {
+            return Err("ELO_EARLY_DEATH_MULTIPLIER must be between 0.01 and 2.0.".to_string());
+        }
+        if !self.betrayal_penalty_per.is_finite()
+            || !(0.0..=1.0).contains(&self.betrayal_penalty_per)
+        {
+            return Err("ELO_BETRAYAL_PENALTY_PER must be between 0.0 and 1.0.".to_string());
+        }
+        if !self.betrayal_penalty_cap.is_finite()
+            || !(0.0..=1.0).contains(&self.betrayal_penalty_cap)
+        {
+            return Err("ELO_BETRAYAL_PENALTY_CAP must be between 0.0 and 1.0.".to_string());
+        }
+        if !self.duel_exponent.is_finite() || !(0.1..=10.0).contains(&self.duel_exponent) {
+            return Err("ELO_DUEL_EXPONENT must be between 0.1 and 10.0.".to_string());
+        }
+        if !self.initial_rating.is_finite() || !(100.0..=5000.0).contains(&self.initial_rating) {
+            return Err("ELO_INITIAL_RATING must be between 100 and 5000.".to_string());
+        }
+        if !self.initial_rd.is_finite() || !(1.0..=1000.0).contains(&self.initial_rd) {
+            return Err("ELO_INITIAL_RD must be between 1 and 1000.".to_string());
+        }
+        if !self.min_rating.is_finite()
+            || self.min_rating < 0.0
+            || self.min_rating > self.initial_rating
+        {
+            return Err("ELO_MIN_RATING must be between 0 and ELO_INITIAL_RATING.".to_string());
+        }
+        if self.placement_games < 0 || self.placement_games > 500 {
+            return Err("ELO_PLACEMENT_GAMES must be between 0 and 500.".to_string());
+        }
+        if !self.k_placement.is_finite() || !(0.0..=200.0).contains(&self.k_placement) {
+            return Err("ELO_K_PLACEMENT must be between 0 and 200.".to_string());
+        }
+        if !self.k_normal.is_finite() || !(0.0..=200.0).contains(&self.k_normal) {
+            return Err("ELO_K_NORMAL must be between 0 and 200.".to_string());
+        }
+        if self.min_clan_players < 1 || self.min_clan_players > 1000 {
+            return Err("MIN_CLAN_PLAYERS must be between 1 and 1000.".to_string());
+        }
+        if self.clan_active_days < 0 || self.clan_active_days > 3650 {
+            return Err("CLAN_ACTIVE_DAYS must be between 0 and 3650.".to_string());
+        }
+        Ok(())
+    }
+
+    /// Serialize all Elo & clan calculation parameters as deterministic `.env` entries.
+    pub fn to_env_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("ELO_VERSION", self.elo_version.clone()),
+            ("ELO_MIN_TEAM_SIZE", self.min_team_size.to_string()),
+            ("ELO_MIN_DURATION_SECS", self.min_duration_secs.to_string()),
+            ("ELO_SKIP_MODDED_RULES", self.skip_modded_rules.to_string()),
+            ("ELO_WEIGHT_COMBAT", fmt_env_f64(self.weight_combat)),
+            ("ELO_WEIGHT_CONQUESTS", fmt_env_f64(self.weight_conquests)),
+            ("ELO_WEIGHT_TERRITORY", fmt_env_f64(self.weight_territory)),
+            ("ELO_WEIGHT_ECONOMY", fmt_env_f64(self.weight_economy)),
+            ("ELO_WEIGHT_ASSETS", fmt_env_f64(self.weight_assets)),
+            ("ELO_MAX_STAT_RATIO", fmt_env_f64(self.max_stat_ratio)),
+            (
+                "ELO_EARLY_DEATH_THRESHOLD_PCT",
+                fmt_env_f64(self.early_death_threshold_pct),
+            ),
+            (
+                "ELO_EARLY_DEATH_MULTIPLIER",
+                fmt_env_f64(self.early_death_multiplier),
+            ),
+            (
+                "ELO_BETRAYAL_PENALTY_PER",
+                fmt_env_f64(self.betrayal_penalty_per),
+            ),
+            (
+                "ELO_BETRAYAL_PENALTY_CAP",
+                fmt_env_f64(self.betrayal_penalty_cap),
+            ),
+            ("ELO_DUEL_EXPONENT", fmt_env_f64(self.duel_exponent)),
+            ("ELO_INITIAL_RATING", fmt_env_f64(self.initial_rating)),
+            ("ELO_INITIAL_RD", fmt_env_f64(self.initial_rd)),
+            ("ELO_MIN_RATING", fmt_env_f64(self.min_rating)),
+            ("ELO_PLACEMENT_GAMES", self.placement_games.to_string()),
+            ("ELO_K_PLACEMENT", fmt_env_f64(self.k_placement)),
+            ("ELO_K_NORMAL", fmt_env_f64(self.k_normal)),
+            ("MIN_CLAN_PLAYERS", self.min_clan_players.to_string()),
+            ("CLAN_ACTIVE_DAYS", self.clan_active_days.to_string()),
+        ]
     }
 
     /// K-factor for a player who currently has `games_played` completed rated games.
@@ -194,6 +394,20 @@ impl EloConfig {
         } else {
             self.k_normal
         }
+    }
+}
+
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn fmt_env_f64(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -895,6 +1109,49 @@ mod tests {
         assert_eq!(agg.active_players, 2);
         assert_eq!(agg.wins, 16);
         assert_eq!(agg.losses, 12);
+    }
+
+    #[test]
+    fn elo_config_env_roundtrip_and_validation() {
+        let orig = EloConfig {
+            elo_version: "hvn-test-v2".to_string(),
+            min_team_size: 6,
+            weight_combat: 0.4,
+            weight_conquests: 0.3,
+            weight_territory: 0.1,
+            weight_economy: 0.1,
+            weight_assets: 0.1,
+            k_placement: 42.0,
+            k_normal: 24.0,
+            min_clan_players: 8,
+            clan_active_days: 14,
+            ..EloConfig::default()
+        };
+        assert!(orig.validate().is_ok());
+        let map: HashMap<String, String> = orig
+            .to_env_pairs()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let parsed = EloConfig::from_map(&map);
+        assert_eq!(parsed, orig);
+
+        let zero_weights = EloConfig {
+            weight_combat: 0.0,
+            weight_conquests: 0.0,
+            weight_territory: 0.0,
+            weight_economy: 0.0,
+            weight_assets: 0.0,
+            ..EloConfig::default()
+        };
+        assert!(zero_weights.validate().is_err());
+
+        let bad_floor = EloConfig {
+            min_rating: 2000.0,
+            initial_rating: 1500.0,
+            ..EloConfig::default()
+        };
+        assert!(bad_floor.validate().is_err());
     }
 
     #[test]

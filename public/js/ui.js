@@ -14,6 +14,7 @@
       dir: 'desc',
       region: 'ALL',
       q: '',
+      starredOnly: false,
       lastSyncAt: null,
       eloVersion: 'hvn-teammate-v1',
       loading: false,
@@ -55,6 +56,7 @@
       sort: 'avgRating',
       dir: 'desc',
       q: '',
+      starredOnly: false,
       minClanPlayers: 11,
       clanActiveDays: 30,
       lastSyncAt: null,
@@ -68,12 +70,16 @@
       total: 0,
       offset: 0,
       limit: PAGE_SIZE,
+      q: '',
+      difficulty: 'ALL',
+      winner: 'ALL',
       lastSyncAt: null,
       eloVersion: 'hvn-teammate-v1',
       loading: false,
       loaded: false,
       error: null
     },
+    insights: null,
     modal: {
       open: false,
       type: null,
@@ -268,24 +274,36 @@
     }
   }
 
-  // ── Health & Hero Live Stats ────────────────────────────────────
+  // ── Health, Top-Bar Live Sync Popover & Hero Stats ──────────────
   function renderHealth() {
     const h = state.health;
     if (!h) return;
 
-    const dot = document.getElementById('hero-sync-dot');
-    const syncText = document.getElementById('hero-sync-text');
     const isBackfill = h.ingest_mode === 'backfill';
-    if (dot) dot.classList.toggle('backfill', isBackfill);
-    if (syncText) {
-      const rel = formatRelativeTime(h.last_sync_at);
-      if (isBackfill) {
-        const cursor = h.backfill_cursor ? h.backfill_cursor.slice(0, 10) : 'Nov 2026';
-        syncText.textContent = `Backfilling HvN History (${cursor}) · Synced ${rel}`;
-      } else {
-        syncText.textContent = `Live HvN Feed · Synced ${rel}`;
-      }
+    const rel = formatRelativeTime(h.last_sync_at);
+    const shortRel = rel === 'just now' ? 'now' : rel.replace(' ago', '');
+
+    const topDot = document.getElementById('topbar-sync-dot');
+    const topLabel = document.getElementById('topbar-sync-label');
+    if (topDot) topDot.classList.toggle('backfill', isBackfill);
+    if (topLabel) {
+      topLabel.textContent = isBackfill ? `Backfill · ${shortRel}` : `Live · ${shortRel}`;
     }
+
+    const popMode = document.getElementById('sync-pop-mode');
+    const popTime = document.getElementById('sync-pop-time');
+    const popCursor = document.getElementById('sync-pop-cursor');
+    const popMatches = document.getElementById('sync-pop-matches');
+    const popPlayers = document.getElementById('sync-pop-players');
+    const popClans = document.getElementById('sync-pop-clans');
+    const popElo = document.getElementById('sync-pop-elo');
+    if (popMode) popMode.textContent = isBackfill ? 'backfill' : (h.ingest_mode || 'live');
+    if (popTime) popTime.textContent = rel;
+    if (popCursor) popCursor.textContent = h.backfill_cursor ? h.backfill_cursor.slice(0, 10) : 'caught up';
+    if (popMatches) popMatches.textContent = formatInt(h.tracked_matches);
+    if (popPlayers) popPlayers.textContent = formatInt(h.tracked_players);
+    if (popClans) popClans.textContent = formatInt(h.tracked_nations);
+    if (popElo) popElo.textContent = h.elo_version || 'hvn-teammate-v1';
 
     const statMatches = document.getElementById('stat-matches');
     const statPlayers = document.getElementById('stat-players');
@@ -300,22 +318,77 @@
     const cardNations = document.getElementById('card-nations-meta');
     const cardClans = document.getElementById('card-clans-meta');
     const cardMatches = document.getElementById('card-matches-meta');
-    const cardSync = document.getElementById('card-sync-meta');
     const footerBadge = document.getElementById('footer-sync-badge');
-    const syncedRel = formatRelativeTime(h.last_sync_at);
 
     if (cardPlayers) cardPlayers.textContent = `${formatInt(h.tracked_players)} ranked players`;
     if (cardNations) cardNations.textContent = 'AI Nations by difficulty tier';
     if (cardClans) cardClans.textContent = `${formatInt(h.tracked_nations)} active clans`;
     if (cardMatches) cardMatches.textContent = `${formatInt(h.tracked_matches)} indexed HvN matches`;
-    if (cardSync) {
-      cardSync.textContent = isBackfill
-        ? `Mode: Backfill (${(h.backfill_cursor || '').slice(0, 10) || 'active'}) · Synced ${syncedRel}`
-        : `Mode: Live · Last synced ${syncedRel}`;
-    }
     if (footerBadge) {
-      footerBadge.textContent = `Synced ${syncedRel} · HvN Elo (${h.elo_version || 'hvn-teammate-v1'})`;
+      const customNote = footerBadge.dataset.customNote;
+      footerBadge.textContent = customNote
+        ? `${customNote} · Synced ${rel}`
+        : `Synced ${rel} · HvN Elo (${h.elo_version || 'hvn-teammate-v1'})`;
     }
+  }
+
+  async function loadInsights() {
+    try {
+      const data = await fetchJson('/api/insights');
+      state.insights = data;
+      renderInsights();
+    } catch (err) {
+      console.warn('Insights check failed:', err);
+    }
+  }
+
+  function renderInsights() {
+    const d = state.insights;
+    if (!d) return;
+    const balText = document.getElementById('ins-balance-text');
+    const fillH = document.getElementById('ins-balance-humans');
+    const fillN = document.getElementById('ins-balance-nations');
+    if (balText) {
+      balText.textContent = `Humans ${Number(d.humansWinRate || 0).toFixed(1)}% (${formatInt(d.humansWins)}) · Nations ${Number(d.nationsWinRate || 0).toFixed(1)}% (${formatInt(d.nationsWins)})`;
+    }
+    if (fillH) fillH.style.width = `${Math.max(2, Math.min(98, d.humansWinRate || 50))}%`;
+    if (fillN) fillN.style.width = `${Math.max(2, Math.min(98, d.nationsWinRate || 50))}%`;
+
+    const chips = document.getElementById('ins-chips');
+    if (!chips) return;
+    const items = [
+      {
+        label: '7d Top Climber',
+        val: d.topClimber7d ? `${d.topClimber7d.name} (${d.topClimber7d.netDelta >= 0 ? '+' : ''}${d.topClimber7d.netDelta.toFixed(1)})` : '—',
+        action: d.topClimber7d ? () => openModal('player', d.topClimber7d.externalId, true) : null,
+      },
+      {
+        label: 'Hottest Streak',
+        val: d.hottestStreak ? `${d.hottestStreak.name} (W${d.hottestStreak.streak})` : '—',
+        action: d.hottestStreak ? () => openModal('player', d.hottestStreak.externalId, true) : null,
+      },
+      {
+        label: 'Most Played',
+        val: d.mostPlayedMap ? `${d.mostPlayedMap.map} (${formatInt(d.mostPlayedMap.matches)})` : '—',
+        action: d.mostPlayedMap ? () => openModal('aimap', d.mostPlayedMap.id, true) : null,
+      },
+      {
+        label: 'Hardest Map',
+        val: d.hardestMap ? `${d.hardestMap.map} (${d.hardestMap.aiWinRate.toFixed(1)}% AI)` : '—',
+        action: d.hardestMap ? () => openModal('aimap', d.hardestMap.id, true) : null,
+      },
+    ];
+    chips.innerHTML = items.map((it, idx) =>
+      `<button type="button" class="insight-chip" data-ins-idx="${idx}" ${it.action ? '' : 'disabled'}>
+        <span class="insight-label">${escapeHtml(it.label)}</span>
+        <strong>${escapeHtml(it.val)}</strong>
+      </button>`
+    ).join('');
+    chips.querySelectorAll('.insight-chip').forEach(btn => {
+      const idx = Number(btn.dataset.insIdx);
+      const act = items[idx] && items[idx].action;
+      if (act) btn.addEventListener('click', act);
+    });
   }
 
   async function loadHealth() {
@@ -323,8 +396,8 @@
       state.health = await fetchJson('/api/health');
       renderHealth();
     } catch (err) {
-      const syncText = document.getElementById('hero-sync-text');
-      if (syncText) syncText.textContent = 'Live feed unreachable — retrying…';
+      const topLabel = document.getElementById('topbar-sync-label');
+      if (topLabel) topLabel.textContent = 'Offline';
       console.warn('Health check failed:', err);
     }
   }
@@ -401,6 +474,12 @@
     });
     if (pState.region && pState.region !== 'ALL') params.set('region', pState.region);
     if (pState.q) params.set('q', pState.q);
+    if (pState.starredOnly) {
+      const ids = [...favorites]
+        .filter(k => k.startsWith('p:') || !k.startsWith('n:'))
+        .map(k => k.replace(/^p:/, ''));
+      params.set('ids', ids.join(','));
+    }
 
     try {
       const data = await fetchJson(`/api/players?${params.toString()}`);
@@ -665,6 +744,12 @@
       offset: String(cState.offset)
     });
     if (cState.q) params.set('q', cState.q);
+    if (cState.starredOnly) {
+      const ids = [...favorites]
+        .filter(k => k.startsWith('n:') || !k.startsWith('p:'))
+        .map(k => k.replace(/^n:/, ''));
+      params.set('ids', ids.join(','));
+    }
 
     try {
       const data = await fetchJson(`/api/clans?${params.toString()}`);
@@ -718,7 +803,7 @@
       const winnerCls = m.humansWon ? 'val-pos' : 'val-neg';
       const shortId = (m.externalId || String(m.id)).slice(0, 10);
       return `
-        <tr class="animated-row" style="animation-delay:${Math.min(idx, 20) * 18}ms">
+        <tr class="animated-row" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="match" data-id="${escapeHtml(m.externalId)}">
           <td class="td-left"><span class="badge" title="${escapeHtml(m.externalId)}">${escapeHtml(shortId)}</span></td>
           <td class="td-left col-divider"><strong>${escapeHtml(m.map)}</strong></td>
           <td class="td-center col-divider">${escapeHtml(m.mode)}</td>
@@ -751,6 +836,9 @@
       limit: String(mState.limit),
       offset: String(mState.offset)
     });
+    if (mState.q) params.set('q', mState.q);
+    if (mState.difficulty && mState.difficulty !== 'ALL') params.set('difficulty', mState.difficulty);
+    if (mState.winner && mState.winner !== 'ALL') params.set('winner', mState.winner);
 
     try {
       const data = await fetchJson(`/api/matches?${params.toString()}`);
@@ -787,12 +875,35 @@
     }
   }
 
+  function themeColors() {
+    const cs = getComputedStyle(document.documentElement);
+    const v = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+    return {
+      accent: v('--accent-blue', '#74ebd5'),
+      accent2: v('--accent-purp', '#9face6'),
+      green: v('--green', '#34d399'),
+      red: v('--red', '#f87171'),
+      muted: v('--text-muted', '#8f9bb3'),
+      modalBg: v('--modal-bg', '#0b0d17'),
+      text: v('--text', '#e8ecf8'),
+      border: v('--border', 'rgba(159, 172, 230, 0.2)'),
+    };
+  }
+
+  function hexAlphaFromCss(color, alpha) {
+    const m = /^#([0-9a-f]{6})$/i.exec(String(color || '').trim());
+    if (!m) return `rgba(116, 235, 213, ${alpha})`;
+    const n = parseInt(m[1], 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+  }
+
   function renderPlayerChart(canvas, history) {
     if (!canvas || typeof window.Chart === 'undefined' || !history || history.length === 0) return;
+    const tc = themeColors();
     const ctx = canvas.getContext('2d');
     const gradient = ctx.createLinearGradient(0, 0, 0, 210);
-    gradient.addColorStop(0, 'rgba(116, 235, 213, 0.34)');
-    gradient.addColorStop(1, 'rgba(116, 235, 213, 0.01)');
+    gradient.addColorStop(0, hexAlphaFromCss(tc.accent, 0.34));
+    gradient.addColorStop(1, hexAlphaFromCss(tc.accent, 0.02));
 
     const labels = history.map((pt, i) => formatShortDate(pt.recordedAt) || `#${i + 1}`);
     const values = history.map(pt => Number(pt.rating));
@@ -804,14 +915,14 @@
         datasets: [{
           label: 'Rating',
           data: values,
-          borderColor: '#74ebd5',
+          borderColor: tc.accent,
           backgroundColor: gradient,
           borderWidth: 2,
           fill: true,
           tension: 0.25,
           pointRadius: history.length > 40 ? 0 : 2.5,
           pointHoverRadius: 5,
-          pointBackgroundColor: '#74ebd5'
+          pointBackgroundColor: tc.accent
         }]
       },
       options: {
@@ -821,11 +932,11 @@
         plugins: {
           legend: { display: false },
           tooltip: {
-            backgroundColor: 'rgba(11, 13, 23, 0.94)',
-            borderColor: 'rgba(116, 235, 213, 0.35)',
+            backgroundColor: tc.modalBg,
+            borderColor: tc.border,
             borderWidth: 1,
-            titleColor: '#e8ecf8',
-            bodyColor: '#74ebd5',
+            titleColor: tc.text,
+            bodyColor: tc.accent,
             callbacks: {
               label: item => {
                 const pt = history[item.dataIndex];
@@ -837,14 +948,82 @@
           }
         },
         scales: {
-          x: {
-            ticks: { color: '#8f9bb3', maxTicksLimit: 7, font: { size: 11 } },
-            grid: { color: 'rgba(159, 172, 230, 0.08)' }
-          },
-          y: {
-            ticks: { color: '#8f9bb3', font: { size: 11 } },
-            grid: { color: 'rgba(159, 172, 230, 0.1)' }
+          x: { ticks: { color: tc.muted, maxTicksLimit: 7, font: { size: 11 } }, grid: { color: tc.border } },
+          y: { ticks: { color: tc.muted, font: { size: 11 } }, grid: { color: tc.border } }
+        }
+      }
+    });
+  }
+
+  function renderMatchSwingChart(canvas, participants) {
+    if (!canvas || typeof window.Chart === 'undefined' || !participants || !participants.length) return;
+    const rated = participants.filter(p => p.rated && p.delta != null);
+    if (!rated.length) return;
+    const tc = themeColors();
+    const ctx = canvas.getContext('2d');
+    const labels = rated.map(p => p.name.length > 16 ? `${p.name.slice(0, 15)}…` : p.name);
+    const data = rated.map(p => Number(p.delta));
+
+    state.modal.chart = new window.Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels,
+        datasets: [{
+          label: 'Elo Delta',
+          data,
+          backgroundColor: data.map(v => v >= 0 ? hexAlphaFromCss(tc.green, 0.72) : hexAlphaFromCss(tc.red, 0.72)),
+          borderColor: data.map(v => v >= 0 ? tc.green : tc.red),
+          borderWidth: 1,
+          borderRadius: 4,
+        }]
+      },
+      options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: tc.modalBg,
+            borderColor: tc.border,
+            borderWidth: 1,
+            titleColor: tc.text,
+            bodyColor: tc.text,
+            callbacks: {
+              label: item => `${Number(item.raw) >= 0 ? '+' : ''}${Number(item.raw).toFixed(1)} Elo`
+            }
           }
+        },
+        scales: {
+          x: { ticks: { color: tc.muted, font: { size: 11 } }, grid: { color: tc.border } },
+          y: { ticks: { color: tc.text, font: { size: 11 } }, grid: { display: false } }
+        }
+      }
+    });
+  }
+
+  function renderCompareChart(canvas, histA, nameA, histB, nameB) {
+    if (!canvas || typeof window.Chart === 'undefined') return;
+    const tc = themeColors();
+    const maxLen = Math.max(histA.length, histB.length);
+    if (maxLen === 0) return;
+    const labels = Array.from({ length: maxLen }, (_, i) => `#${i + 1}`);
+    state.modal.chart = new window.Chart(canvas.getContext('2d'), {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          { label: nameA, data: histA.map(p => Number(p.rating)), borderColor: tc.accent, borderWidth: 2, tension: 0.25, pointRadius: 1.5 },
+          { label: nameB, data: histB.map(p => Number(p.rating)), borderColor: tc.accent2, borderWidth: 2, tension: 0.25, pointRadius: 1.5 },
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { labels: { color: tc.text } } },
+        scales: {
+          x: { ticks: { color: tc.muted, maxTicksLimit: 8 }, grid: { color: tc.border } },
+          y: { ticks: { color: tc.muted }, grid: { color: tc.border } }
         }
       }
     });
@@ -912,7 +1091,7 @@
     state.modal.open = true;
     state.modal.type = type;
     state.modal.id = normalizedId;
-    const MODAL_SEGMENTS = { nation: 'nations', clan: 'clans', aimap: 'ai-maps', player: 'players' };
+    const MODAL_SEGMENTS = { nation: 'nations', clan: 'clans', aimap: 'ai-maps', match: 'matches', player: 'players' };
     const segment = MODAL_SEGMENTS[type] || 'players';
     state.modal.returnPath = `/${segment}`;
     const targetPath = `/${segment}/${encodeURIComponent(normalizedId)}`;
@@ -920,7 +1099,9 @@
       window.history.pushState({ path: targetPath }, '', targetPath);
     }
 
-    modalTitle.textContent = type === 'aimap'
+    modalTitle.textContent = type === 'match'
+      ? `Loading Match ${normalizedId.slice(0, 10)}…`
+      : type === 'aimap'
       ? `Loading ${normalizedId.replace('::', ' · ')}…`
       : type === 'nation'
       ? `Loading AI Nation [${normalizedId}]…`
@@ -974,7 +1155,7 @@
                 </thead>
                 <tbody>
                   ${recent.map(m => `
-                    <tr>
+                    <tr class="clickable-row" data-open-match="${escapeHtml(m.externalId)}">
                       <td class="td-left"><strong>${escapeHtml(m.map)}</strong> <span style="color:var(--text-dim)">(${escapeHtml(m.mode)})</span></td>
                       <td class="td-center">${escapeHtml(m.difficulty)}</td>
                       <td class="td-center ${m.won ? 'val-pos' : 'val-neg'}">${m.won ? 'WIN' : 'LOSS'}</td>
@@ -1002,6 +1183,84 @@
           ${matchesHtml}
         `;
         renderPlayerChart(document.getElementById('modal-trend-chart'), history);
+        modalBody.querySelectorAll('tr[data-open-match]').forEach(row => {
+          row.addEventListener('click', () => openModal('match', row.dataset.openMatch, true));
+        });
+      } else if (type === 'match') {
+        const detail = await fetchJson(`/api/matches/${encodeURIComponent(normalizedId)}`);
+        if (reqId !== modalReqId) return;
+        const m = detail.match;
+        const s = detail.summary || {};
+        const parts = detail.participants || [];
+        const shortId = (m.externalId || String(m.id)).slice(0, 12);
+        document.title = `${m.map} (${shortId}) — Match — HvN Elo`;
+        modalTitle.textContent = `${m.map} · ${m.difficulty} (${m.mode})`;
+        const resLabel = m.humansWon ? '<span class="val-pos">✓ HUMANS WIN</span>' : '<span class="val-neg">✕ NATIONS WIN</span>';
+        modalSummary.innerHTML = `
+          <span>ID: <code>${escapeHtml(shortId)}</code></span>
+          <span>Result: <strong>${resLabel}</strong></span>
+          <span>Duration: <strong>${formatDuration(m.durationSecs)}</strong></span>
+          <span>Players: <strong>${parts.length}</strong></span>
+          ${s.avgRatingBefore != null ? `<span>Avg Rating: <strong>${formatRating(s.avgRatingBefore)}</strong></span>` : ''}
+          ${s.rated ? `<span>Elo Exchanged: <strong>${Number(s.totalEloExchanged || 0).toFixed(1)}</strong></span>` : '<span><span class="badge badge-unranked">Unrated</span></span>'}
+        `;
+
+        const chartSection = s.rated && parts.some(p => p.delta != null)
+          ? `
+            <div class="chart-card">
+              <div class="chart-card-header">
+                <strong>Elo Gained / Lost</strong>
+                <span>${escapeHtml(detail.eloVersion || 'hvn-teammate-v1')}</span>
+              </div>
+              <div class="chart-wrap" style="height:${Math.max(160, Math.min(340, parts.length * 26))}px">
+                <canvas id="modal-match-chart"></canvas>
+              </div>
+            </div>
+          `
+          : `<div class="status-bar info">${escapeHtml(s.unratedReason || 'Unrated match — no Elo deltas applied.')}</div>`;
+
+        const scoreboardHtml = parts.length
+          ? `
+            <div class="modal-section-title">Match Scoreboard (${parts.length})</div>
+            <div class="modal-mini-table-wrap">
+              <table class="modal-mini-table">
+                <thead>
+                  <tr>
+                    <th class="th-center">#</th>
+                    <th class="th-left">Player</th>
+                    <th class="th-left">Clan</th>
+                    <th class="th-center">Outcome</th>
+                    <th class="th-right">Final Tiles</th>
+                    <th class="th-right">Before → After</th>
+                    <th class="th-right">Elo Δ</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${parts.map(p => `
+                    <tr class="clickable-row" data-open-player="${escapeHtml(p.externalId)}">
+                      <td class="td-center">${p.placement ? `#${p.placement}` : '—'}</td>
+                      <td class="td-left"><strong>${escapeHtml(p.name)}</strong>${p.killedAtTick ? ` <span style="color:var(--text-dim);font-size:10px" title="Eliminated at tick ${p.killedAtTick}">☠</span>` : ''}</td>
+                      <td class="td-left">${p.clanTag ? clanTagButton(p.clanTag) : '<span style="color:var(--text-dim)">—</span>'}</td>
+                      <td class="td-center ${p.won ? 'val-pos' : 'val-neg'}">${p.won ? '✓ W' : '✕ L'}</td>
+                      <td class="td-right">${p.finalTiles != null ? formatInt(p.finalTiles) : '—'}</td>
+                      <td class="td-right mono-text">${p.rated ? `${formatRating(p.ratingBefore)} → ${formatRating(p.ratingAfter)}` : '—'}</td>
+                      <td class="td-right">${p.rated ? formatDelta(p.delta) : '<span class="val-zero">Unrated</span>'}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `
+          : '<div class="status-bar info">No human participant rows found for this match.</div>';
+
+        modalBody.innerHTML = `${chartSection}${scoreboardHtml}`;
+        renderMatchSwingChart(document.getElementById('modal-match-chart'), parts);
+        modalBody.querySelectorAll('tr[data-open-player]').forEach(row => {
+          row.addEventListener('click', e => {
+            if (e.target.closest('.clan-tag-link')) return;
+            openModal('player', row.dataset.openPlayer, true);
+          });
+        });
       } else if (type === 'nation') {
         const detail = await fetchJson(`/api/nations/${encodeURIComponent(normalizedId)}`);
         if (reqId !== modalReqId) return;
@@ -1033,7 +1292,7 @@
                 </thead>
                 <tbody>
                   ${recent.map(m => `
-                    <tr>
+                    <tr class="clickable-row" data-open-match="${escapeHtml(m.externalId)}">
                       <td class="td-left"><strong>${escapeHtml(m.map)}</strong></td>
                       <td class="td-center">${escapeHtml(m.mode)}</td>
                       <td class="td-center ${!m.humansWon ? 'val-pos' : 'val-neg'}">${!m.humansWon ? 'NATIONS WIN' : 'HUMANS WIN'}</td>
@@ -1048,6 +1307,9 @@
           : '<div class="status-bar info">No recent matches recorded for this AI nation tier yet.</div>';
 
         modalBody.innerHTML = matchesHtml;
+        modalBody.querySelectorAll('tr[data-open-match]').forEach(row => {
+          row.addEventListener('click', () => openModal('match', row.dataset.openMatch, true));
+        });
       } else if (type === 'aimap') {
         const detail = await fetchJson(`/api/ai-maps/${encodeURIComponent(normalizedId)}`);
         if (reqId !== modalReqId) return;
@@ -1077,7 +1339,7 @@
                 </thead>
                 <tbody>
                   ${recent.map(m => `
-                    <tr>
+                    <tr class="clickable-row" data-open-match="${escapeHtml(m.externalId)}">
                       <td class="td-left">${escapeHtml(m.mode)}</td>
                       <td class="td-center ${!m.humansWon ? 'val-pos' : 'val-neg'}">${!m.humansWon ? 'NATIONS WIN' : 'HUMANS WIN'}</td>
                       <td class="td-left">${escapeHtml(m.humansWon ? m.winner : m.runnerUp)}</td>
@@ -1090,6 +1352,9 @@
             </div>
           `
           : '<div class="status-bar info">No recent matches recorded for this map and difficulty yet.</div>';
+        modalBody.querySelectorAll('tr[data-open-match]').forEach(row => {
+          row.addEventListener('click', () => openModal('match', row.dataset.openMatch, true));
+        });
       } else if (type === 'clan') {
         const detail = await fetchJson(`/api/clans/${encodeURIComponent(normalizedId)}`);
         if (reqId !== modalReqId) return;
@@ -1188,7 +1453,7 @@
     if (detailDialog.open) {
       detailDialog.close();
     }
-    if (updateUrl && /^\/(players|nations|clans|ai-maps)\/[^/]+/.test(window.location.pathname)) {
+    if (updateUrl && /^\/(players|nations|clans|ai-maps|matches)\/[^/]+/.test(window.location.pathname)) {
       window.navigateTo(returnPath, true);
     }
   }
@@ -1249,7 +1514,8 @@
     '/clans': { panel: 'clans', title: 'Clan Standings — HvN Elo' },
     '/matches': { panel: 'matches', title: 'Recent Matches — HvN Elo' },
     '/legal': { panel: 'legal', title: 'Legal & Disclaimer — HvN Elo' },
-    '/cookies': { panel: 'cookies', title: 'Cookies & Storage — HvN Elo' }
+    '/cookies': { panel: 'cookies', title: 'Cookies & Storage — HvN Elo' },
+    '/admin': { panel: 'admin', title: 'Admin & Theme Studio — HvN Elo' }
   };
 
   function normalizePath(path) {
@@ -1278,6 +1544,16 @@
     const nationMatch = normalized.match(/^\/nations\/([^/]+)$/);
     const clanMatch = normalized.match(/^\/clans\/([^/]+)$/);
     const aiMapMatch = normalized.match(/^\/ai-maps\/([^/]+)$/);
+    const matchDetailMatch = normalized.match(/^\/matches\/([^/]+)$/);
+
+    if (matchDetailMatch) {
+      activatePanel('matches');
+      updateActiveNav('/matches');
+      if (!state.matches.loaded) loadMatches();
+      openModal('match', decodeURIComponent(matchDetailMatch[1]), false);
+      clearSearch();
+      return;
+    }
 
     if (aiMapMatch) {
       activatePanel('ai-maps');
@@ -1326,12 +1602,14 @@
       if (route.panel === 'clans' && !state.clans.loaded) loadClans();
       if (route.panel === 'ai-maps' && !state.aiMaps.loaded) loadAiMaps();
       if (route.panel === 'matches' && !state.matches.loaded) loadMatches();
+      window.dispatchEvent(new CustomEvent('hvn:route', { detail: { path: normalized, panel: route.panel } }));
     } else {
       activatePanel('not-found');
       const pathEl = document.getElementById('not-found-path');
       if (pathEl) pathEl.textContent = normalized;
       document.title = '404 Not Found — HvN Elo';
       updateActiveNav('');
+      window.dispatchEvent(new CustomEvent('hvn:route', { detail: { path: normalized, panel: 'not-found' } }));
     }
     clearSearch();
     window.scrollTo({ top: 0, behavior: 'instant' });
@@ -1477,6 +1755,117 @@
   }
   wireTableSearch('clans-search-input', 'clans-search-clear', state.clans, loadClans);
   wireTableSearch('ai-maps-search-input', 'ai-maps-search-clear', state.aiMaps, loadAiMaps);
+  wireTableSearch('matches-search-input', 'matches-search-clear', state.matches, loadMatches);
+
+  // Matches dropdown filters
+  const matchDiffSel = document.getElementById('matches-difficulty-filter');
+  const matchWinSel = document.getElementById('matches-winner-filter');
+  if (matchDiffSel) {
+    matchDiffSel.addEventListener('change', e => {
+      state.matches.difficulty = e.target.value;
+      state.matches.offset = 0;
+      loadMatches();
+    });
+  }
+  if (matchWinSel) {
+    matchWinSel.addEventListener('change', e => {
+      state.matches.winner = e.target.value;
+      state.matches.offset = 0;
+      loadMatches();
+    });
+  }
+
+  // Starred-only toggles (Players & Clans)
+  const playersStarBtn = document.getElementById('players-starred-btn');
+  if (playersStarBtn) {
+    playersStarBtn.addEventListener('click', () => {
+      state.players.starredOnly = !state.players.starredOnly;
+      state.players.offset = 0;
+      playersStarBtn.setAttribute('aria-pressed', state.players.starredOnly ? 'true' : 'false');
+      loadPlayers();
+    });
+  }
+  const clansStarBtn = document.getElementById('clans-starred-btn');
+  if (clansStarBtn) {
+    clansStarBtn.addEventListener('click', () => {
+      state.clans.starredOnly = !state.clans.starredOnly;
+      state.clans.offset = 0;
+      clansStarBtn.setAttribute('aria-pressed', state.clans.starredOnly ? 'true' : 'false');
+      loadClans();
+    });
+  }
+
+  // Side-by-side Player Compare Modal
+  async function openCompareModal(defaultA = '', defaultB = '') {
+    destroyModalChart();
+    state.modal.open = true;
+    state.modal.type = 'compare';
+    modalTitle.textContent = 'Compare Two Players';
+    modalSummary.innerHTML = 'Compare rating curves, records, and shared Humans vs Nations lobbies.';
+    modalBody.innerHTML = `
+      <div class="compare-picker-row">
+        <input type="text" id="cmp-input-a" class="compact-input" style="flex:1;min-width:140px" placeholder="Player A ID or handle" value="${escapeHtml(defaultA)}" />
+        <input type="text" id="cmp-input-b" class="compact-input" style="flex:1;min-width:140px" placeholder="Player B ID or handle" value="${escapeHtml(defaultB)}" />
+        <button type="button" id="cmp-run-btn" class="btn-hero btn-hero-primary admin-btn-sm">Compare</button>
+      </div>
+      <div id="cmp-output" class="panel-meta">Enter two player IDs (or pick from search) and click Compare.</div>
+    `;
+    if (!detailDialog.open) detailDialog.showModal();
+
+    const runCompare = async () => {
+      const out = document.getElementById('cmp-output');
+      const a = (document.getElementById('cmp-input-a').value || '').trim();
+      const b = (document.getElementById('cmp-input-b').value || '').trim();
+      if (!a || !b) { out.textContent = 'Enter both players to compare.'; return; }
+      out.textContent = 'Loading comparison…';
+      try {
+        const data = await fetchJson(`/api/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
+        const pa = data.playerA.player;
+        const pb = data.playerB.player;
+        const sh = data.shared;
+        destroyModalChart();
+        out.innerHTML = `
+          <div class="compare-grid" style="margin-bottom:12px">
+            <div class="compare-card">
+              <h4>${escapeHtml(pa.name)} ${tierBadge(pa.tier)}</h4>
+              <div class="compare-stat-row"><span>Rank</span><strong>#${pa.rank.toLocaleString()}</strong></div>
+              <div class="compare-stat-row"><span>Rating</span><strong>${formatRating(pa.rating)}</strong></div>
+              <div class="compare-stat-row"><span>Record</span><strong>${pa.wins}W-${pa.losses}L (${pa.winRate.toFixed(1)}%)</strong></div>
+              <div class="compare-stat-row"><span>Shared Avg Δ</span><strong>${formatDelta(sh.aAvgDeltaShared)}</strong></div>
+            </div>
+            <div class="compare-card">
+              <h4>${escapeHtml(pb.name)} ${tierBadge(pb.tier)}</h4>
+              <div class="compare-stat-row"><span>Rank</span><strong>#${pb.rank.toLocaleString()}</strong></div>
+              <div class="compare-stat-row"><span>Rating</span><strong>${formatRating(pb.rating)}</strong></div>
+              <div class="compare-stat-row"><span>Record</span><strong>${pb.wins}W-${pb.losses}L (${pb.winRate.toFixed(1)}%)</strong></div>
+              <div class="compare-stat-row"><span>Shared Avg Δ</span><strong>${formatDelta(sh.bAvgDeltaShared)}</strong></div>
+            </div>
+          </div>
+          <div class="status-bar info" style="margin-bottom:12px">
+            Shared lobbies: <strong>${sh.sharedMatchesCount}</strong> (${sh.sharedWins}W-${sh.sharedLosses}L · ${sh.sharedWinRate.toFixed(1)}% win rate)
+          </div>
+          <div class="chart-card">
+            <div class="chart-card-header"><strong>Rating Progression Overlay</strong></div>
+            <div class="chart-wrap"><canvas id="modal-compare-chart"></canvas></div>
+          </div>
+        `;
+        renderCompareChart(document.getElementById('modal-compare-chart'), data.playerA.ratingHistory || [], pa.name, data.playerB.ratingHistory || [], pb.name);
+      } catch (err) {
+        out.innerHTML = `<div class="status-bar error">${escapeHtml(err.message)}</div>`;
+      }
+    };
+    const btn = document.getElementById('cmp-run-btn');
+    if (btn) btn.addEventListener('click', runCompare);
+    if (defaultA && defaultB) runCompare();
+  }
+
+  const playersCompareBtn = document.getElementById('players-compare-btn');
+  if (playersCompareBtn) {
+    playersCompareBtn.addEventListener('click', () => {
+      const firstTwo = state.players.items.slice(0, 2);
+      openCompareModal(firstTwo[0] ? firstTwo[0].externalId : '', firstTwo[1] ? firstTwo[1].externalId : '');
+    });
+  }
 
   // Optional region filter (the ingester only stores GLOBAL today, so the
   // control is not rendered; this keeps working if it is added back).
@@ -1507,15 +1896,22 @@
     });
   });
 
-  // ── Quick Filter Overlay (/) + Live Row Dim/Highlight ───────────
+  // ── Command Palette Overlay (/ or Ctrl+K) + Live Jump Search ────
   const overlay = document.getElementById('search-overlay');
   const input = document.getElementById('search-input');
+  const resultsBox = document.getElementById('search-results');
 
   function clearSearch() {
     document.querySelectorAll('tbody tr.search-dim, tbody tr.search-highlight')
       .forEach(tr => tr.classList.remove('search-dim', 'search-highlight'));
   }
-  function openSearch() { overlay.classList.remove('hidden'); input.value = ''; input.focus(); clearSearch(); }
+  function openSearch() {
+    overlay.classList.remove('hidden');
+    input.value = '';
+    if (resultsBox) { resultsBox.innerHTML = ''; resultsBox.classList.add('hidden'); }
+    input.focus();
+    clearSearch();
+  }
   function closeSearch() { overlay.classList.add('hidden'); clearSearch(); }
 
   document.getElementById('search-pill').addEventListener('click', openSearch);
@@ -1525,7 +1921,11 @@
   document.addEventListener('keydown', e => {
     const tag = (e.target && e.target.tagName) || '';
     const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
-    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable && !detailDialog.open) {
+    if (
+      ((e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isEditable) ||
+       ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) &&
+      !detailDialog.open
+    ) {
       e.preventDefault();
       openSearch();
     }
@@ -1534,20 +1934,72 @@
     }
   });
 
+  let paletteTimer = null;
   input.addEventListener('input', e => {
-    const q = e.target.value.trim().toLowerCase();
-    if (!q) { clearSearch(); return; }
+    const q = e.target.value.trim();
+    const ql = q.toLowerCase();
+    if (!ql) {
+      clearSearch();
+      if (resultsBox) { resultsBox.innerHTML = ''; resultsBox.classList.add('hidden'); }
+      return;
+    }
     const tbody = document.querySelector('.tab-panel.active tbody');
-    if (!tbody) return;
-    let first = null;
-    tbody.querySelectorAll('tr').forEach(tr => {
-      if (tr.classList.contains('table-status-row')) return;
-      const hit = tr.textContent.toLowerCase().includes(q);
-      tr.classList.toggle('search-highlight', hit);
-      tr.classList.toggle('search-dim', !hit);
-      if (hit && !first) first = tr;
-    });
-    if (first) first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (tbody) {
+      let first = null;
+      tbody.querySelectorAll('tr').forEach(tr => {
+        if (tr.classList.contains('table-status-row')) return;
+        const hit = tr.textContent.toLowerCase().includes(ql);
+        tr.classList.toggle('search-highlight', hit);
+        tr.classList.toggle('search-dim', !hit);
+        if (hit && !first) first = tr;
+      });
+      if (first) first.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    clearTimeout(paletteTimer);
+    if (resultsBox && q.length >= 2) {
+      paletteTimer = setTimeout(async () => {
+        try {
+          const [pData, cData] = await Promise.all([
+            fetchJson(`/api/players?q=${encodeURIComponent(q)}&limit=5`),
+            fetchJson(`/api/clans?q=${encodeURIComponent(q)}&limit=4`),
+          ]);
+          const chunks = [];
+          if (pData.items && pData.items.length) {
+            chunks.push('<div class="search-result-group">Players</div>');
+            chunks.push(...pData.items.map(p =>
+              `<button type="button" class="search-result-item" data-jump-type="player" data-jump-id="${escapeHtml(p.externalId)}">
+                <span><strong>${escapeHtml(p.name)}</strong> ${p.nation && p.nation !== 'Independent' ? `<span class="badge">${escapeHtml(p.nation)}</span>` : ''}</span>
+                <span class="mono-text">#${p.rank} · ${formatRating(p.rating)}</span>
+              </button>`
+            ));
+          }
+          if (cData.items && cData.items.length) {
+            chunks.push('<div class="search-result-group">Clans</div>');
+            chunks.push(...cData.items.map(c =>
+              `<button type="button" class="search-result-item" data-jump-type="clan" data-jump-id="${escapeHtml(c.tag)}">
+                <span><strong>[${escapeHtml(c.tag)}]</strong></span>
+                <span class="mono-text">${c.activePlayers} active · ${formatRating(c.avgRating)}</span>
+              </button>`
+            ));
+          }
+          if (chunks.length) {
+            resultsBox.innerHTML = chunks.join('');
+            resultsBox.classList.remove('hidden');
+            resultsBox.querySelectorAll('.search-result-item').forEach(btn => {
+              btn.addEventListener('click', () => {
+                closeSearch();
+                openModal(btn.dataset.jumpType, btn.dataset.jumpId, true);
+              });
+            });
+          } else {
+            resultsBox.innerHTML = '<div class="search-result-group">No matching players or clans</div>';
+            resultsBox.classList.remove('hidden');
+          }
+        } catch (_) {
+          // ignore transient search errors
+        }
+      }, 220);
+    }
   });
 
   // ── Background FX Toggle & Local Storage Preferences ────────────
@@ -1561,6 +2013,10 @@
     if (bgToggleLabel) bgToggleLabel.textContent = enabled ? 'BG: Shader' : 'BG: Solid';
     if (bgToggleIcon) bgToggleIcon.textContent = enabled ? 'blur_on' : 'blur_off';
   }
+  window.syncBgToggleUiExternal = enabled => {
+    bgFxEnabled = Boolean(enabled);
+    syncBgToggleUi(bgFxEnabled);
+  };
 
   let bgFxEnabled = localStorage.getItem('hvn_bg_fx') !== 'off';
   syncBgToggleUi(bgFxEnabled);
@@ -1576,6 +2032,15 @@
     });
   }
 
+  const themeModeBtn = document.getElementById('theme-mode-btn');
+  if (themeModeBtn) {
+    themeModeBtn.addEventListener('click', () => {
+      if (window.hvnTheme && typeof window.hvnTheme.toggleUserScheme === 'function') {
+        window.hvnTheme.toggleUserScheme();
+      }
+    });
+  }
+
   const clearStorageBtn = document.getElementById('clear-storage-btn');
   const clearStorageStatus = document.getElementById('clear-storage-status');
 
@@ -1584,6 +2049,7 @@
       localStorage.removeItem('hvn_favorites');
       localStorage.removeItem('hvn_tracked_handle');
       localStorage.removeItem('hvn_bg_fx');
+      localStorage.removeItem('hvn_theme_scheme');
       favorites.clear();
       trackedHandle = '';
       profileInput.value = '';
@@ -1591,6 +2057,9 @@
       syncBgToggleUi(true);
       if (typeof window.setAmbientBgEnabled === 'function') {
         window.setAmbientBgEnabled(true);
+      }
+      if (window.hvnTheme && typeof window.hvnTheme.clearUserScheme === 'function') {
+        window.hvnTheme.clearUserScheme();
       }
       if (state.players.loaded) renderPlayers();
       if (state.nations.loaded) renderNations();
@@ -1642,11 +2111,15 @@
 
   // ── Initial Boot & Periodic Health Refresh ──────────────────────
   loadHealth();
+  loadInsights();
   renderRoute(window.location.pathname);
   // Background tabs skip polling; a fresh health check runs when the tab returns.
   setInterval(() => {
     if (!document.hidden) loadHealth();
   }, 15000);
+  setInterval(() => {
+    if (!document.hidden) loadInsights();
+  }, 60000);
   setInterval(() => {
     if (!document.hidden) tickLiveRelativeTimes();
   }, 1000);

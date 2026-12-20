@@ -1,8 +1,12 @@
+pub mod admin;
 pub mod api;
+pub mod assets;
+pub mod config;
 pub mod db;
 pub mod elo;
 pub mod ingest;
 pub mod openfront;
+pub mod tuner;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +18,7 @@ use sqlx::SqlitePool;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::admin::AdminAuth;
 use crate::api::{AppState, ResponseCache};
 
 const CONTENT_SECURITY_POLICY: &str = concat!(
@@ -23,15 +28,26 @@ const CONTENT_SECURITY_POLICY: &str = concat!(
     "font-src 'self' https://fonts.gstatic.com data:; ",
     "img-src 'self' data: blob:; ",
     "connect-src 'self'; ",
+    "object-src 'none'; ",
     "frame-ancestors 'none'; ",
     "base-uri 'self'; ",
     "form-action 'self'"
 );
 
 pub fn build_app(public_dir: PathBuf, pool: SqlitePool, cache: Arc<ResponseCache>) -> Router {
+    let admin = Arc::new(AdminAuth::from_env());
+    build_app_with_admin(public_dir, pool, cache, admin)
+}
+
+pub fn build_app_with_admin(
+    public_dir: PathBuf,
+    pool: SqlitePool,
+    cache: Arc<ResponseCache>,
+    admin: Arc<AdminAuth>,
+) -> Router {
     let index_file = public_dir.join("index.html");
     let static_service = ServeDir::new(public_dir).fallback(ServeFile::new(index_file));
-    let state = AppState::new(pool, cache);
+    let state = AppState::new(pool, cache, admin);
 
     api::router(state)
         .fallback_service(static_service)
@@ -50,5 +66,17 @@ pub fn build_app(public_dir: PathBuf, pool: SqlitePool, cache: Arc<ResponseCache
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin-allow-popups"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("same-origin"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static("camera=(), geolocation=(), microphone=(), payment=()"),
         ))
 }
