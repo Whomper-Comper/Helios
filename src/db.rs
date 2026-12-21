@@ -619,6 +619,7 @@ pub struct ReplaySimulation {
     pub max_rating: f64,
     pub std_dev: f64,
     pub tiers: TierCounts,
+    pub histogram: Vec<usize>,
     pub players: Vec<SimPlayerStanding>,
     pub ranked_clans: Vec<SimClanStanding>,
 }
@@ -667,6 +668,7 @@ pub struct SimulationSummary {
     pub max_rating: f64,
     pub std_dev: f64,
     pub tiers: TierCounts,
+    pub histogram: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -973,6 +975,16 @@ pub fn simulate_replay_in_memory(
         )
     };
 
+    let mut histogram = vec![0usize; 16];
+    for &r in &ratings {
+        let idx = if r < 1100.0 {
+            0
+        } else {
+            (((r - 1100.0) / 75.0).floor() as usize + 1).min(15)
+        };
+        histogram[idx] += 1;
+    }
+
     ReplaySimulation {
         total_matches: matches.len(),
         rated_matches,
@@ -986,6 +998,7 @@ pub fn simulate_replay_in_memory(
         max_rating,
         std_dev,
         tiers,
+        histogram,
         players,
         ranked_clans,
     }
@@ -1004,6 +1017,7 @@ fn summarize_sim(sim: &ReplaySimulation) -> SimulationSummary {
         max_rating: sim.max_rating,
         std_dev: sim.std_dev,
         tiers: sim.tiers.clone(),
+        histogram: sim.histogram.clone(),
     }
 }
 
@@ -1542,6 +1556,224 @@ async fn recompute_nation(
     .await?;
 
     Ok(())
+}
+
+/// Summary returned by [`purge_deleted_players`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeSummary {
+    pub requested: usize,
+    pub players_deleted: usize,
+    pub matches_scrubbed: usize,
+    pub nations_updated: usize,
+}
+
+/// Redact matching `publicID`/`persistentID` entries inside raw OpenFront match JSON.
+/// Returns `Some(new_json)` if any player entry was modified.
+fn scrub_match_raw_json(raw_json: &str, target_ids: &HashSet<String>) -> Option<String> {
+    let mut val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let players = val
+        .get_mut("info")
+        .and_then(|i| i.get_mut("players"))
+        .and_then(serde_json::Value::as_array_mut)?;
+
+    let mut changed = false;
+    for p in players.iter_mut() {
+        let Some(obj) = p.as_object_mut() else {
+            continue;
+        };
+        let matches_public = obj
+            .get("publicID")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| target_ids.contains(s.trim()));
+        let matches_persistent = obj
+            .get("persistentID")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| target_ids.contains(s.trim()));
+
+        if matches_public || matches_persistent {
+            obj.insert(
+                "publicID".to_string(),
+                serde_json::Value::String("REDACTED".to_string()),
+            );
+            obj.insert(
+                "username".to_string(),
+                serde_json::Value::String("REDACTED".to_string()),
+            );
+            obj.insert("clanTag".to_string(), serde_json::Value::Null);
+            if obj.get("persistentID").is_some_and(|v| !v.is_null()) {
+                obj.insert("persistentID".to_string(), serde_json::Value::Null);
+            }
+            changed = true;
+        }
+    }
+
+    if changed {
+        serde_json::to_string(&val).ok()
+    } else {
+        None
+    }
+}
+
+/// Permanently purge deleted OpenFront players from SQLite in compliance with the
+/// OpenFront.io data-deletion policy:
+/// - Removes rows from `players` (FK cascade removes `match_participants` & `rating_history`).
+/// - Scrubs matching `publicID`, `persistentID`, `username`, and `clanTag` entries in
+///   `matches.raw_json` (including unrated matches) and refreshes match labels so
+///   `--replay` and `/api/matches/:id` never resurrect deleted accounts.
+/// - Recomputes affected clan aggregates and removes empty clan rows.
+pub async fn purge_deleted_players(
+    pool: &SqlitePool,
+    public_ids: &[String],
+) -> Result<PurgeSummary, sqlx::Error> {
+    let target_ids: HashSet<String> = public_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("REDACTED"))
+        .map(ToOwned::to_owned)
+        .collect();
+
+    if target_ids.is_empty() {
+        return Ok(PurgeSummary::default());
+    }
+
+    let ordered_ids: Vec<String> = target_ids.iter().cloned().collect();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut tx = pool.begin().await?;
+
+    // 1. Find matching player rows and touched clans.
+    let mut player_ids: Vec<i64> = Vec::new();
+    let mut touched_nations: HashSet<i64> = HashSet::new();
+    for chunk in ordered_ids.chunks(400) {
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT id, nation_id FROM players WHERE external_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(id);
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        for r in rows {
+            player_ids.push(r.get("id"));
+            if let Some(nid) = r.get::<Option<i64>, _>("nation_id") {
+                touched_nations.insert(nid);
+            }
+        }
+    }
+
+    // 2. Collect affected match IDs from `match_participants` (rated matches).
+    let mut match_ids: HashSet<i64> = HashSet::new();
+    for chunk in player_ids.chunks(400) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT DISTINCT match_id FROM match_participants WHERE player_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for pid in chunk {
+            sep.push_bind(*pid);
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        for r in rows {
+            match_ids.insert(r.get("match_id"));
+        }
+    }
+
+    // Also find matches via `INSTR(raw_json, ?)` to catch unrated lobbies with no participant rows.
+    for chunk in ordered_ids.chunks(40) {
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT id FROM matches WHERE ");
+        for (idx, id) in chunk.iter().enumerate() {
+            if idx > 0 {
+                qb.push(" OR ");
+            }
+            qb.push("INSTR(raw_json, ");
+            qb.push_bind(id);
+            qb.push(") > 0");
+        }
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        for r in rows {
+            match_ids.insert(r.get("id"));
+        }
+    }
+
+    // 3. Scrub `matches.raw_json` and refresh winner/runner-up labels when modified.
+    let mut matches_scrubbed = 0usize;
+    let sorted_match_ids: Vec<i64> = match_ids.into_iter().collect();
+    for chunk in sorted_match_ids.chunks(200) {
+        let mut qb = QueryBuilder::<Sqlite>::new("SELECT id, raw_json FROM matches WHERE id IN (");
+        let mut sep = qb.separated(", ");
+        for mid in chunk {
+            sep.push_bind(*mid);
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        for r in rows {
+            let mid: i64 = r.get("id");
+            let raw_json: String = r.get("raw_json");
+            let Some(scrubbed) = scrub_match_raw_json(&raw_json, &target_ids) else {
+                continue;
+            };
+            if let Ok(parsed) = openfront::parse_game_detail(&scrubbed, None) {
+                sqlx::query(
+                    "UPDATE matches
+                     SET raw_json = ?1, winner_label = ?2, runner_up_label = ?3
+                     WHERE id = ?4",
+                )
+                .bind(&scrubbed)
+                .bind(&parsed.winner_label)
+                .bind(&parsed.runner_up_label)
+                .bind(mid)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query("UPDATE matches SET raw_json = ?1 WHERE id = ?2")
+                    .bind(&scrubbed)
+                    .bind(mid)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            matches_scrubbed += 1;
+        }
+    }
+
+    // 4. Delete player rows (FK cascade removes `match_participants` & `rating_history`).
+    let mut players_deleted = 0usize;
+    for chunk in player_ids.chunks(400) {
+        let mut qb = QueryBuilder::<Sqlite>::new("DELETE FROM players WHERE id IN (");
+        let mut sep = qb.separated(", ");
+        for pid in chunk {
+            sep.push_bind(*pid);
+        }
+        sep.push_unseparated(")");
+        let res = qb.build().execute(&mut *tx).await?;
+        players_deleted += res.rows_affected() as usize;
+    }
+
+    // 5. Recompute affected clan aggregates and drop empty clans.
+    let mut nations_updated = 0usize;
+    for nid in touched_nations {
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM players WHERE nation_id = ?1")
+                .bind(nid)
+                .fetch_one(&mut *tx)
+                .await?;
+        if remaining == 0 {
+            sqlx::query("DELETE FROM nations WHERE id = ?1")
+                .bind(nid)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            recompute_nation(&mut tx, nid, &now).await?;
+        }
+        nations_updated += 1;
+    }
+
+    tx.commit().await?;
+    Ok(PurgeSummary {
+        requested: target_ids.len(),
+        players_deleted,
+        matches_scrubbed,
+        nations_updated,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4072,5 +4304,102 @@ mod tests {
                 .unwrap();
             assert!((dp.rating - sp.rating).abs() < 0.01);
         }
+    }
+
+    #[tokio::test]
+    async fn purge_deleted_players_scrubs_rated_unrated_and_prevents_replay_resurrection() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let rated_raw = r#"{
+            "info": {
+                "gameID": "purgeRated1",
+                "config": { "gameMap": "World", "gameMode": "Team", "difficulty": "Hard", "maxPlayers": 5 },
+                "start": 1793500000000,
+                "end": 1793500500000,
+                "num_turns": 5000,
+                "winner": ["team", "Humans", "c1"],
+                "players": [
+                    { "clientID": "c1", "publicID": "delPub1", "username": "SecretGuy", "clanTag": "SOLO", "team": "Humans", "stats": { "attacks": ["100000", "50000"], "gold": ["900000"], "tiles": ["20000"], "finalTiles": "18000" } },
+                    { "clientID": "c2", "publicID": "keep2", "username": "Bravo", "clanTag": "KEEP", "team": "Humans", "stats": { "attacks": ["80000", "40000"], "gold": ["700000"], "tiles": ["18000"], "finalTiles": "12000" } },
+                    { "clientID": "c3", "publicID": "keep3", "username": "Charlie", "clanTag": "KEEP", "team": "Humans", "stats": { "attacks": ["60000", "30000"], "gold": ["500000"], "tiles": ["14000"], "finalTiles": "9000" } },
+                    { "clientID": "c4", "publicID": "keep4", "username": "Delta", "team": "Humans", "stats": { "attacks": ["40000", "20000"], "gold": ["300000"], "tiles": ["10000"], "finalTiles": "6000" } },
+                    { "clientID": "c5", "publicID": "keep5", "username": "Echo", "team": "Humans", "stats": { "attacks": ["20000", "10000"], "gold": ["100000"], "tiles": ["6000"], "finalTiles": "3000" } },
+                    { "clientID": "c6", "publicID": "keep6", "username": "Foxtrot", "team": "Humans", "stats": { "attacks": ["15000", "8000"], "gold": ["80000"], "tiles": ["5000"], "finalTiles": "2000" } }
+                ]
+            }
+        }"#;
+        let unrated_raw = r#"{
+            "info": {
+                "gameID": "purgeUnrated1",
+                "config": { "gameMap": "Europe", "gameMode": "Team", "difficulty": "Easy", "maxPlayers": 2, "infiniteGold": true },
+                "start": 1793500600000,
+                "end": 1793500900000,
+                "num_turns": 3000,
+                "winner": ["team", "Humans", "u1"],
+                "players": [
+                    { "clientID": "u1", "publicID": "delPub1", "username": "SecretGuy", "clanTag": "SOLO", "team": "Humans", "stats": { "finalTiles": "5000" } },
+                    { "clientID": "u2", "publicID": "keep2", "username": "Bravo", "team": "Humans", "stats": { "finalTiles": "2000" } }
+                ]
+            }
+        }"#;
+
+        let p1 = openfront::parse_game_detail(rated_raw, None).unwrap();
+        let p2 = openfront::parse_game_detail(unrated_raw, None).unwrap();
+        assert!(ingest_match(&pool, &p1).await.unwrap());
+        assert!(ingest_match(&pool, &p2).await.unwrap());
+
+        let summary =
+            purge_deleted_players(&pool, &["delPub1".to_string(), "REDACTED".to_string()])
+                .await
+                .unwrap();
+        assert_eq!(summary.requested, 1);
+        assert_eq!(summary.players_deleted, 1);
+        assert_eq!(summary.matches_scrubbed, 2);
+        assert_eq!(summary.nations_updated, 1);
+
+        // Player, participant, history, and empty SOLO clan are gone.
+        assert!(get_player_detail(&pool, "delPub1").await.unwrap().is_none());
+        assert!(get_clan_detail(&pool, "SOLO").await.unwrap().is_none());
+
+        // Raw JSON and labels on both rated & unrated matches no longer contain deleted info.
+        let rows = sqlx::query("SELECT external_id, winner_label, raw_json FROM matches")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for r in rows {
+            let ext: String = r.get("external_id");
+            let label: String = r.get("winner_label");
+            let raw: String = r.get("raw_json");
+            assert!(
+                !raw.contains("delPub1"),
+                "raw_json leaked publicID in {ext}"
+            );
+            assert!(
+                !raw.contains("SecretGuy"),
+                "raw_json leaked username in {ext}"
+            );
+            assert!(!raw.contains("SOLO"), "raw_json leaked clanTag in {ext}");
+            assert!(
+                !label.contains("SecretGuy"),
+                "winner_label leaked username in {ext}"
+            );
+        }
+
+        // Unrated match detail fallback displays REDACTED.
+        let unrated_detail = get_match_detail(&pool, "purgeUnrated1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            unrated_detail
+                .participants
+                .iter()
+                .all(|p| p.external_id != "delPub1" && p.name != "SecretGuy")
+        );
+
+        // Full replay must not resurrect the deleted player or clan (5 remaining active players).
+        let replay = replay_all_matches(&pool).await.unwrap();
+        assert_eq!(replay.players, 5);
+        assert!(get_player_detail(&pool, "delPub1").await.unwrap().is_none());
+        assert!(get_clan_detail(&pool, "SOLO").await.unwrap().is_none());
     }
 }

@@ -4,16 +4,22 @@
 //! 1. Chronological backfill starting from the hard floor `2026-11-01T00:00:00Z` -> now.
 //! 2. Automatic transition to a continuous live polling loop.
 //! 3. Pre-filters known `external_id`s against SQLite before fetching `/public/game/{id}?turns=false`.
-//! 4. Strictly honors OpenFront's ~200 req / 10 s guideline via a shared 10-second
-//!    sliding-window rate limiter (default 150 req / 10 s, hard ceiling 180 req / 10 s),
+//! 4. Strictly honors OpenFront's rate limits via a shared 10-second sliding-window
+//!    rate limiter (with API key: default 150 req / 10 s, hard ceiling 180 req / 10 s vs.
+//!    250 req / 10 s limit; without API key: capped at 8 req / 10 s vs. 60 req / min limit),
 //!    smooth request pacing, bounded worker concurrency, and 429/5xx backoff.
+//! 5. Polls `GET /public/players/recently-deleted` on startup and every 6 hours (configurable)
+//!    to comply with OpenFront's data-deletion policy.
 
 use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
+use serde::Deserialize;
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -26,19 +32,27 @@ use crate::openfront::{self, ParsedMatch, PublicGameListItem};
 /// Hard chronological floor for HvN ingestion (Nov 1, 2026 UTC).
 pub const HARD_START_FLOOR: &str = "2026-11-01T00:00:00Z";
 pub const DEFAULT_API_BASE: &str = "https://api.openfront.io";
-pub const USER_AGENT: &str =
-    "HvN-Elo/0.2 (unofficial community tracker; rate-limited <200 req/10s)";
+pub const USER_AGENT: &str = "HvN-Elo/0.2 (unofficial community tracker; rate-limited)";
 
-/// OpenFront.io guideline window: ~200 requests per 10 seconds.
+/// OpenFront.io guideline window: 250 req / 10 s with an API key, 60 req / min without.
 pub const RATE_WINDOW: Duration = Duration::from_secs(10);
-/// Hard safety ceiling strictly below 200 req / 10 s (10% headroom for clock skew & retries).
+/// Hard safety ceiling strictly below 250 req / 10 s (headroom for clock skew & retries).
 pub const MAX_ALLOWED_REQ_PER_10S: u32 = 180;
-/// Polite default rate: 150 req / 10 s (~15 req/s).
+/// Polite default rate when an API key is configured: 150 req / 10 s (~15 req/s).
 pub const DEFAULT_MAX_REQ_PER_10S: u32 = 150;
+/// Safe default & ceiling when NO API key is configured (48 req/min < 60 req/min limit).
+pub const UNKEYED_MAX_REQ_PER_10S: u32 = 8;
 pub const DEFAULT_CONCURRENCY: usize = 8;
 pub const DEFAULT_LIVE_POLL_SECS: u64 = 60;
+/// Default interval for polling `/public/players/recently-deleted` (6 hours; policy asks daily).
+pub const DEFAULT_DELETED_POLL_SECS: u64 = 6 * 3600;
+pub const MIN_DELETED_POLL_SECS: u64 = 300;
+/// `sync_state` key storing the last deletion-sync watermark (RFC 3339).
+pub const DELETED_CURSOR_KEY: &str = "deleted_players_cursor";
+/// OpenFront rejects `since` values older than 7 days; leave a 1-hour safety margin.
+const MAX_DELETED_SINCE_AGE_SECS: i64 = (7 * 24 - 1) * 3600;
 
-const DEFAULT_PAGE_LIMIT: usize = 500;
+const DEFAULT_PAGE_LIMIT: usize = 1000;
 const WINDOW_HOURS: i64 = 24;
 const LIVE_OVERLAP_MINUTES: i64 = 30;
 const DETAIL_BATCH_SIZE: usize = 24;
@@ -51,65 +65,119 @@ const MAX_RETRY_CYCLES: u32 = 10;
 const MAX_RETRY_IDS: usize = 5000;
 const RETRY_PER_CYCLE: usize = 200;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IngestConfig {
     pub api_base: String,
+    pub api_key: Option<String>,
+    pub user_agent: String,
     pub max_req_per_10s: u32,
     pub concurrency: usize,
     pub live_poll_interval: Duration,
+    pub deleted_poll_interval: Duration,
     pub start_floor: DateTime<Utc>,
+}
+
+impl fmt::Debug for IngestConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IngestConfig")
+            .field("api_base", &self.api_base)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("user_agent", &self.user_agent)
+            .field("max_req_per_10s", &self.max_req_per_10s)
+            .field("concurrency", &self.concurrency)
+            .field("live_poll_interval", &self.live_poll_interval)
+            .field("deleted_poll_interval", &self.deleted_poll_interval)
+            .field("start_floor", &self.start_floor)
+            .finish()
+    }
 }
 
 impl Default for IngestConfig {
     fn default() -> Self {
         Self {
             api_base: DEFAULT_API_BASE.to_string(),
-            max_req_per_10s: DEFAULT_MAX_REQ_PER_10S,
+            api_key: None,
+            user_agent: USER_AGENT.to_string(),
+            max_req_per_10s: UNKEYED_MAX_REQ_PER_10S,
             concurrency: DEFAULT_CONCURRENCY,
             live_poll_interval: Duration::from_secs(DEFAULT_LIVE_POLL_SECS),
+            deleted_poll_interval: Duration::from_secs(DEFAULT_DELETED_POLL_SECS),
             start_floor: hard_start_floor(),
         }
     }
 }
 
+/// Entry returned by `GET /public/players/recently-deleted`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentlyDeletedPlayer {
+    pub public_id: String,
+    pub deleted_at: String,
+}
+
 impl IngestConfig {
     pub fn from_env() -> Self {
-        let api_base = std::env::var("OPENFRONT_API_BASE")
-            .ok()
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let api_base = lookup("OPENFRONT_API_BASE")
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
             .trim_end_matches('/')
             .to_string();
 
-        let max_req_per_10s = std::env::var("INGEST_MAX_REQ_PER_10S")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
+        let api_key = lookup("OPENFRONT_API_KEY")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let user_agent = lookup("OPENFRONT_USER_AGENT")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| USER_AGENT.to_string());
+
+        let (default_rate, max_rate) = if api_key.is_some() {
+            (DEFAULT_MAX_REQ_PER_10S, MAX_ALLOWED_REQ_PER_10S)
+        } else {
+            (UNKEYED_MAX_REQ_PER_10S, UNKEYED_MAX_REQ_PER_10S)
+        };
+
+        let max_req_per_10s = lookup("INGEST_MAX_REQ_PER_10S")
+            .and_then(|v| v.trim().parse::<u32>().ok())
             .or_else(|| {
-                std::env::var("INGEST_MAX_RPS")
-                    .ok()
-                    .and_then(|v| v.parse::<u32>().ok())
+                lookup("INGEST_MAX_RPS")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
                     .map(|rps| rps.saturating_mul(10))
             })
-            .unwrap_or(DEFAULT_MAX_REQ_PER_10S)
-            .clamp(1, MAX_ALLOWED_REQ_PER_10S);
+            .unwrap_or(default_rate)
+            .clamp(1, max_rate);
 
-        let concurrency = std::env::var("INGEST_CONCURRENCY")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        let concurrency = lookup("INGEST_CONCURRENCY")
+            .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_CONCURRENCY)
             .clamp(1, 16);
 
-        let live_poll_secs = std::env::var("INGEST_LIVE_POLL_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        let live_poll_secs = lookup("INGEST_LIVE_POLL_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_LIVE_POLL_SECS)
             .max(15);
 
+        let deleted_poll_secs = lookup("INGEST_DELETED_POLL_SECS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_DELETED_POLL_SECS)
+            .max(MIN_DELETED_POLL_SECS);
+
         Self {
             api_base,
+            api_key,
+            user_agent,
             max_req_per_10s,
             concurrency,
             live_poll_interval: Duration::from_secs(live_poll_secs),
+            deleted_poll_interval: Duration::from_secs(deleted_poll_secs),
             start_floor: hard_start_floor(),
         }
     }
@@ -241,12 +309,41 @@ pub struct OpenFrontClient {
     http: Client,
     api_base: String,
     limiter: Arc<RateLimiter>,
+    has_api_key: bool,
 }
 
 impl OpenFrontClient {
     pub fn new(api_base: String, max_req_per_10s: u32) -> Result<Self, reqwest::Error> {
+        Self::with_auth(api_base, max_req_per_10s, None, USER_AGENT.to_string())
+    }
+
+    pub fn with_auth(
+        api_base: String,
+        max_req_per_10s: u32,
+        api_key: Option<String>,
+        user_agent: String,
+    ) -> Result<Self, reqwest::Error> {
+        let mut default_headers = HeaderMap::new();
+        let cleaned_key = api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        let has_api_key = cleaned_key.is_some();
+        if let Some(key) = cleaned_key {
+            let mut hv = HeaderValue::from_str(&format!("Bearer {key}"))
+                .expect("OPENFRONT_API_KEY contains invalid HTTP header characters");
+            hv.set_sensitive(true);
+            default_headers.insert(header::AUTHORIZATION, hv);
+        }
+
+        let ua = if user_agent.trim().is_empty() {
+            USER_AGENT.to_string()
+        } else {
+            user_agent.trim().to_string()
+        };
+
         let http = Client::builder()
-            .user_agent(USER_AGENT)
+            .user_agent(ua)
+            .default_headers(default_headers)
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30))
             .build()?;
@@ -254,6 +351,7 @@ impl OpenFrontClient {
             http,
             api_base,
             limiter: Arc::new(RateLimiter::new(max_req_per_10s)),
+            has_api_key,
         })
     }
 
@@ -284,6 +382,14 @@ impl OpenFrontClient {
                     if status == StatusCode::NOT_FOUND {
                         debug!(%url, "OpenFront returned 404; skipping");
                         return Ok(None);
+                    }
+                    if status == StatusCode::UNAUTHORIZED {
+                        warn!(%url, has_api_key = self.has_api_key, "OpenFront returned 401; check OPENFRONT_API_KEY (keys expire after 90 days)");
+                        return Err(format!("HTTP {status} for {url}"));
+                    }
+                    if status == StatusCode::FORBIDDEN {
+                        warn!(%url, has_api_key = self.has_api_key, "OpenFront returned 403; verify OPENFRONT_USER_AGENT matches your registered bot name");
+                        return Err(format!("HTTP {status} for {url}"));
                     }
                     if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                         let retry_after = r
@@ -326,7 +432,7 @@ impl OpenFrontClient {
         }
     }
 
-    /// Paginate `GET /public/games?type=Public&playerTeams=Humans+Vs+Nations&limit=500`
+    /// Paginate `GET /public/games?type=Public&playerTeams=Humans+Vs+Nations&limit=1000`
     /// using `after=${start},${game}` cursor pagination over `[window_start, window_end]`.
     pub async fn fetch_games_window(
         &self,
@@ -413,6 +519,100 @@ impl OpenFrontClient {
         let query = [("turns", "false".to_string())];
         self.get_text_with_retry(&url, &query, shutdown).await
     }
+
+    /// Fetch players deleted within the last 7 days via
+    /// `GET /public/players/recently-deleted[?since=...]`.
+    pub async fn fetch_recently_deleted_players(
+        &self,
+        since: Option<DateTime<Utc>>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Vec<RecentlyDeletedPlayer>, String> {
+        let url = format!("{}/public/players/recently-deleted", self.api_base);
+        let min_allowed = Utc::now() - ChronoDuration::seconds(MAX_DELETED_SINCE_AGE_SECS);
+        let usable_since = since.filter(|dt| *dt >= min_allowed);
+
+        let body_opt = if let Some(dt) = usable_since {
+            let since_str = dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let query = [("since", since_str)];
+            match self.get_text_with_retry(&url, &query, shutdown).await {
+                Ok(b) => b,
+                Err(e) if e.starts_with("HTTP 400") => {
+                    warn!(
+                        "recently-deleted rejected `since` parameter (400); retrying full 7-day window"
+                    );
+                    self.get_text_with_retry(&url, &[], shutdown).await?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.get_text_with_retry(&url, &[], shutdown).await?
+        };
+
+        let Some(body) = body_opt else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_str(&body)
+            .map_err(|e| format!("failed to parse /public/players/recently-deleted JSON: {e}"))
+    }
+}
+
+/// Sync OpenFront's recently-deleted player feed and purge matching records from SQLite
+/// (including scrubbing `matches.raw_json` so `--replay` can never resurrect deleted players).
+pub async fn sync_recently_deleted_players(
+    client: &OpenFrontClient,
+    pool: &SqlitePool,
+    cache: &ResponseCache,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<db::PurgeSummary, String> {
+    let since = db::get_sync_state(pool, DELETED_CURSOR_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+
+    let deleted = client
+        .fetch_recently_deleted_players(since, shutdown)
+        .await?;
+
+    let mut max_deleted_at: Option<DateTime<Utc>> = None;
+    let mut ids: Vec<String> = Vec::with_capacity(deleted.len());
+    for entry in deleted {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&entry.deleted_at) {
+            let utc = dt.with_timezone(&Utc);
+            max_deleted_at = Some(match max_deleted_at {
+                Some(prev) if prev > utc => prev,
+                _ => utc,
+            });
+        }
+        ids.push(entry.public_id);
+    }
+
+    let summary = db::purge_deleted_players(pool, &ids)
+        .await
+        .map_err(|e| format!("failed to purge deleted players from SQLite: {e}"))?;
+
+    if summary.players_deleted > 0 || summary.matches_scrubbed > 0 {
+        cache.invalidate_all().await;
+    }
+
+    // Use newest returned deletedAt when present, otherwise now minus 1m buffer for clock skew.
+    let next_cursor = max_deleted_at
+        .unwrap_or_else(|| Utc::now() - ChronoDuration::minutes(1))
+        .min(Utc::now());
+    let cursor_iso = next_cursor.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = db::set_sync_state(pool, DELETED_CURSOR_KEY, &cursor_iso).await;
+
+    info!(
+        requested = summary.requested,
+        players_deleted = summary.players_deleted,
+        matches_scrubbed = summary.matches_scrubbed,
+        nations_updated = summary.nations_updated,
+        cursor = %cursor_iso,
+        "completed recently-deleted players sync"
+    );
+
+    Ok(summary)
 }
 
 fn compute_backoff(attempt: u32) -> Duration {
@@ -666,7 +866,12 @@ pub async fn run_poller(
     cfg: IngestConfig,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let client = match OpenFrontClient::new(cfg.api_base.clone(), cfg.max_req_per_10s) {
+    let client = match OpenFrontClient::with_auth(
+        cfg.api_base.clone(),
+        cfg.max_req_per_10s,
+        cfg.api_key.clone(),
+        cfg.user_agent.clone(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             warn!(error = %e, "failed to initialize OpenFront HTTP client; poller exiting");
@@ -676,12 +881,31 @@ pub async fn run_poller(
 
     info!(
         api_base = %cfg.api_base,
+        has_api_key = cfg.api_key.is_some(),
+        user_agent = %cfg.user_agent,
         max_req_per_10s = cfg.max_req_per_10s,
         concurrency = cfg.concurrency,
         start_floor = %cfg.start_floor.to_rfc3339(),
         live_poll_secs = cfg.live_poll_interval.as_secs(),
+        deleted_poll_secs = cfg.deleted_poll_interval.as_secs(),
         "starting OpenFront HvN background poller"
     );
+
+    if cfg.api_key.is_none() {
+        warn!(
+            max_req_per_10s = cfg.max_req_per_10s,
+            "OPENFRONT_API_KEY is not set; running in unkeyed rate-limit mode (<60 req/min)"
+        );
+    }
+
+    // Run an initial deletion-policy sync at startup before entering backfill/live polling.
+    if !*shutdown.borrow()
+        && let Err(e) = sync_recently_deleted_players(&client, &pool, &cache, &mut shutdown).await
+        && !*shutdown.borrow()
+    {
+        warn!(error = %e, "initial recently-deleted players sync failed; will retry later");
+    }
+    let mut last_deleted_sync = Instant::now();
 
     let mut cursor = load_cursor(&pool, "backfill_cursor", cfg.start_floor).await;
     // Only report "backfill" when there is real catch-up work (avoids live -> backfill
@@ -752,6 +976,16 @@ pub async fn run_poller(
         if *shutdown.borrow() {
             info!("poller received shutdown in live mode");
             return;
+        }
+
+        if last_deleted_sync.elapsed() >= cfg.deleted_poll_interval {
+            if let Err(e) =
+                sync_recently_deleted_players(&client, &pool, &cache, &mut shutdown).await
+                && !*shutdown.borrow()
+            {
+                warn!(error = %e, "scheduled recently-deleted players sync failed; will retry");
+            }
+            last_deleted_sync = Instant::now();
         }
 
         retry_failed_games(&client, &pool, &cache, &mut shutdown).await;
@@ -1068,6 +1302,125 @@ mod tests {
             .await
             .unwrap();
         assert!(known.contains("gBack"));
+
+        server_handle.abort();
+    }
+
+    #[test]
+    fn ingest_config_enforces_unkeyed_vs_keyed_limits_and_redacts_debug() {
+        let unkeyed = IngestConfig::from_lookup(|k| match k {
+            "INGEST_MAX_REQ_PER_10S" => Some("150".to_string()),
+            _ => None,
+        });
+        assert!(unkeyed.api_key.is_none());
+        assert_eq!(unkeyed.max_req_per_10s, UNKEYED_MAX_REQ_PER_10S);
+        assert_eq!(unkeyed.user_agent, USER_AGENT);
+
+        let secret = "ofdata_super_secret_test_value";
+        let keyed = IngestConfig::from_lookup(|k| match k {
+            "OPENFRONT_API_KEY" => Some(secret.to_string()),
+            "OPENFRONT_USER_AGENT" => Some("helios2".to_string()),
+            "INGEST_MAX_REQ_PER_10S" => Some("500".to_string()),
+            _ => None,
+        });
+        assert_eq!(keyed.api_key.as_deref(), Some(secret));
+        assert_eq!(keyed.user_agent, "helios2");
+        assert_eq!(keyed.max_req_per_10s, MAX_ALLOWED_REQ_PER_10S);
+        let debug_str = format!("{keyed:?}");
+        assert!(!debug_str.contains(secret));
+        assert!(debug_str.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn client_sends_bearer_auth_and_bot_user_agent_and_syncs_deleted_players() {
+        use axum::extract::Query;
+        use axum::http::{HeaderMap, StatusCode as AxumStatus};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+
+        let mock = Router::new().route(
+            "/public/players/recently-deleted",
+            get(
+                move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
+                    let c = attempts_clone.clone();
+                    async move {
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some("Bearer ofdata_mock_key")
+                        );
+                        assert_eq!(
+                            headers.get("user-agent").and_then(|v| v.to_str().ok()),
+                            Some("helios2")
+                        );
+                        let n = c.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 && params.contains_key("since") {
+                            // Simulate API rejecting a stale `since` cursor.
+                            return AxumStatus::BAD_REQUEST.into_response();
+                        }
+                        Json(serde_json::json!([
+                            { "publicId": "del1", "deletedAt": "2026-12-20T12:00:00.000Z" }
+                        ]))
+                        .into_response()
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let pool = db::init_pool("sqlite::memory:").await.unwrap();
+        let raw = r#"{
+            "info": {
+                "gameID": "gDelTest",
+                "config": { "gameMap": "World", "difficulty": "Hard", "maxPlayers": 2 },
+                "players": [{ "clientID": "c1", "username": "GonePlayer", "publicID": "del1" }],
+                "start": 1793492100000,
+                "end": 1793492520000,
+                "duration": 420,
+                "winner": ["team", "Humans", "c1"]
+            }
+        }"#;
+        let parsed = openfront::parse_game_detail(raw, None).unwrap();
+        db::ingest_match(&pool, &parsed).await.unwrap();
+
+        // Seed a recent cursor that triggers the simulated HTTP 400 retry without `since`.
+        let recent_iso = (Utc::now() - ChronoDuration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        db::set_sync_state(&pool, DELETED_CURSOR_KEY, &recent_iso)
+            .await
+            .unwrap();
+
+        let client = OpenFrontClient::with_auth(
+            format!("http://{addr}"),
+            DEFAULT_MAX_REQ_PER_10S,
+            Some("ofdata_mock_key".to_string()),
+            "helios2".to_string(),
+        )
+        .unwrap();
+        let cache = ResponseCache::default();
+        let (_tx, mut rx) = watch::channel(false);
+
+        let summary = sync_recently_deleted_players(&client, &pool, &cache, &mut rx)
+            .await
+            .unwrap();
+        assert_eq!(summary.requested, 1);
+        assert_eq!(summary.matches_scrubbed, 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let stored_cursor = db::get_sync_state(&pool, DELETED_CURSOR_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_cursor, "2026-12-20T12:00:00Z");
 
         server_handle.abort();
     }

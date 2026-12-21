@@ -49,7 +49,7 @@
               <strong><span class="material-symbols-outlined" style="font-size:16px;color:var(--accent-blue);vertical-align:-3px" aria-hidden="true">sync</span> Live API Sync</strong>
               <span class="badge" id="sync-pop-mode">checking</span>
             </div>
-            <p class="sync-popover-desc" id="sync-pop-desc">Rate-limited OpenFront.io poller (&lt;200 req / 10 s) syncing public HvN matches from Nov 1, 2026 onward.</p>
+            <p class="sync-popover-desc" id="sync-pop-desc">Rate-limited OpenFront.io poller syncing public HvN matches from Nov 1, 2026 onward using cached summaries (<code>?turns=false</code>) and daily deleted-player checks.</p>
             <dl class="sync-popover-stats">
               <div><dt>Last Sync</dt><dd id="sync-pop-time">—</dd></div>
               <div><dt>Cursor</dt><dd id="sync-pop-cursor">—</dd></div>
@@ -446,9 +446,9 @@
           </article>
 
           <article class="legal-card sleek-card">
-            <h3><span class="material-symbols-outlined" style="color:var(--accent-purp)">shield</span> Public API Caching &amp; Privacy</h3>
-            <p>HvN Elo caches public Humans vs Nations match summaries, clan tags, and aggregate leaderboard statistics fetched from OpenFront.io's public API within their rate-limit guidelines (&lt;200 requests / 10 s).</p>
-            <p>No user accounts, passwords, emails, or personal tracking profiles are collected. Content is provided "as is" without warranty regarding uptime or rating accuracy.</p>
+            <h3><span class="material-symbols-outlined" style="color:var(--accent-purp)">shield</span> Public API Caching, Deletion &amp; Privacy</h3>
+            <p>HvN Elo caches public Humans vs Nations match summaries (<code>?turns=false</code>), clan tags, and derived leaderboard statistics from OpenFront.io's public API within their rate limits and Terms of Service. Raw match payloads are retained internally only for deterministic Elo recalculation — never exported or redistributed in bulk, and never used for AI/ML training or evaluation.</p>
+            <p>In compliance with OpenFront.io's data-deletion policy, we automatically sync with <code>/public/players/recently-deleted</code> and purge deleted accounts from player profiles, ratings, and stored match records. No user accounts, passwords, emails, or personal tracking profiles are collected. Content is provided "as is" without warranty regarding uptime or rating accuracy.</p>
           </article>
 
           <article class="legal-card sleek-card">

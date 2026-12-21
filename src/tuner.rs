@@ -28,7 +28,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -120,9 +120,11 @@ pub const KNOWN_ENV_KEYS: &[&str] = &[
     // OpenFront Poller
     "INGEST_ENABLED",
     "OPENFRONT_API_BASE",
+    "OPENFRONT_USER_AGENT",
     "INGEST_MAX_REQ_PER_10S",
     "INGEST_CONCURRENCY",
     "INGEST_LIVE_POLL_SECS",
+    "INGEST_DELETED_POLL_SECS",
     // Clan Standing Rules
     "MIN_CLAN_PLAYERS",
     "CLAN_ACTIVE_DAYS",
@@ -148,6 +150,13 @@ pub const KNOWN_ENV_KEYS: &[&str] = &[
     "ELO_PLACEMENT_GAMES",
     "ELO_K_PLACEMENT",
     "ELO_K_NORMAL",
+    // Remote SSH Production VM (Host Only)
+    "DEPLOY_HOST",
+    "DEPLOY_USER",
+    "DEPLOY_PORT",
+    "DEPLOY_SSH_KEY_PATH",
+    "DEPLOY_REMOTE_ENV",
+    "DEPLOY_REMOTE_SERVICE",
 ];
 
 const CONTRIBUTOR_ALLOWED_KEYS: &[&str] = &[
@@ -174,6 +183,13 @@ const CONTRIBUTOR_ALLOWED_KEYS: &[&str] = &[
     "ELO_PLACEMENT_GAMES",
     "ELO_K_PLACEMENT",
     "ELO_K_NORMAL",
+    // Remote SSH Production VM (Host Only)
+    "DEPLOY_HOST",
+    "DEPLOY_USER",
+    "DEPLOY_PORT",
+    "DEPLOY_SSH_KEY_PATH",
+    "DEPLOY_REMOTE_ENV",
+    "DEPLOY_REMOTE_SERVICE",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -455,6 +471,10 @@ fn default_env_map() -> BTreeMap<String, String> {
         ingest::DEFAULT_API_BASE.to_string(),
     );
     map.insert(
+        "OPENFRONT_USER_AGENT".to_string(),
+        ingest::USER_AGENT.to_string(),
+    );
+    map.insert(
         "INGEST_MAX_REQ_PER_10S".to_string(),
         ingest::DEFAULT_MAX_REQ_PER_10S.to_string(),
     );
@@ -465,6 +485,10 @@ fn default_env_map() -> BTreeMap<String, String> {
     map.insert(
         "INGEST_LIVE_POLL_SECS".to_string(),
         ingest::DEFAULT_LIVE_POLL_SECS.to_string(),
+    );
+    map.insert(
+        "INGEST_DELETED_POLL_SECS".to_string(),
+        ingest::DEFAULT_DELETED_POLL_SECS.to_string(),
     );
     for (k, v) in EloConfig::default().to_env_pairs() {
         map.insert(k.to_string(), v);
@@ -640,6 +664,17 @@ fn sanitize_env_key_value_updates(
                 .map_err(|_| "INGEST_LIVE_POLL_SECS must be an integer.".to_string())?;
             if s < 15 {
                 return Err("INGEST_LIVE_POLL_SECS must be at least 15 seconds.".to_string());
+            }
+        }
+        if k == "INGEST_DELETED_POLL_SECS" && !v.is_empty() {
+            let s: u64 = v
+                .parse()
+                .map_err(|_| "INGEST_DELETED_POLL_SECS must be an integer.".to_string())?;
+            if s < ingest::MIN_DELETED_POLL_SECS {
+                return Err(format!(
+                    "INGEST_DELETED_POLL_SECS must be at least {} seconds.",
+                    ingest::MIN_DELETED_POLL_SECS
+                ));
             }
         }
         if k == "ADMIN_SESSION_TTL_SECS" && !v.is_empty() {
@@ -1731,6 +1766,691 @@ async fn api_replay_apply(
     .into_response()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteSshConfig {
+    host: String,
+    user: String,
+    port: u16,
+    key_path: String,
+    remote_env: String,
+    service: String,
+    #[serde(default)]
+    inline_key_set: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteEnvPushPayload {
+    confirm: bool,
+    values: HashMap<String, String>,
+    #[serde(default)]
+    new_admin_password_sha256: Option<String>,
+    #[serde(default)]
+    restart_service: bool,
+    #[serde(default)]
+    ssh: Option<RemoteSshConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteActionPayload {
+    action: String, // "backup" | "restart" | "replay" | "logs"
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    ssh: Option<RemoteSshConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteSshOverride {
+    #[serde(default)]
+    ssh: Option<RemoteSshConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemotePullPayload {
+    #[serde(default)]
+    ssh: Option<RemoteSshConfig>,
+    #[serde(default)]
+    local_values: Option<HashMap<String, String>>,
+}
+
+fn read_remote_ssh_config(env_map: &HashMap<String, String>) -> RemoteSshConfig {
+    let pick = |keys: &[&str], def: &str| {
+        for k in keys {
+            if let Some(v) = env_map.get(*k).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                return v.to_string();
+            }
+        }
+        def.to_string()
+    };
+    let port = pick(&["DEPLOY_PORT", "SSH_PORT"], "22")
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .unwrap_or(22);
+    let inline_key_set = env_map
+        .get("DEPLOY_SSH_KEY")
+        .is_some_and(|v| !v.trim().is_empty());
+    RemoteSshConfig {
+        host: pick(&["DEPLOY_HOST", "SSH_HOST"], "144.22.139.141"),
+        user: pick(&["DEPLOY_USER", "SSH_USER"], "opc"),
+        port,
+        key_path: pick(&["DEPLOY_SSH_KEY_PATH", "SSH_KEY_PATH", "SSH_KEY"], ""),
+        remote_env: pick(&["DEPLOY_REMOTE_ENV"], "/opt/hvn-elo/.env"),
+        service: pick(&["DEPLOY_REMOTE_SERVICE"], "hvn-elo.service"),
+        inline_key_set,
+    }
+}
+
+fn validate_remote_ssh_config(cfg: &RemoteSshConfig) -> Result<(), String> {
+    let h = cfg.host.trim();
+    if h.is_empty()
+        || h.starts_with('-')
+        || !h
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err("Invalid SSH host (letters, digits, '.', '-', ':' only).".to_string());
+    }
+    let u = cfg.user.trim();
+    if u.is_empty()
+        || u.starts_with('-')
+        || !u
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("Invalid SSH username.".to_string());
+    }
+    if cfg.port == 0 {
+        return Err("SSH port must be between 1 and 65535.".to_string());
+    }
+    let env_p = cfg.remote_env.trim();
+    if !env_p.starts_with('/')
+        || env_p.contains("..")
+        || !env_p
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+    {
+        return Err(
+            "Remote .env path must be a clean absolute Linux path (e.g. /opt/hvn-elo/.env)."
+                .to_string(),
+        );
+    }
+    let svc = cfg.service.trim();
+    if svc.is_empty()
+        || svc.starts_with('-')
+        || !svc
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    {
+        return Err("Invalid systemd service name.".to_string());
+    }
+    Ok(())
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+async fn run_ssh_script(
+    cfg: &RemoteSshConfig,
+    inline_key: Option<&str>,
+    script: &str,
+    timeout_secs: u64,
+) -> Result<(i32, String, String), String> {
+    validate_remote_ssh_config(cfg)?;
+
+    let mut temp_key_path: Option<PathBuf> = None;
+    let key_arg: Option<PathBuf> = if !cfg.key_path.trim().is_empty() {
+        let p = expand_tilde_path(&cfg.key_path);
+        if !p.exists() {
+            return Err(format!("SSH key file not found at '{}'.", p.display()));
+        }
+        Some(p)
+    } else if let Some(raw_key) = inline_key.map(str::trim).filter(|s| !s.is_empty()) {
+        // Support literal \n sequences if stored on one line in .env.
+        let normalized = raw_key.replace("\\n", "\n");
+        let tmp = std::env::temp_dir().join(format!(
+            "hvn-tuner-ssh-{}-{}.key",
+            std::process::id(),
+            &generate_token()[..12]
+        ));
+        let content = if normalized.ends_with('\n') {
+            normalized
+        } else {
+            format!("{normalized}\n")
+        };
+        std::fs::write(&tmp, content)
+            .map_err(|e| format!("Failed to stage temporary SSH key: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        temp_key_path = Some(tmp.clone());
+        Some(tmp)
+    } else {
+        None
+    };
+
+    let mut cmd = Command::new("ssh");
+    if let Some(ref kp) = key_arg {
+        cmd.arg("-i").arg(kp);
+    }
+    cmd.args([
+        "-p",
+        &cfg.port.to_string(),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        "ServerAliveInterval=20",
+        "-o",
+        "ServerAliveCountMax=12",
+        "-T",
+        &format!("{}@{}", cfg.user.trim(), cfg.host.trim()),
+        "bash -s",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(p) = temp_key_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(format!("Failed to launch OpenSSH (`ssh`): {e}"));
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let waited =
+        tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
+
+    if let Some(p) = temp_key_path {
+        let _ = std::fs::remove_file(p);
+    }
+
+    let output = match waited {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return Err(format!("SSH execution error: {e}")),
+        Err(_) => return Err(format!("SSH command timed out after {timeout_secs}s.")),
+    };
+
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    Ok((code, stdout, stderr))
+}
+
+fn redact_log_output(raw: &str) -> String {
+    raw.lines()
+        .map(|line| {
+            if let Some((left, _)) = line.split_once('=')
+                && is_secret_key(left.trim())
+            {
+                return format!("{}=<redacted>", left.trim());
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn api_remote_config(State(state): State<TunerState>, headers: HeaderMap) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Production SSH controls are strictly restricted to the local host.",
+        );
+    }
+    let inner = state.inner.read().await;
+    let cfg = read_remote_ssh_config(&inner.env_map);
+    Json(cfg).into_response()
+}
+
+async fn api_remote_config_save(
+    State(state): State<TunerState>,
+    headers: HeaderMap,
+    Json(cfg): Json<RemoteSshConfig>,
+) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Production SSH controls are strictly restricted to the local host.",
+        );
+    }
+    if let Err(msg) = validate_remote_ssh_config(&cfg) {
+        return error_json(StatusCode::BAD_REQUEST, msg);
+    }
+    let mut inner = state.inner.write().await;
+    let mut updates = BTreeMap::new();
+    updates.insert("DEPLOY_HOST".to_string(), cfg.host.trim().to_string());
+    updates.insert("DEPLOY_USER".to_string(), cfg.user.trim().to_string());
+    updates.insert("DEPLOY_PORT".to_string(), cfg.port.to_string());
+    updates.insert(
+        "DEPLOY_REMOTE_ENV".to_string(),
+        cfg.remote_env.trim().to_string(),
+    );
+    updates.insert(
+        "DEPLOY_REMOTE_SERVICE".to_string(),
+        cfg.service.trim().to_string(),
+    );
+    let mut remove_keys: Vec<&str> = Vec::new();
+    if cfg.key_path.trim().is_empty() {
+        remove_keys.push("DEPLOY_SSH_KEY_PATH");
+    } else {
+        updates.insert(
+            "DEPLOY_SSH_KEY_PATH".to_string(),
+            cfg.key_path.trim().to_string(),
+        );
+    }
+    let merged = merge_env_text(&inner.env_raw, &updates, &remove_keys);
+    let backup = match write_env_atomically(&state.env_path, &merged) {
+        Ok(b) => b,
+        Err(msg) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    };
+    inner.env_raw = merged;
+    inner.env_map = parse_env_text(&inner.env_raw);
+    Json(serde_json::json!({
+        "ok": true,
+        "backupPath": backup.map(|p| p.display().to_string()),
+        "ssh": read_remote_ssh_config(&inner.env_map),
+    }))
+    .into_response()
+}
+
+async fn resolve_ssh_and_inline_key(
+    state: &TunerState,
+    override_cfg: Option<RemoteSshConfig>,
+) -> (RemoteSshConfig, Option<String>) {
+    let inner = state.inner.read().await;
+    let cfg = override_cfg.unwrap_or_else(|| read_remote_ssh_config(&inner.env_map));
+    let inline_key = inner.env_map.get("DEPLOY_SSH_KEY").cloned();
+    (cfg, inline_key)
+}
+
+async fn api_remote_test(
+    State(state): State<TunerState>,
+    headers: HeaderMap,
+    Json(payload): Json<RemoteSshOverride>,
+) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Production SSH controls are strictly restricted to the local host.",
+        );
+    }
+    let (cfg, inline_key) = resolve_ssh_and_inline_key(&state, payload.ssh).await;
+    let script = format!(
+        "set -euo pipefail\n\
+         echo \"USER=$(whoami)\"\n\
+         echo \"HOST=$(hostname)\"\n\
+         echo \"ARCH=$(uname -m)\"\n\
+         echo \"SERVICE=$(systemctl is-active '{}' 2>/dev/null || echo unknown)\"\n\
+         echo \"ENV_EXISTS=$(sudo test -f '{}' && echo yes || echo no)\"\n\
+         echo \"DISK=$(df -h / | awk 'NR==2{{print $3 \" / \" $2 \" (\" $5 \")\"}}')\"\n\
+         echo \"HEALTH=$(curl -fsS --max-time 5 http://127.0.0.1:8080/api/health 2>/dev/null || curl -fsS --max-time 5 http://127.0.0.1/api/health 2>/dev/null || echo unreachable)\"\n",
+        cfg.service.trim(),
+        cfg.remote_env.trim()
+    );
+    let started = Instant::now();
+    match run_ssh_script(&cfg, inline_key.as_deref(), &script, 25).await {
+        Ok((0, stdout, _)) => {
+            let mut info = BTreeMap::new();
+            for line in stdout.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    info.insert(k.to_string(), v.to_string());
+                }
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "elapsedMs": (started.elapsed().as_secs_f64() * 1000.0).round(),
+                "info": info,
+            }))
+            .into_response()
+        }
+        Ok((code, stdout, stderr)) => error_json(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "SSH exited with code {code}: {}",
+                redact_log_output(if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                })
+            ),
+        ),
+        Err(msg) => error_json(StatusCode::BAD_GATEWAY, msg),
+    }
+}
+
+async fn api_remote_env_pull(
+    State(state): State<TunerState>,
+    headers: HeaderMap,
+    Json(payload): Json<RemotePullPayload>,
+) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Production SSH controls are strictly restricted to the local host.",
+        );
+    }
+    let (cfg, inline_key) = resolve_ssh_and_inline_key(&state, payload.ssh).await;
+    let script = format!(
+        "set -euo pipefail\n\
+         if sudo test -f '{0}'; then sudo cat '{0}'; fi\n",
+        cfg.remote_env.trim()
+    );
+    match run_ssh_script(&cfg, inline_key.as_deref(), &script, 25).await {
+        Ok((0, remote_raw, _)) => {
+            let remote_map = parse_env_text(&remote_raw);
+            let mut safe_values = BTreeMap::new();
+            for (k, v) in &remote_map {
+                if !is_secret_key(k) {
+                    safe_values.insert(k.clone(), v.clone());
+                }
+            }
+            let diff_vs_local = if let Some(local_vals) = payload.local_values {
+                let mut local_updates = BTreeMap::new();
+                for (k, v) in local_vals {
+                    if !matches!(k.as_str(), "HOST" | "PORT" | "DATABASE_URL" | "PUBLIC_DIR")
+                        && !is_secret_key(&k)
+                        && !v.trim().is_empty()
+                    {
+                        local_updates.insert(k, v);
+                    }
+                }
+                let merged_preview = merge_env_text(&remote_raw, &local_updates, &[]);
+                build_diff_preview(&remote_raw, &merged_preview)
+            } else {
+                String::new()
+            };
+            Json(serde_json::json!({
+                "ok": true,
+                "remoteEnv": cfg.remote_env,
+                "values": safe_values,
+                "secretStatus": secret_status(&remote_map),
+                "remoteElo": EloConfig::from_map(&remote_map),
+                "diffVsLocal": diff_vs_local,
+            }))
+            .into_response()
+        }
+        Ok((code, _, stderr)) => error_json(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "SSH pull failed (exit {code}): {}",
+                redact_log_output(stderr.trim())
+            ),
+        ),
+        Err(msg) => error_json(StatusCode::BAD_GATEWAY, msg),
+    }
+}
+
+async fn api_remote_env_push(
+    State(state): State<TunerState>,
+    headers: HeaderMap,
+    Json(payload): Json<RemoteEnvPushPayload>,
+) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Production SSH controls are strictly restricted to the local host.",
+        );
+    }
+    if !payload.confirm {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "Confirmation flag `confirm: true` is required to write remote /opt/hvn-elo/.env.",
+        );
+    }
+    let (cfg, inline_key) = resolve_ssh_and_inline_key(&state, payload.ssh).await;
+
+    // 1. Read existing remote .env so we preserve remote DATABASE_URL, secrets, and comments.
+    let read_script = format!(
+        "set -euo pipefail\nif sudo test -f '{0}'; then sudo cat '{0}'; fi\n",
+        cfg.remote_env.trim()
+    );
+    let remote_raw = match run_ssh_script(&cfg, inline_key.as_deref(), &read_script, 25).await {
+        Ok((0, stdout, _)) => stdout,
+        Ok((code, _, stderr)) => {
+            return error_json(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "Failed to read remote .env (exit {code}): {}",
+                    redact_log_output(stderr.trim())
+                ),
+            );
+        }
+        Err(msg) => return error_json(StatusCode::BAD_GATEWAY, msg),
+    };
+    let remote_map = parse_env_text(&remote_raw);
+
+    // Filter out local-only path/bind keys so we never clobber production VM paths.
+    let mut filtered_values = HashMap::new();
+    for (k, v) in payload.values {
+        if matches!(
+            k.as_str(),
+            "HOST"
+                | "PORT"
+                | "DATABASE_URL"
+                | "PUBLIC_DIR"
+                | "DEPLOY_HOST"
+                | "DEPLOY_USER"
+                | "DEPLOY_PORT"
+                | "DEPLOY_SSH_KEY_PATH"
+                | "DEPLOY_REMOTE_ENV"
+                | "DEPLOY_REMOTE_SERVICE"
+        ) {
+            continue;
+        }
+        filtered_values.insert(k, v);
+    }
+
+    let env_payload = EnvUpdatePayload {
+        values: filtered_values,
+        new_admin_password: None,
+        new_admin_password_sha256: payload.new_admin_password_sha256,
+        clear_admin_password: false,
+    };
+    let (updates, remove_keys) =
+        match sanitize_env_key_value_updates(&env_payload, &remote_map, CallerRole::Host) {
+            Ok(ok) => ok,
+            Err(msg) => return error_json(StatusCode::BAD_REQUEST, msg),
+        };
+    let merged = merge_env_text(&remote_raw, &updates, &remove_keys);
+    let diff = build_diff_preview(&remote_raw, &merged);
+
+    // 2. Atomically back up and write remote .env via heredoc with unique sentinel.
+    let sentinel = format!("HVN_ENV_EOF_{}", &generate_token()[..16]);
+    let restart_block = if payload.restart_service {
+        format!(
+            "sudo systemctl restart '{0}'\nsleep 2\necho \"SERVICE=$(systemctl is-active '{0}' || echo failed)\"\n",
+            cfg.service.trim()
+        )
+    } else {
+        "echo \"SERVICE=not-restarted\"\n".to_string()
+    };
+    let write_script = format!(
+        "set -euo pipefail\n\
+         ENV_FILE='{env}'\n\
+         STAMP=$(date -u +%Y%m%d-%H%M%S)\n\
+         if sudo test -f \"$ENV_FILE\"; then\n\
+           sudo cp -a \"$ENV_FILE\" \"${{ENV_FILE}}.bak.${{STAMP}}\"\n\
+           echo \"BACKUP=${{ENV_FILE}}.bak.${{STAMP}}\"\n\
+         fi\n\
+         TMP_FILE=$(mktemp)\n\
+         cat <<'{sentinel}' > \"$TMP_FILE\"\n\
+{merged}{sentinel}\n\
+         sudo install -m 0640 -o hvn-elo -g hvn-elo \"$TMP_FILE\" \"$ENV_FILE\" 2>/dev/null || sudo install -m 0640 \"$TMP_FILE\" \"$ENV_FILE\"\n\
+         rm -f \"$TMP_FILE\"\n\
+         {restart_block}",
+        env = cfg.remote_env.trim(),
+        sentinel = sentinel,
+        merged = merged,
+        restart_block = restart_block
+    );
+
+    match run_ssh_script(&cfg, inline_key.as_deref(), &write_script, 45).await {
+        Ok((0, stdout, _)) => Json(serde_json::json!({
+            "ok": true,
+            "diff": diff,
+            "output": redact_log_output(stdout.trim()),
+        }))
+        .into_response(),
+        Ok((code, stdout, stderr)) => error_json(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Remote .env push failed (exit {code}): {}",
+                redact_log_output(if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                })
+            ),
+        ),
+        Err(msg) => error_json(StatusCode::BAD_GATEWAY, msg),
+    }
+}
+
+async fn api_remote_action(
+    State(state): State<TunerState>,
+    headers: HeaderMap,
+    Json(payload): Json<RemoteActionPayload>,
+) -> Response {
+    let caller = match classify_and_verify(&state, &headers, true).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if caller.role != CallerRole::Host {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Production SSH controls are strictly restricted to the local host.",
+        );
+    }
+    let action = payload.action.trim().to_ascii_lowercase();
+    if matches!(action.as_str(), "restart" | "replay") && !payload.confirm {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "Confirmation flag `confirm: true` is required for restart/replay.",
+        );
+    }
+    let (cfg, inline_key) = resolve_ssh_and_inline_key(&state, payload.ssh).await;
+    let svc = cfg.service.trim();
+    let (script, timeout_secs) = match action.as_str() {
+        "backup" => (
+            "set -euo pipefail\nsudo /opt/hvn-elo/bin/hvn-elo-backup.sh\nls -lh /var/backups/hvn-elo/ | tail -n 5\n".to_string(),
+            60,
+        ),
+        "restart" => (
+            format!("set -euo pipefail\nsudo systemctl restart '{svc}'\nsleep 2\nsystemctl is-active '{svc}'\ncurl -fsS --max-time 5 http://127.0.0.1:8080/api/health 2>/dev/null || true\n"),
+            45,
+        ),
+        "replay" => (
+            format!(
+                "set -euo pipefail\n\
+                 echo '==> 1/4 Running online SQLite backup...'\n\
+                 sudo /opt/hvn-elo/bin/hvn-elo-backup.sh\n\
+                 echo '==> 2/4 Stopping {svc}...'\n\
+                 sudo systemctl stop '{svc}'\n\
+                 echo '==> 3/4 Running deterministic --replay...'\n\
+                 sudo -u hvn-elo bash -c 'cd /opt/hvn-elo && export DATABASE_URL=\"sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc\" && set -a && [ -f \"{env}\" ] && . \"{env}\" && set +a && /opt/hvn-elo/bin/hvn-elo --replay' || {{ sudo systemctl start '{svc}'; exit 1; }}\n\
+                 echo '==> 4/4 Starting {svc}...'\n\
+                 sudo systemctl start '{svc}'\n\
+                 sleep 2\n\
+                 systemctl is-active '{svc}'\n",
+                svc = svc,
+                env = cfg.remote_env.trim()
+            ),
+            300,
+        ),
+        "logs" => (
+            format!("set -euo pipefail\nsudo journalctl -u '{svc}' -n 60 --no-pager\n"),
+            20,
+        ),
+        _ => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "Invalid action. Use 'backup', 'restart', 'replay', or 'logs'.",
+            );
+        }
+    };
+
+    let started = Instant::now();
+    match run_ssh_script(&cfg, inline_key.as_deref(), &script, timeout_secs).await {
+        Ok((0, stdout, stderr)) => {
+            let combined = if stderr.trim().is_empty() {
+                stdout
+            } else {
+                format!("{stdout}\n{stderr}")
+            };
+            Json(serde_json::json!({
+                "ok": true,
+                "action": action,
+                "elapsedMs": (started.elapsed().as_secs_f64() * 1000.0).round(),
+                "output": redact_log_output(combined.trim()),
+            }))
+            .into_response()
+        }
+        Ok((code, stdout, stderr)) => error_json(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Remote action '{action}' failed (exit {code}): {}",
+                redact_log_output(if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                })
+            ),
+        ),
+        Err(msg) => error_json(StatusCode::BAD_GATEWAY, msg),
+    }
+}
+
 pub async fn build_tuner_router(
     pool: SqlitePool,
     env_path: PathBuf,
@@ -1779,6 +2499,15 @@ pub async fn build_tuner_router(
         .route("/tuner/api/simulate/replay", post(api_simulate_replay))
         .route("/tuner/api/simulate/match", post(api_simulate_match))
         .route("/tuner/api/replay/apply", post(api_replay_apply))
+        .route("/tuner/api/remote/config", get(api_remote_config))
+        .route(
+            "/tuner/api/remote/config/save",
+            post(api_remote_config_save),
+        )
+        .route("/tuner/api/remote/test", post(api_remote_test))
+        .route("/tuner/api/remote/env/pull", post(api_remote_env_pull))
+        .route("/tuner/api/remote/env/push", post(api_remote_env_push))
+        .route("/tuner/api/remote/action", post(api_remote_action))
         .with_state(state.clone());
 
     Ok((router, token, state))
@@ -1879,7 +2608,7 @@ mod tests {
 
     #[test]
     fn env_merge_preserves_comments_unknown_keys_and_masks_secrets() {
-        let initial = "# Top comment\nCUSTOM_FLAG=keep-me\nADMIN_PASSWORD=super-secret\nDEPLOY_SSH_KEY=ssh-priv\nELO_K_NORMAL=20\n";
+        let initial = "# Top comment\nCUSTOM_FLAG=keep-me\nADMIN_PASSWORD=super-secret\nDEPLOY_SSH_KEY=ssh-priv\nOPENFRONT_API_KEY=ofdata_secret_val\nELO_K_NORMAL=20\n";
         let mut updates = BTreeMap::new();
         updates.insert("ELO_K_NORMAL".to_string(), "28".to_string());
         updates.insert("MIN_CLAN_PLAYERS".to_string(), "9".to_string());
@@ -1888,6 +2617,7 @@ mod tests {
         assert!(merged.contains("CUSTOM_FLAG=keep-me"));
         assert!(merged.contains("ADMIN_PASSWORD=super-secret"));
         assert!(merged.contains("DEPLOY_SSH_KEY=ssh-priv"));
+        assert!(merged.contains("OPENFRONT_API_KEY=ofdata_secret_val"));
         assert!(merged.contains("ELO_K_NORMAL=28"));
         assert!(merged.contains("MIN_CLAN_PLAYERS=9"));
 
@@ -1896,6 +2626,13 @@ mod tests {
         assert!(diff.contains("+ ELO_K_NORMAL=28"));
         assert!(!diff.contains("super-secret"));
         assert!(!diff.contains("ssh-priv"));
+        assert!(!diff.contains("ofdata_secret_val"));
+        assert!(is_secret_key("OPENFRONT_API_KEY"));
+        assert!(!CONTRIBUTOR_ALLOWED_KEYS.contains(&"OPENFRONT_API_KEY"));
+        assert!(!CONTRIBUTOR_ALLOWED_KEYS.contains(&"OPENFRONT_USER_AGENT"));
+        assert!(
+            !redact_log_output("OPENFRONT_API_KEY=ofdata_secret_val").contains("ofdata_secret_val")
+        );
     }
 
     #[test]
@@ -2111,6 +2848,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Contributor is strictly blocked from all remote SSH endpoints (403).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/tuner/api/remote/config")
+                    .header("host", "share-test.trycloudflare.com")
+                    .header("cf-connecting-ip", "203.0.113.10")
+                    .header("cookie", &cookie_pair)
+                    .header("x-tuner-token", &contrib_csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // SSH config validation rejects shell injection and leading dash options.
+        let bad_ssh = RemoteSshConfig {
+            host: "-oProxyCommand=evil".to_string(),
+            user: "opc".to_string(),
+            port: 22,
+            key_path: String::new(),
+            remote_env: "/opt/hvn-elo/.env".to_string(),
+            service: "hvn-elo.service".to_string(),
+            inline_key_set: false,
+        };
+        assert!(validate_remote_ssh_config(&bad_ssh).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

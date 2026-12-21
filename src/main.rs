@@ -5,7 +5,11 @@ use std::time::Duration;
 
 use hvn_elo::admin::AdminAuth;
 use hvn_elo::api::ResponseCache;
-use hvn_elo::{build_app_with_admin, db, elo, ingest::IngestConfig, tuner};
+use hvn_elo::{
+    build_app_with_admin, db, elo,
+    ingest::{self, IngestConfig, OpenFrontClient},
+    tuner,
+};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -103,6 +107,30 @@ async fn main() {
         tuner::serve_tuner(pool, env_path, &database_url, tuner_port, opts)
             .await
             .expect("tuner server failed");
+        return;
+    }
+
+    if args.iter().any(|a| a == "--purge-deleted") {
+        let cfg = IngestConfig::from_env();
+        let client = OpenFrontClient::with_auth(
+            cfg.api_base.clone(),
+            cfg.max_req_per_10s,
+            cfg.api_key.clone(),
+            cfg.user_agent.clone(),
+        )
+        .expect("failed to initialize OpenFront HTTP client");
+        let cache = ResponseCache::default();
+        let (_tx, mut rx) = watch::channel(false);
+        let summary = ingest::sync_recently_deleted_players(&client, &pool, &cache, &mut rx)
+            .await
+            .expect("failed to sync recently deleted players");
+        info!(
+            requested = summary.requested,
+            players_deleted = summary.players_deleted,
+            matches_scrubbed = summary.matches_scrubbed,
+            nations_updated = summary.nations_updated,
+            "recently-deleted players purge complete"
+        );
         return;
     }
 
