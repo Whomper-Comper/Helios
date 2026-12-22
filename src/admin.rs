@@ -46,7 +46,7 @@ struct AttemptBucket {
 
 #[derive(Debug)]
 pub struct AdminAuth {
-    credentials: Option<Credentials>,
+    credentials: Vec<Credentials>,
     ttl: Duration,
     force_secure_cookie: bool,
     sessions: RwLock<HashMap<String, SessionInfo>>,
@@ -66,24 +66,24 @@ pub struct AuditEntry {
 }
 
 impl AdminAuth {
-    /// Load admin credentials from environment variables (`ADMIN_USERNAME` and
-    /// `ADMIN_PASSWORD` or `ADMIN_PASSWORD_SHA256`).
+    /// Load primary (`ADMIN_USERNAME` + `ADMIN_PASSWORD_SHA256`/`ADMIN_PASSWORD`) and
+    /// optional secondary (`ADMIN_USERNAME_2` + `ADMIN_PASSWORD_2_SHA256`/`ADMIN_PASSWORD_2`)
+    /// admin credentials from environment variables.
     /// Never logs or exposes credential values.
     pub fn from_env() -> Self {
-        let username = std::env::var("ADMIN_USERNAME")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-
-        let password_hash = std::env::var("ADMIN_PASSWORD_SHA256")
-            .ok()
-            .and_then(|v| parse_hex_32(v.trim()))
-            .or_else(|| {
-                std::env::var("ADMIN_PASSWORD")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| sha256_bytes(v.as_bytes()))
-            });
+        let mut credentials = Vec::new();
+        for (user_key, sha_key, plain_key) in [
+            ("ADMIN_USERNAME", "ADMIN_PASSWORD_SHA256", "ADMIN_PASSWORD"),
+            (
+                "ADMIN_USERNAME_2",
+                "ADMIN_PASSWORD_2_SHA256",
+                "ADMIN_PASSWORD_2",
+            ),
+        ] {
+            if let Some(c) = load_credential_pair(user_key, sha_key, plain_key) {
+                credentials.push(c);
+            }
+        }
 
         let ttl_secs = std::env::var("ADMIN_SESSION_TTL_SECS")
             .ok()
@@ -94,15 +94,6 @@ impl AdminAuth {
         let force_secure_cookie = std::env::var("ADMIN_COOKIE_SECURE")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
-
-        let credentials = match (username, password_hash) {
-            (Some(u), Some(p)) => Some(Credentials {
-                username_hash: sha256_bytes(u.as_bytes()),
-                password_hash: p,
-                username_display: u,
-            }),
-            _ => None,
-        };
 
         Self {
             credentials,
@@ -120,12 +111,22 @@ impl AdminAuth {
     /// Build an in-memory credential store explicitly (used by unit and integration tests).
     #[doc(hidden)]
     pub fn for_tests(username: &str, password: &str) -> Self {
+        Self::for_tests_multi(&[(username, password)])
+    }
+
+    /// Build an in-memory multi-admin credential store (used by unit and integration tests).
+    #[doc(hidden)]
+    pub fn for_tests_multi(pairs: &[(&str, &str)]) -> Self {
+        let credentials = pairs
+            .iter()
+            .map(|(u, p)| Credentials {
+                username_hash: sha256_bytes(u.as_bytes()),
+                password_hash: sha256_bytes(p.as_bytes()),
+                username_display: (*u).to_string(),
+            })
+            .collect();
         Self {
-            credentials: Some(Credentials {
-                username_hash: sha256_bytes(username.as_bytes()),
-                password_hash: sha256_bytes(password.as_bytes()),
-                username_display: username.to_string(),
-            }),
+            credentials,
             ttl: Duration::from_secs(3600),
             force_secure_cookie: false,
             sessions: RwLock::new(HashMap::new()),
@@ -140,7 +141,7 @@ impl AdminAuth {
     #[cfg(test)]
     pub fn unconfigured() -> Self {
         Self {
-            credentials: None,
+            credentials: Vec::new(),
             ttl: Duration::from_secs(3600),
             force_secure_cookie: false,
             sessions: RwLock::new(HashMap::new()),
@@ -153,7 +154,7 @@ impl AdminAuth {
     }
 
     pub fn is_configured(&self) -> bool {
-        self.credentials.is_some()
+        !self.credentials.is_empty()
     }
 
     /// Check both per-IP and global brute-force circuit breakers.
@@ -226,19 +227,22 @@ impl AdminAuth {
         self.login_attempts.write().await.remove(client_key);
     }
 
-    /// Constant-time credential verification against SHA-256 digests.
+    /// Constant-time credential verification across all configured admin accounts.
     pub fn verify_credentials(&self, username: &str, password: &str) -> Option<String> {
-        let creds = self.credentials.as_ref()?;
-        let user_ok = ct_eq_32(
-            &sha256_bytes(username.trim().as_bytes()),
-            &creds.username_hash,
-        );
-        let pass_ok = ct_eq_32(&sha256_bytes(password.as_bytes()), &creds.password_hash);
-        if user_ok & pass_ok {
-            Some(creds.username_display.clone())
-        } else {
-            None
+        if self.credentials.is_empty() {
+            return None;
         }
+        let user_digest = sha256_bytes(username.trim().as_bytes());
+        let pass_digest = sha256_bytes(password.as_bytes());
+        let mut matched: Option<String> = None;
+        for creds in &self.credentials {
+            let user_ok = ct_eq_32(&user_digest, &creds.username_hash);
+            let pass_ok = ct_eq_32(&pass_digest, &creds.password_hash);
+            if user_ok & pass_ok {
+                matched = Some(creds.username_display.clone());
+            }
+        }
+        matched
     }
 
     /// Mint a new CSPRNG session token + per-session CSRF token, storing only the
@@ -573,6 +577,27 @@ fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     None
 }
 
+fn load_credential_pair(user_key: &str, sha_key: &str, plain_key: &str) -> Option<Credentials> {
+    let username = std::env::var(user_key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
+    let password_hash = std::env::var(sha_key)
+        .ok()
+        .and_then(|v| parse_hex_32(v.trim()))
+        .or_else(|| {
+            std::env::var(plain_key)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| sha256_bytes(v.as_bytes()))
+        })?;
+    Some(Credentials {
+        username_hash: sha256_bytes(username.as_bytes()),
+        password_hash,
+        username_display: username,
+    })
+}
+
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -611,6 +636,25 @@ mod tests {
         assert!(auth.verify_credentials("admin", "wrong").is_none());
         assert!(
             auth.verify_credentials("other", "super-secret-pass")
+                .is_none()
+        );
+
+        let multi =
+            AdminAuth::for_tests_multi(&[("admin", "primary-pass"), ("gemini", "secondary-pass")]);
+        assert!(multi.is_configured());
+        assert_eq!(
+            multi.verify_credentials("admin", "primary-pass"),
+            Some("admin".to_string())
+        );
+        assert_eq!(
+            multi.verify_credentials("gemini", "secondary-pass"),
+            Some("gemini".to_string())
+        );
+        // Cross-account password reuse must fail.
+        assert!(multi.verify_credentials("gemini", "primary-pass").is_none());
+        assert!(
+            multi
+                .verify_credentials("admin", "secondary-pass")
                 .is_none()
         );
     }

@@ -10,3 +10,4 @@ IMPLEMENTATION_PLAN.md
 .env
 .env.bak
 .env.*.bak
+.env.secondary-admin

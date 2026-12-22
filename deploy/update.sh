@@ -65,6 +65,10 @@ detect_app_port() {
   if [[ -f "$APP_DIR/.env" ]]; then
     p="$(grep -E '^[[:space:]]*PORT[[:space:]]*=' "$APP_DIR/.env" | tail -n1 | cut -d= -f2- | tr -dc '0-9' || true)"
   fi
+  if [[ -z "$p" && -f /etc/nginx/conf.d/hvn-elo.conf ]]; then
+    p="$(grep -hoE 'proxy_pass[[:space:]]+https?://(127\.0\.0\.1|localhost|\[::1\]):[0-9]+' /etc/nginx/conf.d/hvn-elo.conf 2>/dev/null \
+      | grep -oE '[0-9]+$' | head -n1 || true)"
+  fi
   if [[ -z "$p" && -d /etc/nginx ]]; then
     p="$(grep -rhoE 'proxy_pass[[:space:]]+https?://(127\.0\.0\.1|localhost|\[::1\]):[0-9]+' /etc/nginx/ 2>/dev/null \
       | grep -oE '[0-9]+$' | head -n1 || true)"
@@ -143,6 +147,10 @@ if [[ -d "$APP_DIR/public.prev" ]]; then
 fi
 if [[ -f "$UNIT_BACKUP" ]]; then
   mv -f "$UNIT_BACKUP" "$UNIT_PATH"
+  systemctl daemon-reload
+fi
+if [[ -f "$UNIT_BACKUP" ]]; then
+  cp -a "$UNIT_BACKUP" "$UNIT_PATH"
   systemctl daemon-reload
 fi
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
