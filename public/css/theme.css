@@ -2968,3 +2968,259 @@ html[data-motion="reduced"] .animated-row { animation: none; opacity: 1; }
   font-size: 11px;
   padding: 3px 8px;
 }
+
+/* ═══════════════════════════════════════════════════════════
+   Mobile Layout (kept last so it wins over density/theme hooks)
+   ═══════════════════════════════════════════════════════════ */
+
+/* Phones & small tablets: one row of controls + one scrollable nav row */
+@media (max-width: 860px) {
+  .header-inner { gap: 8px; }
+  .top-bar-left,
+  .top-bar-right { display: contents; }
+  .logo { margin-right: auto; min-height: 40px; min-width: 0; }
+  .search-pill { min-height: 40px; }
+  .sync-pill { min-height: 40px; }
+  .compact-select { max-width: 120px; min-height: 40px; }
+  .theme-mode-btn, .bg-toggle-btn { width: 40px; height: 40px; }
+  .bg-toggle-btn { justify-content: center; padding: 0; }
+  #bg-toggle-label { display: none; }
+  .header-nav {
+    order: 10;
+    gap: 4px;
+    padding-right: 20px;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  }
+  .nav-link { padding: 9px 12px; }
+
+  .page-btn { min-height: 38px; padding: 7px 14px; }
+  .clan-tag-link { padding: 6px 10px; }
+  .footer-links { row-gap: 4px; }
+  .footer-links a, .footer-link-btn { padding: 8px 0; }
+
+  /* The keyboard hint doubles as the only close button on touch screens */
+  #search-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    margin: 0;
+    padding: 0;
+    flex-shrink: 0;
+    font-size: 0;
+  }
+  #search-close::after { content: "✕"; font-size: 14px; }
+  .search-bar input { min-width: 0; }
+  .search-result-item { min-height: 42px; }
+  .search-result-item > :last-child { flex-shrink: 0; white-space: nowrap; }
+
+  .sync-popover { right: 12px; }
+
+  /* Follow the active palette so charts and tables stay readable in light mode */
+  .chart-card, .modal-mini-table-wrap { background: var(--card-bg); }
+  .modal-mini-table th { background: var(--card-bg-h); }
+  .admin-input, .admin-textarea, .admin-select, .color-hex-input { font-size: 16px; }
+}
+
+/* Phones: full-width controls, tables become stacked rows */
+@media (max-width: 640px) {
+  .mobile-hide { display: none !important; }
+
+  .search-pill > span:not(.material-symbols-outlined),
+  #topbar-sync-label { display: none; }
+  .search-pill, .sync-pill { width: 40px; padding: 0; justify-content: center; }
+
+  .main-content,
+  html[data-density] .main-content { padding: 16px 12px 36px; }
+
+  /* Overview */
+  .hero-container { gap: 14px; }
+  .hero-content { gap: 12px; }
+  .live-stats-strip { gap: 8px; }
+  .feature-grid { margin-top: 16px; gap: 10px; }
+  .feature-card,
+  html[data-density] .feature-card {
+    display: grid;
+    grid-template-columns: 32px 1fr;
+    column-gap: 14px;
+    row-gap: 4px;
+    padding: 14px;
+  }
+  .feature-card > * { grid-column: 2; }
+  .feature-card > .feature-icon-wrap { grid-column: 1; grid-row: 1 / span 3; }
+  .feature-card h3 { font-size: 16px; }
+  .feature-card p { font-size: 13px; }
+  .feature-card-meta { margin-top: 4px; padding-top: 6px; }
+  .insights-strip { margin-top: 12px; padding: 14px; }
+  .insights-balance-head { flex-wrap: wrap; gap: 2px 10px; }
+  .insights-chips { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .insight-chip { min-width: 0; }
+  .insight-chip strong { overflow-wrap: anywhere; }
+
+  /* Panel header: search + refresh on one row, filters below */
+  .panel-header { padding: 14px; gap: 12px; margin-bottom: 12px; }
+  .panel-title-area { flex: 1 1 0; min-width: 200px; }
+  .panel-controls { gap: 8px; }
+  .panel-controls .control-pair label { display: none; }
+  .panel-controls > .control-pair,
+  .panel-controls > .search-input-wrap { order: 1; flex: 1 1 calc(100% - 48px); min-width: 0; }
+  .panel-controls > .control-pair .search-input-wrap { flex: 1; min-width: 0; }
+  .panel-controls .compact-input { width: 100% !important; min-height: 40px; }
+  .panel-controls > .refresh-btn { order: 2; }
+  .panel-controls > .page-btn,
+  .panel-controls > .styled-select { order: 3; flex: 1 1 0; min-width: 0; }
+  .panel-controls > .inline-input-group { order: 4; flex: 1 1 100%; }
+  .search-clear-btn { width: 32px; height: 36px; font-size: 20px; }
+  .search-input-wrap .compact-input { padding-right: 36px; }
+  #panel-nations .panel-controls,
+  #panel-legal .panel-controls,
+  #panel-cookies .panel-controls { width: auto; }
+
+  /* Tables: scroll with the page, header row becomes a strip of sort chips */
+  .table-container { max-height: none; overflow: hidden; }
+  .table-container table,
+  .table-container tbody { display: block; min-width: 0; }
+  .table-container thead { display: block; border-bottom: 1px solid var(--border); }
+  #panel-matches .table-container thead { display: none; }
+  .table-container thead tr {
+    display: flex;
+    gap: 6px;
+    padding: 8px 12px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .table-container thead tr::-webkit-scrollbar { display: none; }
+  .table-container thead th { display: none; }
+  .table-container thead th.sortable {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    position: static;
+    width: auto !important;
+    min-height: 34px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: var(--card-bg-h);
+  }
+  .table-container thead th.sorted-asc,
+  .table-container thead th.sorted-desc {
+    color: var(--accent-blue);
+    border-color: var(--accent-border-active);
+    background: var(--accent-soft);
+  }
+  .table-container thead th.sorted-asc::after { content: "↑"; margin-left: 5px; }
+  .table-container thead th.sorted-desc::after { content: "↓"; margin-left: 5px; }
+
+  .table-container tbody tr {
+    display: grid;
+    align-items: center;
+    column-gap: 8px;
+    row-gap: 4px;
+    padding: 11px 12px;
+  }
+  .table-container tbody td {
+    padding: 0;
+    border: none !important;
+    font-size: 12px;
+    color: var(--text-muted);
+    text-align: left;
+    min-width: 0;
+  }
+  .table-container tbody td.val-pos { color: var(--green); }
+  .table-container tbody td.val-neg { color: var(--red); }
+  .table-container tbody td strong { font-size: 14px; color: var(--text); }
+
+  /* Loading and empty rows */
+  .table-container tbody tr.table-status-row { display: flex; padding: 16px 12px; }
+  .table-container tbody tr.table-status-row td { flex: 1; text-align: center; }
+  .table-container tbody tr.table-status-row td:nth-child(n + 4) { display: none; }
+
+  /* Leaderboards: rank | name | headline number, small stats underneath */
+  #players-tbody tr { grid-template-columns: 32px fit-content(58px) repeat(2, max-content) minmax(0, 1fr) max-content 30px; }
+  #clans-tbody tr { grid-template-columns: 32px repeat(3, max-content) minmax(0, 1fr) max-content 30px; }
+  #nations-tbody tr,
+  #ai-maps-tbody tr { grid-template-columns: 32px repeat(3, max-content) minmax(0, 1fr) max-content; }
+
+  #players-tbody td:nth-child(1), #clans-tbody td:nth-child(1) { grid-area: 1 / -2 / span 2 / -1; text-align: right; }
+  #players-tbody td:nth-child(2) { grid-area: 1 / 1; font-weight: 600; }
+  #players-tbody td:nth-child(5) { grid-area: 2 / 1; }
+  #clans-tbody td:nth-child(2),
+  #nations-tbody td:nth-child(1), #ai-maps-tbody td:nth-child(1) { grid-area: 1 / 1 / span 2 / 2; font-weight: 600; }
+  #players-tbody td:nth-child(3), #clans-tbody td:nth-child(3) { grid-area: 1 / 2 / 2 / -3; }
+  #nations-tbody td:nth-child(2), #ai-maps-tbody td:nth-child(2) { grid-area: 1 / 2 / 2 / -2; }
+
+  /* Headline number */
+  #players-tbody td:nth-child(6), #clans-tbody td:nth-child(4) { grid-area: 1 / -3 / 2 / -2; }
+  #nations-tbody td:nth-child(3), #ai-maps-tbody td:nth-child(6) { grid-area: 1 / -2 / 2 / -1; }
+  #players-tbody td:nth-child(6), #clans-tbody td:nth-child(4),
+  #nations-tbody td:nth-child(3), #ai-maps-tbody td:nth-child(6) {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text);
+    text-align: right;
+  }
+  /* Secondary number below it */
+  #players-tbody td:nth-child(7), #clans-tbody td:nth-child(5) { grid-area: 2 / -3 / 3 / -2; text-align: right; }
+  #nations-tbody td:nth-child(7), #ai-maps-tbody td:nth-child(7) { grid-area: 2 / -2 / 3 / -1; text-align: right; }
+
+  /* Second line, left to right */
+  #players-tbody td:nth-child(4), #clans-tbody td:nth-child(6),
+  #nations-tbody td:nth-child(4), #ai-maps-tbody td:nth-child(3) { grid-area: 2 / 2; }
+  #players-tbody td:nth-child(8), #clans-tbody td:nth-child(7),
+  #nations-tbody td:nth-child(5), #ai-maps-tbody td:nth-child(4) { grid-area: 2 / 3; }
+  #players-tbody td:nth-child(9), #clans-tbody td:nth-child(8),
+  #nations-tbody td:nth-child(6), #ai-maps-tbody td:nth-child(5) { grid-area: 2 / 4; }
+  #players-tbody td:nth-child(10) { grid-area: 2 / 5; }
+  #players-tbody .clan-tag-link { padding: 5px 7px; }
+  #nations-tbody .badge { display: none; }
+  #clans-tbody td:nth-child(6)::after { content: " players"; }
+  #nations-tbody td:nth-child(4)::after,
+  #ai-maps-tbody td:nth-child(4)::after { content: " games"; }
+  .fav-btn { min-width: 30px; min-height: 40px; }
+
+  /* Matches: map + time, then winner / runner-up with duration and swing */
+  #matches-tbody tr:not(.table-status-row) { grid-template-columns: 1fr auto; }
+  #matches-tbody tr:not(.table-status-row) td:nth-child(1),
+  #matches-tbody tr:not(.table-status-row) td:nth-child(3) { display: none; }
+  #matches-tbody td:nth-child(2) { grid-area: 1 / 1; }
+  #matches-tbody td:nth-child(8) { grid-area: 1 / 2; text-align: right; }
+  #matches-tbody td:nth-child(4) { grid-area: 2 / 1; }
+  #matches-tbody td:nth-child(6) { grid-area: 2 / 2; text-align: right; }
+  #matches-tbody td:nth-child(5) { grid-area: 3 / 1; }
+  #matches-tbody td:nth-child(5)::before { content: "vs "; color: var(--text-dim); }
+  #matches-tbody td:nth-child(7) { grid-area: 3 / 2; text-align: right; }
+
+  .pagination-bar { padding: 10px 12px; }
+  .pagination-actions { width: 100%; }
+  .pagination-actions .page-btn { flex: 1; }
+
+  /* Detail windows */
+  dialog.modal { width: calc(100% - 16px); max-height: 94dvh; }
+  .modal-title { padding: 16px 56px 8px 14px; overflow-wrap: anywhere; }
+  .modal-close { width: 40px; height: 40px; top: 8px; right: 8px; }
+  .modal-summary { padding: 0 14px 12px; gap: 4px 14px; }
+  .modal-body { padding: 12px 14px; }
+  /* Let the window scroll instead of squeezing the tables inside it */
+  .modal-body > * { flex-shrink: 0; }
+  .modal-footer { padding: 10px 14px; }
+  .chart-card { padding: 12px 10px; }
+  .modal-mini-table { min-width: 0; }
+  .modal-mini-table th,
+  .modal-mini-table td { padding: 10px 6px; letter-spacing: 0; }
+  .modal-mini-table td.td-left { white-space: normal; overflow-wrap: anywhere; }
+  .modal-mini-table .clan-tag-link { padding: 5px 7px; white-space: nowrap; overflow-wrap: normal; }
+  .compare-picker-row .compact-input { flex: 1 1 100% !important; }
+}
+
+/* Narrow phones: win % already covers the record */
+@media (max-width: 380px) {
+  #players-tbody td:nth-child(8),
+  #clans-tbody td:nth-child(7) { display: none; }
+}
+@media (max-width: 340px) {
+  #players-tbody td:nth-child(10),
+  #ai-maps-tbody td:nth-child(5) { display: none; }
+}

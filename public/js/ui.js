@@ -1148,7 +1148,7 @@
                     <th class="th-left">Map</th>
                     <th class="th-center">Difficulty</th>
                     <th class="th-center">Result</th>
-                    <th class="th-right">Rating</th>
+                    <th class="th-right mobile-hide">Rating</th>
                     <th class="th-right">Delta</th>
                     <th class="th-right">Ended</th>
                   </tr>
@@ -1156,10 +1156,10 @@
                 <tbody>
                   ${recent.map(m => `
                     <tr class="clickable-row" data-open-match="${escapeHtml(m.externalId)}">
-                      <td class="td-left"><strong>${escapeHtml(m.map)}</strong> <span style="color:var(--text-dim)">(${escapeHtml(m.mode)})</span></td>
+                      <td class="td-left"><strong>${escapeHtml(m.map)}</strong> <span class="mobile-hide" style="color:var(--text-dim)">(${escapeHtml(m.mode)})</span></td>
                       <td class="td-center">${escapeHtml(m.difficulty)}</td>
                       <td class="td-center ${m.won ? 'val-pos' : 'val-neg'}">${m.won ? 'WIN' : 'LOSS'}</td>
-                      <td class="td-right">${formatRating(m.ratingAfter)}</td>
+                      <td class="td-right mobile-hide">${formatRating(m.ratingAfter)}</td>
                       <td class="td-right">${formatDelta(m.delta)}</td>
                       <td class="td-right" title="${escapeHtml(m.endedAt)}">${formatRelativeTime(m.endedAt)}</td>
                     </tr>
@@ -1229,9 +1229,9 @@
                     <th class="th-center">#</th>
                     <th class="th-left">Player</th>
                     <th class="th-left">Clan</th>
-                    <th class="th-center">Outcome</th>
+                    <th class="th-center mobile-hide">Outcome</th>
                     <th class="th-right">Final Tiles</th>
-                    <th class="th-right">Before → After</th>
+                    <th class="th-right mobile-hide">Before → After</th>
                     <th class="th-right">Elo Δ</th>
                   </tr>
                 </thead>
@@ -1241,9 +1241,9 @@
                       <td class="td-center">${p.placement ? `#${p.placement}` : '—'}</td>
                       <td class="td-left"><strong>${escapeHtml(p.name)}</strong>${p.killedAtTick ? ` <span style="color:var(--text-dim);font-size:10px" title="Eliminated at tick ${p.killedAtTick}">☠</span>` : ''}</td>
                       <td class="td-left">${p.clanTag ? clanTagButton(p.clanTag) : '<span style="color:var(--text-dim)">—</span>'}</td>
-                      <td class="td-center ${p.won ? 'val-pos' : 'val-neg'}">${p.won ? '✓ W' : '✕ L'}</td>
+                      <td class="td-center mobile-hide ${p.won ? 'val-pos' : 'val-neg'}">${p.won ? '✓ W' : '✕ L'}</td>
                       <td class="td-right">${p.finalTiles != null ? formatInt(p.finalTiles) : '—'}</td>
-                      <td class="td-right mono-text">${p.rated ? `${formatRating(p.ratingBefore)} → ${formatRating(p.ratingAfter)}` : '—'}</td>
+                      <td class="td-right mono-text mobile-hide">${p.rated ? `${formatRating(p.ratingBefore)} → ${formatRating(p.ratingAfter)}` : '—'}</td>
                       <td class="td-right">${p.rated ? formatDelta(p.delta) : '<span class="val-zero">Unrated</span>'}</td>
                     </tr>
                   `).join('')}
@@ -1284,7 +1284,7 @@
                 <thead>
                   <tr>
                     <th class="th-left">Map</th>
-                    <th class="th-center">Mode</th>
+                    <th class="th-center mobile-hide">Mode</th>
                     <th class="th-center">Result</th>
                     <th class="th-right">Duration</th>
                     <th class="th-right">Ended</th>
@@ -1294,7 +1294,7 @@
                   ${recent.map(m => `
                     <tr class="clickable-row" data-open-match="${escapeHtml(m.externalId)}">
                       <td class="td-left"><strong>${escapeHtml(m.map)}</strong></td>
-                      <td class="td-center">${escapeHtml(m.mode)}</td>
+                      <td class="td-center mobile-hide">${escapeHtml(m.mode)}</td>
                       <td class="td-center ${!m.humansWon ? 'val-pos' : 'val-neg'}">${!m.humansWon ? 'NATIONS WIN' : 'HUMANS WIN'}</td>
                       <td class="td-right">${formatDuration(m.durationSecs)}</td>
                       <td class="td-right" title="${escapeHtml(m.endedAt)}" data-rel-iso="${escapeHtml(m.endedAt)}">${formatRelativeTime(m.endedAt)}</td>
@@ -1330,7 +1330,7 @@
               <table class="modal-mini-table">
                 <thead>
                   <tr>
-                    <th class="th-left">Mode</th>
+                    <th class="th-left mobile-hide">Mode</th>
                     <th class="th-center">Result</th>
                     <th class="th-left">Humans</th>
                     <th class="th-right">Duration</th>
@@ -1340,7 +1340,7 @@
                 <tbody>
                   ${recent.map(m => `
                     <tr class="clickable-row" data-open-match="${escapeHtml(m.externalId)}">
-                      <td class="td-left">${escapeHtml(m.mode)}</td>
+                      <td class="td-left mobile-hide">${escapeHtml(m.mode)}</td>
                       <td class="td-center ${!m.humansWon ? 'val-pos' : 'val-neg'}">${!m.humansWon ? 'NATIONS WIN' : 'HUMANS WIN'}</td>
                       <td class="td-left">${escapeHtml(m.humansWon ? m.winner : m.runnerUp)}</td>
                       <td class="td-right">${formatDuration(m.durationSecs)}</td>
@@ -1384,7 +1384,7 @@
                     <th class="th-left">Player</th>
                     <th class="th-center">Tier</th>
                     <th class="th-right">Rating</th>
-                    <th class="th-right">W-L</th>
+                    <th class="th-right mobile-hide">W-L</th>
                     <th class="th-right">Win %</th>
                   </tr>
                 </thead>
@@ -1395,7 +1395,7 @@
                       <td class="td-left"><strong>${escapeHtml(p.name)}</strong></td>
                       <td class="td-center">${tierBadge(p.tier)}</td>
                       <td class="td-right">${formatRating(p.rating)}</td>
-                      <td class="td-right">${p.wins}-${p.losses}</td>
+                      <td class="td-right mobile-hide">${p.wins}-${p.losses}</td>
                       <td class="td-right">${Number(p.winRate || 0).toFixed(1)}%</td>
                     </tr>
                   `).join('')}
@@ -1527,8 +1527,14 @@
     document.querySelectorAll('.header-nav .nav-link').forEach(link => {
       const isCurrent = link.dataset.route === path;
       link.classList.toggle('active', isCurrent);
-      if (isCurrent) link.setAttribute('aria-current', 'page');
-      else link.removeAttribute('aria-current');
+      if (isCurrent) {
+        link.setAttribute('aria-current', 'page');
+        // Keep the active tab visible when the nav scrolls sideways on phones.
+        const nav = link.parentElement;
+        nav.scrollLeft = link.offsetLeft - nav.offsetLeft - (nav.clientWidth - link.offsetWidth) / 2;
+      } else {
+        link.removeAttribute('aria-current');
+      }
     });
   }
 
@@ -1698,6 +1704,19 @@
     localStorage.setItem('hvn_tracked_handle', trackedHandle);
     if (state.players.loaded) renderPlayers();
   });
+
+  // On small screens the handle tracker moves from the header to the Players panel,
+  // the only place it affects, so the sticky header stays short.
+  const handleGroup = profileInput.closest('.inline-input-group');
+  const handleHome = handleGroup.nextElementSibling;
+  const playersControls = document.querySelector('#panel-players .panel-controls');
+  const smallScreen = window.matchMedia('(max-width: 860px)');
+  function placeHandleGroup() {
+    if (smallScreen.matches) playersControls.append(handleGroup);
+    else handleHome.before(handleGroup);
+  }
+  placeHandleGroup();
+  smallScreen.addEventListener('change', placeHandleGroup);
 
   // Server-side Players search & region filter
   const playersSearchInput = document.getElementById('players-search-input');
