@@ -1,0 +1,19 @@
+[Unit]
+Description=HvN Elo v2 — OpenFrontIO Bare Repo Mirror & Worktree Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=hvn-elo
+Group=hvn-elo
+WorkingDirectory=/opt/hvn-elo/worker
+EnvironmentFile=-/etc/hvn-elo/env
+EnvironmentFile=-/opt/hvn-elo/.env
+Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
+Environment=ENGINE_POOL_DIR=/var/lib/hvn-elo/engine-pool
+Nice=15
+MemoryMax=4G
+ExecStart=/usr/bin/node /opt/hvn-elo/worker/engine-updater.mjs
+NoNewPrivileges=true
+PrivateTmp=true

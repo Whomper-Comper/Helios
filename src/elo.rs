@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::openfront::PlayerMatchStats;
 
-pub const DEFAULT_ELO_VERSION: &str = "hvn-teammate-v1";
+pub const DEFAULT_ELO_VERSION: &str = "hvn-elo-v2";
 pub const INITIAL_RATING: f64 = 1500.0;
 pub const INITIAL_RD: f64 = 350.0;
 pub const MIN_RATING: f64 = 100.0;
@@ -605,7 +605,19 @@ pub fn score_team(stats: &[&PlayerMatchStats], total_turns: i64, cfg: &EloConfig
     let economy = compute_category_scores(stats, &[|s| s.gold_earned], cfg.max_stat_ratio);
     let assets = compute_category_scores(
         stats,
-        &[|s| s.units_built, |s| s.enemy_assets_destroyed],
+        &[
+            |s| s.units_built,
+            |s| s.enemy_assets_destroyed,
+            |s| {
+                crate::elo_v2::compute_lite_warship_effectiveness(
+                    s.warships_built,
+                    s.warships_destroyed,
+                    s.warships_lost,
+                    s.enemy_transports_destroyed,
+                    s.enemy_trades_raided,
+                )
+            },
+        ],
         cfg.max_stat_ratio,
     );
 
@@ -912,6 +924,7 @@ mod tests {
             enemy_assets_destroyed: 8.0 * scale,
             killed_at: None,
             betrayals: 0.0,
+            ..PlayerMatchStats::default()
         }
     }
 

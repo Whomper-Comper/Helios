@@ -1,0 +1,18 @@
+[Unit]
+Description=HvN Elo v2 — Nightly Zstd Cold Feature Compactor & Deleted-Account Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=hvn-elo
+Group=hvn-elo
+WorkingDirectory=/opt/hvn-elo/worker
+EnvironmentFile=-/etc/hvn-elo/env
+EnvironmentFile=-/opt/hvn-elo/.env
+Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
+Environment=HVN_DATA_DIR=/var/lib/hvn-elo
+Nice=15
+ExecStart=/usr/bin/node /opt/hvn-elo/worker/storage-compactor.mjs
+NoNewPrivileges=true
+PrivateTmp=true

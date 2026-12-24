@@ -20,6 +20,7 @@ use crate::assets::{self, AssetSlot};
 use crate::config::{self, SiteConfig};
 use crate::db::{self, MatchesFilter, PlayersFilter};
 use crate::elo;
+use crate::elo_v2;
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(10);
 const INSIGHTS_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -122,6 +123,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/assets/{slot}", get(serve_asset))
         .route("/api/players", get(players_list))
         .route("/api/players/{id}", get(player_detail))
+        .route("/api/leaderboard/{role}", get(role_leaderboard))
         .route("/api/nations", get(nations_list))
         .route("/api/nations/{id}", get(nation_detail))
         .route("/api/clans", get(clans_list))
@@ -160,7 +162,13 @@ struct HealthResponse {
     backfill_cursor: Option<String>,
     tracked_players: i64,
     tracked_nations: i64,
+    tracked_ai_nations: i64,
     tracked_matches: i64,
+    min_clan_players: i64,
+    telemetry_coverage_pct: f64,
+    desync_rate_pct: f64,
+    engine_commits: Vec<db::EngineCommitStatus>,
+    lobby_difficulty_daily: Vec<db::DailyLobbyOffsetRow>,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -169,15 +177,57 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         status: if stats.db_ok { "ok" } else { "degraded" },
         service: "hvn-elo",
         phase: "2-live",
-        elo_version: elo::active_elo_version(),
+        elo_version: elo_v2::active_elo_version(),
         db_ok: stats.db_ok,
         ingest_mode: stats.ingest_mode,
         last_sync_at: stats.last_sync_at,
         backfill_cursor: stats.backfill_cursor,
         tracked_players: stats.tracked_players,
         tracked_nations: stats.tracked_nations,
+        tracked_ai_nations: stats.tracked_ai_nations,
         tracked_matches: stats.tracked_matches,
+        min_clan_players: elo_v2::active_config().min_clan_players,
+        telemetry_coverage_pct: stats.telemetry_coverage_pct,
+        desync_rate_pct: stats.desync_rate_pct,
+        engine_commits: stats.engine_commits,
+        lobby_difficulty_daily: stats.lobby_difficulty_daily,
     })
+}
+
+async fn role_leaderboard(
+    State(state): State<AppState>,
+    Path(role): Path<String>,
+    Query(q): Query<PlayersQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let normalized = role.trim().to_ascii_lowercase();
+    if normalized == "overall" {
+        return players_list(State(state), Query(q)).await;
+    }
+    if !matches!(normalized.as_str(), "slayer" | "feeder" | "rail-eco") {
+        return Err(ApiError::NotFound(format!(
+            "unknown leaderboard role '{role}' (expected overall, slayer, feeder, or rail-eco)"
+        )));
+    }
+
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let cache_key = format!(
+        "leaderboard:{}:{}:{}:{}",
+        normalized,
+        q.q.as_deref().unwrap_or(""),
+        limit,
+        offset
+    );
+
+    if let Some(hit) = state.cache.get(&cache_key).await {
+        return Ok(Json(hit));
+    }
+
+    let page =
+        db::list_role_leaderboard(&state.pool, &normalized, q.q.as_deref(), limit, offset).await?;
+    let val = serde_json::to_value(page)?;
+    state.cache.insert(cache_key, val.clone()).await;
+    Ok(Json(val))
 }
 
 fn parse_ids_param(raw: Option<&str>) -> Option<Vec<String>> {
@@ -258,6 +308,7 @@ async fn player_detail(
 
 #[derive(Debug, Deserialize)]
 struct NationsQuery {
+    q: Option<String>,
     sort: Option<String>,
     dir: Option<String>,
     limit: Option<i64>,
@@ -271,7 +322,8 @@ async fn nations_list(
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
     let cache_key = format!(
-        "nations:{}:{}:{}:{}",
+        "nations:{}:{}:{}:{}:{}",
+        q.q.as_deref().unwrap_or(""),
         q.sort.as_deref().unwrap_or(""),
         q.dir.as_deref().unwrap_or(""),
         limit,
@@ -284,6 +336,7 @@ async fn nations_list(
 
     let page = db::list_ai_nations(
         &state.pool,
+        q.q.as_deref(),
         q.sort.as_deref(),
         q.dir.as_deref(),
         limit,

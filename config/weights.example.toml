@@ -1,0 +1,102 @@
+# HvN Elo v2 (`hvn-elo-v2`) Weights & Parameters Template
+# Copy to `config/weights.private.toml` (gitignored) to tune private production weights.
+
+elo_version = "hvn-elo-v2"
+
+# Eligibility & Clan Thresholds
+min_active_humans = 2
+min_duration_secs = 120
+skip_modded_rules = true
+min_clan_players = 11
+
+# Outer Rating Equation
+initial_rating = 1500.0
+initial_rd = 350.0
+min_rating = 100.0
+placement_games = 20
+k_placement = 32.0
+k_normal = 20.0
+alpha_full = 0.40
+alpha_lite = 0.25
+sigma_floor = 0.25
+small_lobby_scale_denom = 5.0
+early_death_dampen_secs = 180.0
+
+# Difficulty Base Benchmarks
+benchmark_easy = 1250.0
+benchmark_medium = 1400.0
+benchmark_hard = 1550.0
+benchmark_impossible = 1700.0
+benchmark_default = 1500.0
+
+# Daily Winrate-Adaptive Lobby Difficulty
+daily_lookback_days = 14
+daily_min_difficulty_games = 20
+daily_prior_games = 25.0
+daily_clamp_min = 0.05
+daily_clamp_max = 0.95
+daily_max_offset = 80.0
+daily_smoothing = 0.20
+daily_max_swing = 6.0
+
+# Normalization & Role-Adaptive Core
+max_stat_ratio = 4.0
+role_power_r = 4.0
+weight_role = 0.68
+weight_macro = 0.32
+
+# Support & Allied Economy Weights
+allied_rail_gold_weight = 0.65
+allied_trade_gold_weight = 0.50
+effort_prior_fraction = 0.25
+support_rate_weight = 0.75
+support_volume_weight = 0.25
+sup_troop_weight = 0.52
+sup_eco_weight = 0.38
+sup_sam_weight = 0.10
+
+# Slayer & Frontline Weights
+conquest_spawnkill_weight = 2.25
+conquest_nation_kill_weight = 1.00
+conquest_bot_kill_weight = 0.15
+funnel_conquest_discount = 0.20
+funnel_damage_discount = 0.55
+slay_conq_weight = 0.42
+slay_dmg_weight = 0.28
+slay_tank_weight = 0.15
+slay_asset_weight = 0.15
+warship_effectiveness_weight = 1.0
+
+# Macro Foundation Weights
+macro_gold_weight = 0.35
+macro_troop_weight = 0.30
+macro_structures_weight = 0.20
+macro_tiles_weight = 0.15
+
+# Behavioral Multipliers
+cap_waste_grace = 0.08
+cap_waste_slope = 0.60
+cap_penalty_max = 0.25
+feed_ratio_grace = 0.20
+feed_ratio_slope = 0.25
+feed_penalty_max = 0.15
+early_death_threshold_pct = 0.25
+early_death_multiplier = 0.88
+early_death_waiver_troop_rate = 0.35
+betrayal_penalty_per = 0.05
+betrayal_penalty_cap = 0.25
+
+# Lite (?turns=false) Category Weights
+lite_weight_combat = 0.25
+lite_weight_conquests = 0.25
+lite_weight_territory = 0.20
+lite_weight_economy = 0.15
+lite_weight_assets = 0.15
+
+# Parallel 30-Day Bradley-Terry Sub-Ladders
+subladder_window_days = 30
+subladder_min_humans = 5
+subladder_min_games = 5
+subladder_duel_exponent = 2.0
+subladder_virtual_draws = 3.0
+subladder_center = 1500.0

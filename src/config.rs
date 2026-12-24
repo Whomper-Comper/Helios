@@ -474,7 +474,7 @@ impl Default for BrandingConfig {
             announcement_tone: "info".to_string(),
             announcement_link: String::new(),
             announcement_dismissible: true,
-            footer_note: "Live API Sync · HvN Elo (hvn-teammate-v1)".to_string(),
+            footer_note: "Live API Sync · HvN Elo (hvn-elo-v2)".to_string(),
         }
     }
 }

@@ -11,3 +11,6 @@ IMPLEMENTATION_PLAN.md
 .env.bak
 .env.*.bak
 .env.secondary-admin
+config/weights.private.toml
+/engine-pool
+/worker/node_modules

@@ -6,12 +6,12 @@ use std::time::Duration;
 use hvn_elo::admin::AdminAuth;
 use hvn_elo::api::ResponseCache;
 use hvn_elo::{
-    build_app_with_admin, db, elo,
-    ingest::{self, IngestConfig, OpenFrontClient},
+    build_app_with_admin, db, elo, elo_v2,
+    ingest::{self, IngestConfig, OpenFrontAuth, OpenFrontClient},
     tuner,
 };
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -25,6 +25,19 @@ async fn main() {
                 .unwrap_or_else(|_| EnvFilter::new("hvn_elo=info,tower_http=info")),
         )
         .init();
+
+    let args: Vec<String> = std::env::args().collect();
+    let is_local_cli = args.iter().any(|a| a == "--tuner" || a == "--replay");
+    if !is_local_cli && let Err(msg) = OpenFrontAuth::from_env() {
+        error!(error = %msg, "FATAL: mandatory OpenFront API authentication missing or invalid");
+        std::process::exit(1);
+    }
+
+    // Load optional private v2 weights config (never committed to Git).
+    let weights_path = std::env::var("HVN_WEIGHTS_PATH")
+        .unwrap_or_else(|_| "config/weights.private.toml".to_string());
+    let toml_override = std::fs::read_to_string(&weights_path).ok();
+    let v2_cfg = elo_v2::init_active_config(toml_override.as_deref());
 
     let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port: u16 = std::env::var("PORT")
@@ -44,17 +57,19 @@ async fn main() {
         .await
         .expect("failed to initialize SQLite database");
 
-    // Initialize EloConfig once from environment/.env so all routes and workers agree.
+    // Initialize Elo configs once from environment/.env so all routes and workers agree.
     let elo_cfg = elo::active_config();
     info!(
-        elo_version = %elo_cfg.elo_version,
+        elo_version = %v2_cfg.elo_version,
+        min_active_humans = v2_cfg.min_active_humans,
         min_team_size = elo_cfg.min_team_size,
-        min_duration_secs = elo_cfg.min_duration_secs,
-        skip_modded_rules = elo_cfg.skip_modded_rules,
-        "loaded HvN Elo configuration"
+        min_duration_secs = v2_cfg.min_duration_secs,
+        skip_modded_rules = v2_cfg.skip_modded_rules,
+        min_clan_players = v2_cfg.min_clan_players,
+        weights_loaded = toml_override.is_some(),
+        "loaded HvN Elo v2 configuration"
     );
 
-    let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--tuner") {
         let mut tuner_port: u16 = 3030;
         let mut opts = tuner::TunnelLaunchOptions::default();
@@ -146,6 +161,7 @@ async fn main() {
             unrated_matches = summary.unrated_matches,
             players = summary.players,
             nations = summary.nations,
+            ai_nations = summary.ai_nations,
             elapsed_secs = format!("{:.2}", started.elapsed().as_secs_f64()),
             "replay complete"
         );

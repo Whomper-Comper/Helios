@@ -3224,3 +3224,60 @@ html[data-motion="reduced"] .animated-row { animation: none; opacity: 1; }
   #players-tbody td:nth-child(10),
   #ai-maps-tbody td:nth-child(5) { display: none; }
 }
+
+/* Role Sub-Ladder Tabs & Telemetry Badges */
+.role-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.role-tabs-bar::-webkit-scrollbar { display: none; }
+.role-tab {
+  position: relative;
+  flex: none;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  padding: 8px 14px;
+  font-family: var(--font-heading);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color var(--transition), border-color var(--transition), background var(--transition);
+}
+.role-tab:hover {
+  color: var(--text);
+  border-color: var(--border-h);
+}
+.role-tab[aria-selected="true"],
+.role-tab.active {
+  color: var(--accent-blue);
+  background: color-mix(in srgb, var(--accent-blue) 14%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--accent-blue) 45%, transparent);
+}
+.role-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 2px;
+  border-bottom: 2px solid var(--accent-blue);
+}
+.role-badge-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.badge-mode-full {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--green);
+}
+.badge-mode-lite {
+  background: rgba(159, 172, 230, 0.16);
+  color: var(--accent-purp);
+}

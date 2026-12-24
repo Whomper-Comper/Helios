@@ -1,0 +1,10 @@
+[Unit]
+Description=Run HvN Elo v2 Storage Compactor & Deleted-Account Sync nightly
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 UTC
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

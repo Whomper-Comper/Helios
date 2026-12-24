@@ -1,0 +1,10 @@
+GNU AFFERO GENERAL PUBLIC LICENSE
+Version 3, 19 November 2007
+
+This worker module (`worker/`) integrates with `@openfront/engine` and is
+licensed under AGPL-3.0-or-later.
+
+© OpenFront and Contributors
+© HvN Elo Contributors
+
+Full license text: https://www.gnu.org/licenses/agpl-3.0.txt

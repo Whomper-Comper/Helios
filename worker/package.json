@@ -1,0 +1,18 @@
+{
+  "name": "hvn-elo-worker",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "description": "HvN Elo v2 headless @openfront/engine replay worker, auto-updater, and Zstd storage compactor (AGPL-3.0; integrates OpenFront engine © OpenFront and Contributors).",
+  "engines": {
+    "node": ">=24.15.0",
+    "npm": ">=12.1.0"
+  },
+  "scripts": {
+    "dispatch": "node sim-dispatcher.mjs",
+    "update-engine": "node engine-updater.mjs",
+    "compact": "node storage-compactor.mjs",
+    "test": "node --test telemetry-collector.test.mjs"
+  }
+}

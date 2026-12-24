@@ -28,6 +28,7 @@ pub struct PublicGameListItem {
 #[serde(rename_all = "camelCase")]
 pub struct PublicGameDetail {
     pub subdomain: Option<String>,
+    pub git_commit: Option<String>,
     pub info: PublicGameInfo,
 }
 
@@ -39,6 +40,8 @@ pub struct PublicGameInfo {
     pub config: PublicGameConfig,
     #[serde(default)]
     pub players: Vec<PublicGamePlayer>,
+    #[serde(default)]
+    pub tribes: Vec<PublicGameTribe>,
     pub start: Option<i64>,
     pub end: Option<i64>,
     pub duration: Option<i64>,
@@ -85,6 +88,20 @@ pub struct PublicGamePlayer {
     pub stats: Option<Value>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicGameTribe {
+    pub name: Option<String>,
+}
+
+/// Normalized AI Nation entry extracted from `info.tribes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAiNation {
+    pub name: String,
+    pub won: bool,
+    pub difficulty: String,
+}
+
 /// Extracted per-player performance metrics from `?turns=false` stats.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayerMatchStats {
@@ -99,6 +116,11 @@ pub struct PlayerMatchStats {
     pub gold_earned: f64,
     pub units_built: f64,
     pub enemy_assets_destroyed: f64,
+    pub warships_built: f64,
+    pub warships_destroyed: f64,
+    pub warships_lost: f64,
+    pub enemy_transports_destroyed: f64,
+    pub enemy_trades_raided: f64,
     pub killed_at: Option<f64>,
     pub betrayals: f64,
 }
@@ -185,17 +207,32 @@ pub fn extract_player_stats(stats_val: Option<&Value>) -> Option<PlayerMatchStat
 
     let mut units_built = 0.0;
     let mut units_destroyed_or_captured = 0.0;
+    let mut warships_built = 0.0;
+    let mut warships_destroyed = 0.0;
+    let mut warships_lost = 0.0;
     if let Some(units_obj) = obj.get("units").and_then(Value::as_object) {
-        for u in units_obj.values() {
+        for (unit_key, u) in units_obj {
             units_built += arr_at(Some(u), 0);
             units_destroyed_or_captured += arr_at(Some(u), 1) + arr_at(Some(u), 2);
+            if unit_key == "wshp" {
+                warships_built = arr_at(Some(u), 0);
+                warships_destroyed = arr_at(Some(u), 1);
+                warships_lost = arr_at(Some(u), 3);
+            }
         }
     }
 
     let mut boats_destroyed_or_captured = 0.0;
+    let mut enemy_transports_destroyed = 0.0;
+    let mut enemy_trades_raided = 0.0;
     if let Some(boats_obj) = obj.get("boats").and_then(Value::as_object) {
-        for b in boats_obj.values() {
+        for (boat_key, b) in boats_obj {
             boats_destroyed_or_captured += arr_at(Some(b), 2) + arr_at(Some(b), 3);
+            if boat_key == "trans" {
+                enemy_transports_destroyed = arr_at(Some(b), 3);
+            } else if boat_key == "trade" {
+                enemy_trades_raided = arr_at(Some(b), 2) + arr_at(Some(b), 3);
+            }
         }
     }
 
@@ -231,6 +268,11 @@ pub fn extract_player_stats(stats_val: Option<&Value>) -> Option<PlayerMatchStat
         enemy_assets_destroyed: units_destroyed_or_captured
             + boats_destroyed_or_captured
             + bombs_landed_or_intercepted,
+        warships_built,
+        warships_destroyed,
+        warships_lost,
+        enemy_transports_destroyed,
+        enemy_trades_raided,
         killed_at,
         betrayals,
     })
@@ -257,6 +299,7 @@ pub struct ParsedParticipant {
 pub struct ParsedMatch {
     pub external_id: String,
     pub openfront_numeric_id: Option<String>,
+    pub git_commit: Option<String>,
     pub map: String,
     pub mode: String,
     pub difficulty: String,
@@ -271,6 +314,7 @@ pub struct ParsedMatch {
     pub num_turns: i64,
     pub is_modded_rules: bool,
     pub participants: Vec<ParsedParticipant>,
+    pub ai_nations: Vec<ParsedAiNation>,
     pub raw_json: String,
 }
 
@@ -543,9 +587,38 @@ pub fn parse_game_detail(
         .and_then(|m| m.num_players)
         .unwrap_or(participants.len() as i64);
 
+    // Extract deduplicated named AI Nations from `info.tribes`.
+    let mut seen_tribes: HashSet<String> = HashSet::new();
+    let mut ai_nations: Vec<ParsedAiNation> = Vec::new();
+    for tribe in &info.tribes {
+        let Some(raw_name) = tribe.name.as_deref() else {
+            continue;
+        };
+        let clean = raw_name.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_ascii_lowercase();
+        if seen_tribes.insert(key) {
+            ai_nations.push(ParsedAiNation {
+                name: clean.chars().take(80).collect(),
+                won: !humans_won,
+                difficulty: difficulty.clone(),
+            });
+        }
+    }
+
+    let git_commit = detail
+        .git_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     Ok(ParsedMatch {
         external_id,
         openfront_numeric_id: list_meta.and_then(|m| m.id.clone()),
+        git_commit,
         map,
         mode,
         difficulty,
@@ -560,6 +633,7 @@ pub fn parse_game_detail(
         num_turns,
         is_modded_rules,
         participants,
+        ai_nations,
         raw_json: raw_json.to_string(),
     })
 }

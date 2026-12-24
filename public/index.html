@@ -56,7 +56,7 @@
               <div><dt>Matches</dt><dd id="sync-pop-matches">—</dd></div>
               <div><dt>Players</dt><dd id="sync-pop-players">—</dd></div>
               <div><dt>Clans</dt><dd id="sync-pop-clans">—</dd></div>
-              <div><dt>Formula</dt><dd id="sync-pop-elo">hvn-teammate-v1</dd></div>
+              <div><dt>Formula</dt><dd id="sync-pop-elo" data-elo-version>hvn-elo-v2</dd></div>
             </dl>
             <div class="sync-popover-foot">
               <button type="button" class="page-btn" data-route="/matches">View Matches</button>
@@ -117,10 +117,10 @@
               <span class="live-stat-pill">Matches: <strong id="stat-matches">—</strong></span>
               <span class="live-stat-pill">Players: <strong id="stat-players">—</strong></span>
               <span class="live-stat-pill">Clans: <strong id="stat-nations">—</strong></span>
-              <span class="live-stat-pill">Formula: <strong id="stat-elo">hvn-teammate-v1</strong></span>
+              <span class="live-stat-pill">Formula: <strong id="stat-elo" data-elo-version>hvn-elo-v2</strong></span>
             </div>
             <div class="hero-disclaimer">
-              <strong>Unofficial Community Site:</strong> HvN Elo is an independent fan project and is not affiliated with, endorsed by, or connected to OpenFront. Ratings use the HvN teammate-comparison Elo formula (<code>hvn-teammate-v1</code>) computed from public match statistics; raw match payloads are preserved for deterministic replay.
+              <strong>Unofficial Community Site:</strong> HvN Elo is an independent fan project and is not affiliated with, endorsed by, or connected to OpenFront. Ratings use the role-adaptive HvN Elo formula (<code data-elo-version>hvn-elo-v2</code>) computed from public match statistics and verified replay telemetry; raw match payloads are preserved for deterministic replay.
             </div>
           </div>
           <div class="hero-graphic">
@@ -216,9 +216,16 @@
 
         <div id="players-status" class="status-bar error hidden"></div>
 
+        <div class="role-tabs-bar" role="tablist" aria-label="Leaderboard sub-ladders">
+          <button type="button" class="role-tab active" role="tab" aria-selected="true" data-role-tab="overall">Overall HvN Elo</button>
+          <button type="button" class="role-tab" role="tab" aria-selected="false" data-role-tab="slayer">Top Slayers</button>
+          <button type="button" class="role-tab" role="tab" aria-selected="false" data-role-tab="feeder">Top Feeders</button>
+          <button type="button" class="role-tab" role="tab" aria-selected="false" data-role-tab="rail-eco">Top Rail/Eco Architects</button>
+        </div>
+
         <div class="table-container sleek-card">
           <table>
-            <thead>
+            <thead id="players-thead">
               <tr>
                 <th class="th-center" style="width:44px">★</th>
                 <th class="sortable th-center" data-table="players" data-key="rank" style="width:68px">Rank</th>
@@ -295,6 +302,10 @@
             <div class="panel-meta" id="nations-meta">Loading AI nation standings…</div>
           </div>
           <div class="panel-controls">
+            <div class="control-pair">
+              <label for="nations-search-input">Find:</label>
+              <input type="search" id="nations-search-input" class="compact-input" style="width:170px" placeholder="Search AI nation…" autocomplete="off" />
+            </div>
             <button class="refresh-btn" data-refresh="nations" title="Refresh nations">
               <span class="material-symbols-outlined">refresh</span>
             </button>
@@ -436,7 +447,7 @@
           <article class="legal-card sleek-card">
             <h3><span class="material-symbols-outlined" style="color:var(--accent-blue)">info</span> Unofficial Community Project</h3>
             <p><strong>HvN Elo</strong> is an independent, fan-built Human vs Nation leaderboard and statistics interface. It is <strong>not affiliated with, endorsed by, sponsored by, or officially connected to OpenFront</strong> or its developers.</p>
-            <p>All game names, trademarks, and references belong to their respective owners. Ratings use a teammate-comparison Elo formula (<code>hvn-teammate-v1</code>) derived from public OpenFront.io match statistics.</p>
+            <p>All game names, trademarks, and references belong to their respective owners. Ratings use the role-adaptive HvN Elo formula (<code data-elo-version>hvn-elo-v2</code>) derived from public OpenFront.io match statistics and verified replay telemetry.</p>
           </article>
 
           <article class="legal-card sleek-card">
@@ -739,7 +750,7 @@
                     <div class="font-specimen">
                       <div class="font-specimen-heading" id="specimen-heading-text">HvN Elo Leaderboard</div>
                       <div class="font-specimen-body" id="specimen-body-text">The quick brown fox climbed 42 rating points across 8 Humans vs Nations matches.</div>
-                      <div class="font-specimen-mono" id="specimen-mono-text">1,542.8 (+18.4) · hvn-teammate-v1</div>
+                      <div class="font-specimen-mono" id="specimen-mono-text">1,542.8 (+18.4) · hvn-elo-v2</div>
                     </div>
                     <div class="panel-meta" id="active-font-summary">Heading: Outfit · Body: Inter · Mono: UI Monospace</div>
                   </div>
@@ -1372,7 +1383,7 @@
           <span class="footer-sep">·</span>
           <a href="/admin" data-route="/admin">Admin</a>
           <span class="footer-sep">·</span>
-          <span id="footer-sync-badge">Live API Sync · HvN Elo (hvn-teammate-v1)</span>
+          <span id="footer-sync-badge">Live API Sync · HvN Elo (hvn-elo-v2)</span>
         </div>
       </div>
     </footer>

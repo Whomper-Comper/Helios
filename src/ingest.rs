@@ -36,8 +36,8 @@ pub const USER_AGENT: &str = "HvN-Elo/0.2 (unofficial community tracker; rate-li
 
 /// OpenFront.io guideline window: 250 req / 10 s with an API key, 60 req / min without.
 pub const RATE_WINDOW: Duration = Duration::from_secs(10);
-/// Hard safety ceiling strictly below 250 req / 10 s (headroom for clock skew & retries).
-pub const MAX_ALLOWED_REQ_PER_10S: u32 = 180;
+/// Hard safety ceiling for Rust ingestor (150 req / 10 s out of 250 req / 10 s shared budget).
+pub const MAX_ALLOWED_REQ_PER_10S: u32 = 150;
 /// Polite default rate when an API key is configured: 150 req / 10 s (~15 req/s).
 pub const DEFAULT_MAX_REQ_PER_10S: u32 = 150;
 /// Safe default & ceiling when NO API key is configured (48 req/min < 60 req/min limit).
@@ -64,6 +64,47 @@ const MAX_RETRY_CYCLES: u32 = 10;
 /// Upper bound on remembered failures and on retries per cycle.
 const MAX_RETRY_IDS: usize = 5000;
 const RETRY_PER_CYCLE: usize = 200;
+
+/// Mandatory OpenFront authenticated API credentials (Section 0.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFrontAuth {
+    pub api_key: String,
+    pub user_agent: String,
+}
+
+impl OpenFrontAuth {
+    /// Validate explicit API key (`ofdata_*`) and non-empty User-Agent values.
+    pub fn validate(api_key: &str, user_agent: &str) -> Result<Self, String> {
+        let key = api_key.trim();
+        if key.is_empty() {
+            return Err("OPENFRONT_API_KEY is required and must be non-empty".to_string());
+        }
+        if !key.starts_with("ofdata_") || key.len() <= "ofdata_".len() {
+            return Err(
+                "OPENFRONT_API_KEY is malformed (must start with 'ofdata_' and contain a token)"
+                    .to_string(),
+            );
+        }
+        let ua = user_agent.trim();
+        if ua.is_empty() {
+            return Err(
+                "OPENFRONT_USER_AGENT is required (must be your approved OpenFront bot name)"
+                    .to_string(),
+            );
+        }
+        Ok(Self {
+            api_key: key.to_string(),
+            user_agent: ua.to_string(),
+        })
+    }
+
+    /// Read and strictly validate `OPENFRONT_API_KEY` and `OPENFRONT_USER_AGENT` from environment.
+    pub fn from_env() -> Result<Self, String> {
+        let key = std::env::var("OPENFRONT_API_KEY").unwrap_or_default();
+        let ua = std::env::var("OPENFRONT_USER_AGENT").unwrap_or_default();
+        Self::validate(&key, &ua)
+    }
+}
 
 #[derive(Clone)]
 pub struct IngestConfig {
@@ -1066,6 +1107,17 @@ mod tests {
             dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "2026-11-01T00:00:00Z"
         );
+    }
+
+    #[test]
+    fn openfront_auth_validation_rejects_missing_or_malformed_credentials() {
+        assert!(OpenFrontAuth::validate("", "MyBot/1.0").is_err());
+        assert!(OpenFrontAuth::validate("bad_prefix_123", "MyBot/1.0").is_err());
+        assert!(OpenFrontAuth::validate("ofdata_", "MyBot/1.0").is_err());
+        assert!(OpenFrontAuth::validate("ofdata_valid123", "").is_err());
+        let ok = OpenFrontAuth::validate("ofdata_valid123", "HvN-Elo-Bot/2.0").unwrap();
+        assert_eq!(ok.api_key, "ofdata_valid123");
+        assert_eq!(ok.user_agent, "HvN-Elo-Bot/2.0");
     }
 
     #[tokio::test]

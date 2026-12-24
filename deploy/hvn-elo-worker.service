@@ -1,0 +1,27 @@
+[Unit]
+Description=HvN Elo v2 — Headless OpenFront Replay Telemetry Worker
+After=network-online.target hvn-elo.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hvn-elo
+Group=hvn-elo
+WorkingDirectory=/opt/hvn-elo/worker
+EnvironmentFile=-/etc/hvn-elo/env
+EnvironmentFile=-/opt/hvn-elo/.env
+Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
+Environment=HVN_DATA_DIR=/var/lib/hvn-elo
+Environment=ENGINE_POOL_DIR=/var/lib/hvn-elo/engine-pool
+Environment=WORKER_CONCURRENCY=1
+Environment=WORKER_MAX_REQ_PER_10S=70
+Nice=15
+MemoryMax=4G
+ExecStart=/usr/bin/node /opt/hvn-elo/worker/sim-dispatcher.mjs
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

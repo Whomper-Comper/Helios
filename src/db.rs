@@ -5,12 +5,17 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
 use crate::elo::{self, MatchContext, MatchParticipantInput, PlayerRatingState};
+use crate::elo_v2::{
+    self, Contribution, EloMode, LitePlayerStats, MatchMeta, PlayerFeatureRow,
+    PlayerRatingState as V2PlayerRatingState, RateMatchInput, RoleMatchPlayer, RoleWindowMatch,
+    WeightsConfig,
+};
 use crate::openfront::{self, ParsedMatch};
 
 /// Initialize the SQLite connection pool, configure pragmas, and run embedded migrations.
@@ -132,6 +137,266 @@ pub async fn ingest_match(pool: &SqlitePool, parsed: &ParsedMatch) -> Result<boo
     Ok(true)
 }
 
+fn utc_day_str(iso: &str) -> String {
+    if iso.len() >= 10 {
+        iso[..10].to_string()
+    } else {
+        Utc::now().format("%Y-%m-%d").to_string()
+    }
+}
+
+fn day_minus(day: &str, days: i64) -> String {
+    NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .map(|d| {
+            (d - ChronoDuration::days(days))
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        .unwrap_or_else(|_| day.to_string())
+}
+
+async fn load_match_features(
+    tx: &mut Transaction<'_, Sqlite>,
+    game_id: &str,
+) -> Result<Vec<PlayerFeatureRow>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT pf.player_id, COALESCE(p.external_id, CAST(pf.player_id AS TEXT)) AS external_id,
+                pf.is_afk, pf.survival_secs, pf.early_death_legit,
+                pf.troops_gen, pf.troops_sent_net, pf.troops_sent_qual, pf.troops_recv,
+                pf.gold_gen, pf.gold_sent_net, pf.gold_sent_qual, pf.gold_recv,
+                pf.allied_rail_gold, pf.allied_trade_gold,
+                pf.nation_kills_milli, pf.nation_spawnkills_milli, pf.bot_kills,
+                pf.nation_troops_killed, pf.tank_score, pf.enemy_assets, pf.naval_denial,
+                pf.warships_built, pf.warship_effectiveness,
+                pf.net_enemy_nuke_dmg, pf.sams_teammate, pf.units_built,
+                pf.structures_fed_milli, pf.peak_tiles, pf.active_ticks,
+                pf.unbordered_cap_ticks, pf.unbordered_regen_waste,
+                pf.killed_at, pf.betrayals
+         FROM player_features pf
+         LEFT JOIN players p ON p.id = pf.player_id
+         WHERE pf.game_id = ?1",
+    )
+    .bind(game_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| PlayerFeatureRow {
+            external_id: r.get("external_id"),
+            player_id: r.get("player_id"),
+            is_afk: r.get::<i64, _>("is_afk") != 0,
+            survival_secs: r.get("survival_secs"),
+            early_death_legit: r.get::<i64, _>("early_death_legit") != 0,
+            troops_gen: r.get("troops_gen"),
+            troops_sent_net: r.get("troops_sent_net"),
+            troops_sent_qual: r.get("troops_sent_qual"),
+            troops_recv: r.get("troops_recv"),
+            gold_gen: r.get("gold_gen"),
+            gold_sent_net: r.get("gold_sent_net"),
+            gold_sent_qual: r.get("gold_sent_qual"),
+            gold_recv: r.get("gold_recv"),
+            allied_rail_gold: r.get("allied_rail_gold"),
+            allied_trade_gold: r.get("allied_trade_gold"),
+            nation_kills_milli: r.get("nation_kills_milli"),
+            nation_spawnkills_milli: r.get("nation_spawnkills_milli"),
+            bot_kills: r.get("bot_kills"),
+            nation_troops_killed: r.get("nation_troops_killed"),
+            tank_score: r.get("tank_score"),
+            enemy_assets: r.get("enemy_assets"),
+            naval_denial: r.get("naval_denial"),
+            warships_built: r.get("warships_built"),
+            warship_effectiveness: r.get("warship_effectiveness"),
+            net_enemy_nuke_dmg: r.get("net_enemy_nuke_dmg"),
+            sams_teammate: r.get("sams_teammate"),
+            units_built: r.get("units_built"),
+            structures_fed_milli: r.get("structures_fed_milli"),
+            peak_tiles: r.get("peak_tiles"),
+            active_ticks: r.get("active_ticks"),
+            unbordered_cap_ticks: r.get("unbordered_cap_ticks"),
+            unbordered_regen_waste: r.get("unbordered_regen_waste"),
+            killed_at: r.get("killed_at"),
+            betrayals: r.get("betrayals"),
+        })
+        .collect())
+}
+
+/// Forward-only daily winrate-adaptive lobby difficulty freeze (Section 1.2).
+/// Once a `(match_day, difficulty, size_bucket)` row exists in `lobby_difficulty_daily`,
+/// it is never mutated.
+async fn get_or_freeze_daily_offset(
+    tx: &mut Transaction<'_, Sqlite>,
+    match_day: &str,
+    difficulty: &str,
+    size_bucket: &str,
+    cfg: &WeightsConfig,
+) -> Result<f64, sqlx::Error> {
+    if let Some(existing) = sqlx::query_scalar::<_, f64>(
+        "SELECT offset FROM lobby_difficulty_daily
+         WHERE match_day = ?1 AND difficulty = ?2 AND size_bucket = ?3",
+    )
+    .bind(match_day)
+    .bind(difficulty)
+    .bind(size_bucket)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        return Ok(existing);
+    }
+
+    let prev_offset: f64 = sqlx::query_scalar::<_, f64>(
+        "SELECT offset FROM lobby_difficulty_daily
+         WHERE difficulty = ?1 AND size_bucket = ?2 AND match_day < ?3
+         ORDER BY match_day DESC LIMIT 1",
+    )
+    .bind(difficulty)
+    .bind(size_bucket)
+    .bind(match_day)
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or(0.0);
+
+    let window_start = day_minus(match_day, cfg.daily_lookback_days);
+    let stats_rows = sqlx::query(
+        "SELECT num_players, humans_won
+         FROM matches
+         WHERE difficulty = ?1
+           AND rating_swing != 'Unrated'
+           AND substr(started_at, 1, 10) >= ?2
+           AND substr(started_at, 1, 10) < ?3",
+    )
+    .bind(difficulty)
+    .bind(&window_start)
+    .bind(match_day)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut diff_games = 0_i64;
+    let mut diff_wins = 0_i64;
+    let mut bucket_games = 0_i64;
+    let mut bucket_wins = 0_i64;
+    for r in stats_rows {
+        let np: i64 = r.get("num_players");
+        let won = r.get::<i64, _>("humans_won") != 0;
+        diff_games += 1;
+        if won {
+            diff_wins += 1;
+        }
+        if elo_v2::lobby_size_bucket(np.max(0) as usize) == size_bucket {
+            bucket_games += 1;
+            if won {
+                bucket_wins += 1;
+            }
+        }
+    }
+
+    let res = elo_v2::compute_next_day_offset(
+        prev_offset,
+        bucket_wins,
+        bucket_games,
+        diff_wins,
+        diff_games,
+        cfg,
+    );
+    let frozen_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    sqlx::query(
+        "INSERT OR IGNORE INTO lobby_difficulty_daily
+         (match_day, difficulty, size_bucket, offset, sample_games, win_rate, frozen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )
+    .bind(match_day)
+    .bind(difficulty)
+    .bind(size_bucket)
+    .bind(res.offset)
+    .bind(bucket_games)
+    .bind(res.shrunk_win_rate)
+    .bind(&frozen_at)
+    .execute(&mut **tx)
+    .await?;
+
+    let final_offset = sqlx::query_scalar::<_, f64>(
+        "SELECT offset FROM lobby_difficulty_daily
+         WHERE match_day = ?1 AND difficulty = ?2 AND size_bucket = ?3",
+    )
+    .bind(match_day)
+    .bind(difficulty)
+    .bind(size_bucket)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(final_offset)
+}
+
+fn build_lite_players(parsed: &ParsedMatch) -> Vec<LitePlayerStats> {
+    parsed
+        .participants
+        .iter()
+        .map(|p| {
+            let survival_secs = match (p.killed_at_tick, parsed.num_turns) {
+                (Some(k), nt) if nt > 0 && parsed.duration_secs > 0 => {
+                    ((k.max(0) as f64 / nt as f64) * parsed.duration_secs as f64).round() as i64
+                }
+                _ => parsed.duration_secs,
+            };
+            LitePlayerStats {
+                external_id: p.external_id.clone(),
+                is_afk: p.active_stats.is_none(),
+                survival_secs,
+                early_death_legit: false,
+                stats: p.active_stats.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Persist solved 30-day Bradley-Terry role sub-ladders (`slayer`, `feeder`, `rail-eco`).
+async fn persist_role_ladders(
+    tx: &mut Transaction<'_, Sqlite>,
+    window_matches: &[RoleWindowMatch],
+    cfg: &WeightsConfig,
+    now: &str,
+) -> Result<(), sqlx::Error> {
+    let warm_rows = sqlx::query("SELECT role, player_id, theta FROM role_ladders")
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut warm_thetas: HashMap<String, HashMap<i64, f64>> = HashMap::new();
+    for r in warm_rows {
+        let role: String = r.get("role");
+        let pid: i64 = r.get("player_id");
+        let theta: f64 = r.get("theta");
+        warm_thetas.entry(role).or_default().insert(pid, theta);
+    }
+
+    let ladders = elo_v2::solve_role_subladders_parallel(window_matches, &warm_thetas, cfg);
+
+    sqlx::query("DELETE FROM role_ladders")
+        .execute(&mut **tx)
+        .await?;
+
+    let all_roles = [
+        ("slayer", &ladders.slayer),
+        ("feeder", &ladders.feeder),
+        ("rail-eco", &ladders.rail_eco),
+    ];
+    for (role_name, entries) in all_roles {
+        for batch in entries.chunks(150) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO role_ladders (role, player_id, rating, theta, games_played, avg_role_score, updated_at) ",
+            );
+            qb.push_values(batch, |mut b, e| {
+                b.push_bind(role_name)
+                    .push_bind(e.player_id)
+                    .push_bind(e.rating)
+                    .push_bind(e.theta)
+                    .push_bind(e.games_played)
+                    .push_bind(e.avg_role_score)
+                    .push_bind(now);
+            });
+            qb.build().execute(&mut **tx).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Summary returned by `replay_all_matches`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplaySummary {
@@ -140,6 +405,38 @@ pub struct ReplaySummary {
     pub unrated_matches: usize,
     pub players: usize,
     pub nations: usize,
+    pub ai_nations: usize,
+}
+
+struct ReplayAiNation {
+    id: i64,
+    name: String,
+    rating: f64,
+    last_delta: f64,
+    wins: i64,
+    losses: i64,
+    games_played: i64,
+    updated_at: String,
+}
+
+struct PendingAiNationMatchRow {
+    match_id: i64,
+    ai_nation_id: i64,
+    difficulty: String,
+    won: i64,
+    rating_before: f64,
+    rating_after: f64,
+    delta: f64,
+}
+
+struct ReplayV2Player {
+    id: i64,
+    handle: String,
+    clan_tag: Option<String>,
+    nation_id: Option<i64>,
+    state: V2PlayerRatingState,
+    last_delta: f64,
+    updated_at: String,
 }
 
 struct ReplayPlayer {
@@ -184,12 +481,569 @@ struct PendingHistoryRow {
 }
 
 /// Deterministically wipe derived ratings/tables and replay all stored `matches.raw_json`
-/// in strict chronological order `(started_at ASC, external_id ASC)` using the active env config.
+/// in strict chronological order `(started_at ASC, external_id ASC)` using the `hvn-elo-v2` engine.
 pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx::Error> {
-    replay_all_matches_with_config(pool, elo::active_config()).await
+    let mut tx = pool.begin().await?;
+    let cfg = elo_v2::active_config();
+    let elo_version = elo_v2::active_elo_version();
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let match_order = sqlx::query(
+        "SELECT id, openfront_numeric_id FROM matches ORDER BY started_at ASC, external_id ASC",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let ordered_ids: Vec<(i64, Option<String>)> = match_order
+        .into_iter()
+        .map(|r| (r.get("id"), r.get("openfront_numeric_id")))
+        .collect();
+
+    sqlx::query("DELETE FROM rating_history")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM match_participants")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM ai_nation_matches")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM players").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM nations").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM ai_nations")
+        .execute(&mut *tx)
+        .await?;
+
+    let mut nations_by_tag: HashMap<String, i64> = HashMap::new();
+    let mut players_by_ext: HashMap<String, ReplayV2Player> = HashMap::new();
+    let mut ai_nations_by_key: HashMap<String, ReplayAiNation> = HashMap::new();
+    let mut next_nation_id: i64 = 1;
+    let mut next_player_id: i64 = 1;
+    let mut next_ai_nation_id: i64 = 1;
+
+    let mut total_matches = 0usize;
+    let mut rated_matches = 0usize;
+    let mut unrated_matches = 0usize;
+
+    let subladder_cutoff = (Utc::now() - ChronoDuration::days(cfg.subladder_window_days))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    type MatchRoleScores = Vec<(String, f64, f64, f64)>;
+    let mut role_window_matches: Vec<(String, MatchRoleScores)> = Vec::new();
+
+    for chunk in ordered_ids.chunks(200) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT id, external_id, raw_json, COALESCE(telemetry_status, 'pending') AS telemetry_status FROM matches WHERE id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for (mid, _) in chunk {
+            sep.push_bind(*mid);
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        let mut raw_by_id: HashMap<i64, (String, String, String)> =
+            HashMap::with_capacity(rows.len());
+        for row in rows {
+            raw_by_id.insert(
+                row.get("id"),
+                (
+                    row.get("external_id"),
+                    row.get("raw_json"),
+                    row.get("telemetry_status"),
+                ),
+            );
+        }
+
+        let mut new_nations: Vec<(i64, String)> = Vec::new();
+        let mut new_players: Vec<PendingNewPlayer> = Vec::new();
+        let mut participant_rows: Vec<PendingParticipantRow> = Vec::new();
+        let mut history_rows: Vec<PendingHistoryRow> = Vec::new();
+        let mut new_ai_nations: Vec<(i64, String)> = Vec::new();
+        let mut ai_nation_match_rows: Vec<PendingAiNationMatchRow> = Vec::new();
+
+        for (match_id, numeric_id) in chunk {
+            let Some((ext_id, raw_json, telemetry_status)) = raw_by_id.remove(match_id) else {
+                continue;
+            };
+            let Ok(mut parsed) = openfront::parse_game_detail(&raw_json, None) else {
+                continue;
+            };
+            parsed.openfront_numeric_id = numeric_id.clone();
+            total_matches += 1;
+
+            let meta = MatchMeta {
+                difficulty: parsed.difficulty.clone(),
+                duration_secs: parsed.duration_secs,
+                num_turns: parsed.num_turns,
+                is_modded_rules: parsed.is_modded_rules,
+                humans_won: parsed.humans_won,
+            };
+
+            let full_features = if telemetry_status == "verified" {
+                load_match_features(&mut tx, &ext_id).await?
+            } else {
+                Vec::new()
+            };
+
+            let (elo_mode, contributions, role_scores_opt) = if !full_features.is_empty() {
+                let breakdowns = elo_v2::compute_v2_contributions(&meta, &full_features, cfg);
+                let role_scores: Vec<(String, f64, f64, f64)> = breakdowns
+                    .iter()
+                    .filter(|b| !b.is_afk)
+                    .map(|b| (b.external_id.clone(), b.s_slay, b.s_sup, b.s_eco))
+                    .collect();
+                let contribs: Vec<Contribution> = breakdowns
+                    .into_iter()
+                    .map(|b| Contribution {
+                        external_id: b.external_id,
+                        is_afk: b.is_afk,
+                        survival_secs: b.survival_secs,
+                        early_death_legit: b.early_death_legit,
+                        contribution: b.contribution,
+                    })
+                    .collect();
+                (EloMode::Full, contribs, Some(role_scores))
+            } else {
+                let lite_players = build_lite_players(&parsed);
+                let contribs = elo_v2::compute_lite_contributions(&meta, &lite_players, cfg);
+                (EloMode::Lite, contribs, None)
+            };
+
+            let active_humans = contributions.iter().filter(|c| !c.is_afk).count();
+            let match_day = utc_day_str(&parsed.started_at);
+            let size_bucket = elo_v2::lobby_size_bucket(active_humans);
+            let lobby_offset = get_or_freeze_daily_offset(
+                &mut tx,
+                &match_day,
+                &parsed.difficulty,
+                size_bucket,
+                cfg,
+            )
+            .await?;
+
+            let mut current_ratings: HashMap<String, V2PlayerRatingState> =
+                HashMap::with_capacity(contributions.len());
+            for c in &contributions {
+                let st = players_by_ext
+                    .get(&c.external_id)
+                    .map(|rp| rp.state.clone())
+                    .unwrap_or_else(|| V2PlayerRatingState::with_config(&c.external_id, cfg));
+                current_ratings.insert(c.external_id.clone(), st);
+            }
+
+            let rate_input = RateMatchInput {
+                meta,
+                mode: elo_mode,
+                contributions,
+            };
+            let deltas = elo_v2::rate_match(&rate_input, &current_ratings, lobby_offset, cfg);
+            let rating_swing = elo_v2::format_rating_swing(&deltas);
+            let any_rated = deltas.iter().any(|d| d.rated);
+
+            sqlx::query(
+                "UPDATE matches
+                 SET map = ?1, mode = ?2, difficulty = ?3, num_players = ?4, max_players = ?5,
+                     humans_won = ?6, winner_label = ?7, runner_up_label = ?8, rating_swing = ?9,
+                     elo_version = ?10, elo_mode = ?11, lobby_offset = ?12, git_commit = COALESCE(?13, git_commit)
+                 WHERE id = ?14",
+            )
+            .bind(&parsed.map)
+            .bind(&parsed.mode)
+            .bind(&parsed.difficulty)
+            .bind(parsed.num_players)
+            .bind(parsed.max_players)
+            .bind(if parsed.humans_won { 1_i64 } else { 0_i64 })
+            .bind(&parsed.winner_label)
+            .bind(&parsed.runner_up_label)
+            .bind(&rating_swing)
+            .bind(elo_version)
+            .bind(elo_mode.as_str())
+            .bind(lobby_offset)
+            .bind(&parsed.git_commit)
+            .bind(*match_id)
+            .execute(&mut *tx)
+            .await?;
+
+            let human_avg_rating = if current_ratings.is_empty() {
+                cfg.initial_rating
+            } else {
+                current_ratings.values().map(|s| s.rating).sum::<f64>()
+                    / current_ratings.len() as f64
+            };
+            for ai in &parsed.ai_nations {
+                let key = ai.name.to_ascii_lowercase();
+                let entry = ai_nations_by_key.entry(key).or_insert_with(|| {
+                    let id = next_ai_nation_id;
+                    next_ai_nation_id += 1;
+                    new_ai_nations.push((id, ai.name.clone()));
+                    ReplayAiNation {
+                        id,
+                        name: ai.name.clone(),
+                        rating: cfg.initial_rating,
+                        last_delta: 0.0,
+                        wins: 0,
+                        losses: 0,
+                        games_played: 0,
+                        updated_at: parsed.ended_at.clone(),
+                    }
+                });
+                let before = entry.rating;
+                let (after, delta) = elo_v2::evaluate_ai_nation_outcome(
+                    before,
+                    entry.games_played,
+                    human_avg_rating,
+                    ai.won,
+                    cfg,
+                );
+                entry.rating = after;
+                entry.last_delta = delta;
+                if ai.won {
+                    entry.wins += 1;
+                } else {
+                    entry.losses += 1;
+                }
+                entry.games_played += 1;
+                entry.updated_at = parsed.ended_at.clone();
+
+                ai_nation_match_rows.push(PendingAiNationMatchRow {
+                    match_id: *match_id,
+                    ai_nation_id: entry.id,
+                    difficulty: ai.difficulty.clone(),
+                    won: if ai.won { 1 } else { 0 },
+                    rating_before: before,
+                    rating_after: after,
+                    delta,
+                });
+            }
+
+            if !any_rated {
+                unrated_matches += 1;
+                continue;
+            }
+            rated_matches += 1;
+
+            if let Some(scores) = role_scores_opt
+                && parsed.started_at >= subladder_cutoff
+                && scores.len() >= cfg.subladder_min_humans
+            {
+                role_window_matches.push((parsed.started_at.clone(), scores));
+            }
+
+            let participants_by_ext: HashMap<&str, &openfront::ParsedParticipant> = parsed
+                .participants
+                .iter()
+                .map(|p| (p.external_id.as_str(), p))
+                .collect();
+
+            for upd in &deltas {
+                if !upd.rated {
+                    continue;
+                }
+                let Some(p) = participants_by_ext.get(upd.external_id.as_str()).copied() else {
+                    continue;
+                };
+
+                let match_nation_id = p.clan_tag.as_ref().map(|tag| {
+                    if let Some(&nid) = nations_by_tag.get(tag) {
+                        nid
+                    } else {
+                        let nid = next_nation_id;
+                        next_nation_id += 1;
+                        nations_by_tag.insert(tag.clone(), nid);
+                        new_nations.push((nid, tag.clone()));
+                        nid
+                    }
+                });
+
+                let player_id = if let Some(existing) = players_by_ext.get_mut(&p.external_id) {
+                    existing.handle = p.handle.clone();
+                    if p.clan_tag.is_some() {
+                        existing.clan_tag = p.clan_tag.clone();
+                    }
+                    if match_nation_id.is_some() {
+                        existing.nation_id = match_nation_id;
+                    }
+                    existing.state.rating = upd.rating_after;
+                    existing.state.rd = upd.rd_after;
+                    existing.state.wins = upd.wins_after;
+                    existing.state.losses = upd.losses_after;
+                    existing.state.streak = upd.streak_after;
+                    existing.state.games_played = upd.games_played_after;
+                    existing.last_delta = upd.delta;
+                    existing.updated_at = parsed.ended_at.clone();
+                    existing.id
+                } else {
+                    let pid = next_player_id;
+                    next_player_id += 1;
+                    let mut st = V2PlayerRatingState::with_config(&p.external_id, cfg);
+                    st.rating = upd.rating_after;
+                    st.rd = upd.rd_after;
+                    st.wins = upd.wins_after;
+                    st.losses = upd.losses_after;
+                    st.streak = upd.streak_after;
+                    st.games_played = upd.games_played_after;
+                    new_players.push(PendingNewPlayer {
+                        id: pid,
+                        external_id: p.external_id.clone(),
+                        handle: p.handle.clone(),
+                        clan_tag: p.clan_tag.clone(),
+                        nation_id: match_nation_id,
+                        updated_at: parsed.ended_at.clone(),
+                    });
+                    players_by_ext.insert(
+                        p.external_id.clone(),
+                        ReplayV2Player {
+                            id: pid,
+                            handle: p.handle.clone(),
+                            clan_tag: p.clan_tag.clone(),
+                            nation_id: match_nation_id,
+                            state: st,
+                            last_delta: upd.delta,
+                            updated_at: parsed.ended_at.clone(),
+                        },
+                    );
+                    pid
+                };
+
+                participant_rows.push(PendingParticipantRow {
+                    match_id: *match_id,
+                    player_id,
+                    nation_id: match_nation_id,
+                    client_id: p.client_id.clone(),
+                    won: if p.won { 1 } else { 0 },
+                    placement: p.placement,
+                    final_tiles: p.final_tiles,
+                    killed_at_tick: p.killed_at_tick,
+                    rating_before: upd.rating_before,
+                    rating_after: upd.rating_after,
+                    delta: upd.delta,
+                });
+                history_rows.push(PendingHistoryRow {
+                    player_id,
+                    match_id: *match_id,
+                    rating: upd.rating_after,
+                    delta: upd.delta,
+                    recorded_at: parsed.ended_at.clone(),
+                });
+            }
+        }
+
+        for batch in new_nations.chunks(100) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO nations (id, name, tag, avg_rating, last_delta, active_players, wins, losses, updated_at) ",
+            );
+            qb.push_values(batch, |mut b, (nid, tag)| {
+                b.push_bind(*nid)
+                    .push_bind(tag)
+                    .push_bind(tag)
+                    .push_bind(cfg.initial_rating)
+                    .push_bind(0.0_f64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(&now);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        for batch in new_players.chunks(80) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO players (id, external_id, handle, clan_tag, nation_id, region, rating, rd, last_delta, wins, losses, streak, games_played, updated_at) ",
+            );
+            qb.push_values(batch, |mut b, p| {
+                b.push_bind(p.id)
+                    .push_bind(&p.external_id)
+                    .push_bind(&p.handle)
+                    .push_bind(&p.clan_tag)
+                    .push_bind(p.nation_id)
+                    .push_bind("GLOBAL")
+                    .push_bind(cfg.initial_rating)
+                    .push_bind(cfg.initial_rd)
+                    .push_bind(0.0_f64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(&p.updated_at);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        for batch in participant_rows.chunks(80) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO match_participants (match_id, player_id, nation_id, client_id, won, placement, final_tiles, killed_at_tick, rating_before, rating_after, delta) ",
+            );
+            qb.push_values(batch, |mut b, r| {
+                b.push_bind(r.match_id)
+                    .push_bind(r.player_id)
+                    .push_bind(r.nation_id)
+                    .push_bind(&r.client_id)
+                    .push_bind(r.won)
+                    .push_bind(r.placement)
+                    .push_bind(r.final_tiles)
+                    .push_bind(r.killed_at_tick)
+                    .push_bind(r.rating_before)
+                    .push_bind(r.rating_after)
+                    .push_bind(r.delta);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        for batch in history_rows.chunks(150) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO rating_history (player_id, match_id, rating, delta, recorded_at) ",
+            );
+            qb.push_values(batch, |mut b, r| {
+                b.push_bind(r.player_id)
+                    .push_bind(r.match_id)
+                    .push_bind(r.rating)
+                    .push_bind(r.delta)
+                    .push_bind(&r.recorded_at);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        for batch in new_ai_nations.chunks(150) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO ai_nations (id, name, rating, last_delta, wins, losses, games_played, updated_at) ",
+            );
+            qb.push_values(batch, |mut b, (id, name)| {
+                b.push_bind(*id)
+                    .push_bind(name)
+                    .push_bind(cfg.initial_rating)
+                    .push_bind(0.0_f64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(0_i64)
+                    .push_bind(&now);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        for batch in ai_nation_match_rows.chunks(120) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT INTO ai_nation_matches (match_id, ai_nation_id, difficulty, won, rating_before, rating_after, delta) ",
+            );
+            qb.push_values(batch, |mut b, r| {
+                b.push_bind(r.match_id)
+                    .push_bind(r.ai_nation_id)
+                    .push_bind(&r.difficulty)
+                    .push_bind(r.won)
+                    .push_bind(r.rating_before)
+                    .push_bind(r.rating_after)
+                    .push_bind(r.delta);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+    }
+
+    let mut nation_members: HashMap<i64, Vec<(f64, f64, i64, i64)>> = HashMap::new();
+    let mut nation_updated: HashMap<i64, String> = HashMap::new();
+    for rp in players_by_ext.values() {
+        sqlx::query(
+            "UPDATE players
+             SET handle = ?1, clan_tag = ?2, nation_id = ?3,
+                 rating = ?4, rd = ?5, last_delta = ?6, wins = ?7, losses = ?8,
+                 streak = ?9, games_played = ?10, updated_at = ?11
+             WHERE id = ?12",
+        )
+        .bind(&rp.handle)
+        .bind(&rp.clan_tag)
+        .bind(rp.nation_id)
+        .bind(rp.state.rating)
+        .bind(rp.state.rd)
+        .bind(rp.last_delta)
+        .bind(rp.state.wins)
+        .bind(rp.state.losses)
+        .bind(rp.state.streak)
+        .bind(rp.state.games_played)
+        .bind(&rp.updated_at)
+        .bind(rp.id)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(nid) = rp.nation_id {
+            nation_members.entry(nid).or_default().push((
+                rp.state.rating,
+                rp.last_delta,
+                rp.state.wins,
+                rp.state.losses,
+            ));
+            let entry = nation_updated
+                .entry(nid)
+                .or_insert_with(|| rp.updated_at.clone());
+            if rp.updated_at > *entry {
+                *entry = rp.updated_at.clone();
+            }
+        }
+    }
+
+    for (&nid, members) in &nation_members {
+        let agg = elo_v2::aggregate_nation(members);
+        let updated_at = nation_updated.get(&nid).map(String::as_str).unwrap_or(&now);
+        sqlx::query(
+            "UPDATE nations
+             SET avg_rating = ?1, last_delta = ?2, active_players = ?3, wins = ?4, losses = ?5, updated_at = ?6
+             WHERE id = ?7",
+        )
+        .bind(agg.avg_rating)
+        .bind(agg.last_delta)
+        .bind(agg.active_players)
+        .bind(agg.wins)
+        .bind(agg.losses)
+        .bind(updated_at)
+        .bind(nid)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    for ai in ai_nations_by_key.values() {
+        sqlx::query(
+            "UPDATE ai_nations
+             SET name = ?1, rating = ?2, last_delta = ?3, wins = ?4, losses = ?5, games_played = ?6, updated_at = ?7
+             WHERE id = ?8",
+        )
+        .bind(&ai.name)
+        .bind(ai.rating)
+        .bind(ai.last_delta)
+        .bind(ai.wins)
+        .bind(ai.losses)
+        .bind(ai.games_played)
+        .bind(&ai.updated_at)
+        .bind(ai.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let resolved_window: Vec<RoleWindowMatch> = role_window_matches
+        .into_iter()
+        .map(|(_, scores)| RoleWindowMatch {
+            players: scores
+                .into_iter()
+                .filter_map(|(ext, s_slay, s_sup, s_eco)| {
+                    players_by_ext.get(&ext).map(|rp| RoleMatchPlayer {
+                        player_id: rp.id,
+                        s_slay,
+                        s_sup,
+                        s_eco,
+                    })
+                })
+                .collect(),
+        })
+        .collect();
+    persist_role_ladders(&mut tx, &resolved_window, cfg, &now).await?;
+
+    tx.commit().await?;
+    Ok(ReplaySummary {
+        total_matches,
+        rated_matches,
+        unrated_matches,
+        players: players_by_ext.len(),
+        nations: nation_members.len(),
+        ai_nations: ai_nations_by_key.len(),
+    })
 }
 
-/// Same as [`replay_all_matches`], using an explicit [`EloConfig`] (used by the local tuner).
+/// Replay using an explicit legacy [`EloConfig`] (used by the local tuner).
 pub async fn replay_all_matches_with_config(
     pool: &SqlitePool,
     cfg: &elo::EloConfig,
@@ -542,6 +1396,7 @@ pub async fn replay_all_matches_with_config(
         unrated_matches,
         players: players_by_ext.len(),
         nations: nation_members.len(),
+        ai_nations: 0,
     })
 }
 
@@ -1270,13 +2125,14 @@ async fn apply_match_in_tx(
 ) -> Result<(), sqlx::Error> {
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut touched_nations: HashSet<i64> = HashSet::new();
-
-    let elo_version = elo::active_elo_version();
+    let cfg = elo_v2::active_config();
+    let elo_version = elo_v2::active_elo_version();
 
     // 1. Load existing player state for participants.
-    let mut existing_ids: HashMap<String, (Option<i64>, Option<i64>, PlayerRatingState)> =
+    let mut existing_ids: HashMap<String, (Option<i64>, Option<i64>, V2PlayerRatingState)> =
         HashMap::new();
-    let mut elo_inputs = Vec::with_capacity(parsed.participants.len());
+    let mut current_ratings: HashMap<String, V2PlayerRatingState> =
+        HashMap::with_capacity(parsed.participants.len());
 
     for p in &parsed.participants {
         let row = sqlx::query(
@@ -1290,7 +2146,7 @@ async fn apply_match_in_tx(
         let (player_id_opt, prev_nation_opt, state) = if let Some(r) = row {
             let pid: i64 = r.get("id");
             let prev_nation: Option<i64> = r.get("nation_id");
-            let st = PlayerRatingState {
+            let st = V2PlayerRatingState {
                 external_id: p.external_id.clone(),
                 rating: r.get("rating"),
                 rd: r.get("rd"),
@@ -1301,28 +2157,78 @@ async fn apply_match_in_tx(
             };
             (Some(pid), prev_nation, st)
         } else {
-            (None, None, PlayerRatingState::new(&p.external_id))
+            (
+                None,
+                None,
+                V2PlayerRatingState::with_config(&p.external_id, cfg),
+            )
         };
 
-        elo_inputs.push(MatchParticipantInput {
-            state: state.clone(),
-            won: p.won,
-            stats: p.active_stats.clone(),
-        });
+        current_ratings.insert(p.external_id.clone(), state.clone());
         existing_ids.insert(
             p.external_id.clone(),
             (player_id_opt, prev_nation_opt, state),
         );
     }
 
-    // 2. Run teammate-comparison pairwise Elo calculation.
-    let ctx = MatchContext {
+    // 2. Run hvn-elo-v2 calculation (full telemetry if verified features exist, else lite).
+    let meta = MatchMeta {
+        difficulty: parsed.difficulty.clone(),
         duration_secs: parsed.duration_secs,
         num_turns: parsed.num_turns,
         is_modded_rules: parsed.is_modded_rules,
+        humans_won: parsed.humans_won,
     };
-    let eval = elo::evaluate_match(ctx, &elo_inputs);
-    let rating_swing = elo::format_rating_swing(&eval);
+    let telemetry_status: String = if let Some(mid) = existing_match_id {
+        sqlx::query_scalar(
+            "SELECT COALESCE(telemetry_status, 'pending') FROM matches WHERE id = ?1",
+        )
+        .bind(mid)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or_else(|| "pending".to_string())
+    } else {
+        "pending".to_string()
+    };
+    let full_features = if telemetry_status == "verified" {
+        load_match_features(tx, &parsed.external_id).await?
+    } else {
+        Vec::new()
+    };
+
+    let (elo_mode, contributions) = if !full_features.is_empty() {
+        let breakdowns = elo_v2::compute_v2_contributions(&meta, &full_features, cfg);
+        let contribs = breakdowns
+            .into_iter()
+            .map(|b| Contribution {
+                external_id: b.external_id,
+                is_afk: b.is_afk,
+                survival_secs: b.survival_secs,
+                early_death_legit: b.early_death_legit,
+                contribution: b.contribution,
+            })
+            .collect();
+        (EloMode::Full, contribs)
+    } else {
+        let lite_players = build_lite_players(parsed);
+        let contribs = elo_v2::compute_lite_contributions(&meta, &lite_players, cfg);
+        (EloMode::Lite, contribs)
+    };
+
+    let active_humans = contributions.iter().filter(|c| !c.is_afk).count();
+    let match_day = utc_day_str(&parsed.started_at);
+    let size_bucket = elo_v2::lobby_size_bucket(active_humans);
+    let lobby_offset =
+        get_or_freeze_daily_offset(tx, &match_day, &parsed.difficulty, size_bucket, cfg).await?;
+
+    let rate_input = RateMatchInput {
+        meta,
+        mode: elo_mode,
+        contributions,
+    };
+    let deltas = elo_v2::rate_match(&rate_input, &current_ratings, lobby_offset, cfg);
+    let rating_swing = elo_v2::format_rating_swing(&deltas);
+    let any_rated = deltas.iter().any(|d| d.rated);
 
     // 3. Insert or update `matches` row (always persisted with full raw_json for replay).
     let match_id = if let Some(mid) = existing_match_id {
@@ -1330,8 +2236,8 @@ async fn apply_match_in_tx(
             "UPDATE matches
              SET map = ?1, mode = ?2, difficulty = ?3, num_players = ?4, max_players = ?5,
                  humans_won = ?6, winner_label = ?7, runner_up_label = ?8, rating_swing = ?9,
-                 elo_version = ?10
-             WHERE id = ?11",
+                 elo_version = ?10, elo_mode = ?11, lobby_offset = ?12, git_commit = COALESCE(?13, git_commit)
+             WHERE id = ?14",
         )
         .bind(&parsed.map)
         .bind(&parsed.mode)
@@ -1343,6 +2249,9 @@ async fn apply_match_in_tx(
         .bind(&parsed.runner_up_label)
         .bind(&rating_swing)
         .bind(elo_version)
+        .bind(elo_mode.as_str())
+        .bind(lobby_offset)
+        .bind(&parsed.git_commit)
         .bind(mid)
         .execute(&mut **tx)
         .await?;
@@ -1352,8 +2261,9 @@ async fn apply_match_in_tx(
             "INSERT INTO matches (
                 external_id, openfront_numeric_id, map, mode, difficulty,
                 num_players, max_players, humans_won, winner_label, runner_up_label,
-                rating_swing, started_at, ended_at, duration_secs, raw_json, elo_version, ingested_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                rating_swing, started_at, ended_at, duration_secs, raw_json, elo_version, ingested_at,
+                telemetry_status, git_commit, elo_mode, lobby_offset, schema_ver
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'pending', ?18, ?19, ?20, 2)",
         )
         .bind(&parsed.external_id)
         .bind(&parsed.openfront_numeric_id)
@@ -1372,21 +2282,111 @@ async fn apply_match_in_tx(
         .bind(&parsed.raw_json)
         .bind(elo_version)
         .bind(&now)
+        .bind(&parsed.git_commit)
+        .bind(elo_mode.as_str())
+        .bind(lobby_offset)
         .execute(&mut **tx)
         .await?;
         res.last_insert_rowid()
     };
 
-    if !eval.rated {
+    // 3b. Persist per-name AI Nation standings and match history when `info.tribes` is present.
+    if !parsed.ai_nations.is_empty() {
+        let human_avg_rating = if current_ratings.is_empty() {
+            cfg.initial_rating
+        } else {
+            current_ratings.values().map(|s| s.rating).sum::<f64>() / current_ratings.len() as f64
+        };
+        for ai in &parsed.ai_nations {
+            let existing = sqlx::query(
+                "SELECT id, rating, wins, losses, games_played
+                 FROM ai_nations WHERE name = ?1 COLLATE NOCASE LIMIT 1",
+            )
+            .bind(&ai.name)
+            .fetch_optional(&mut **tx)
+            .await?;
+
+            let (ai_nation_id, before, wins, losses, games_played) = if let Some(r) = existing {
+                (
+                    r.get::<i64, _>("id"),
+                    r.get::<f64, _>("rating"),
+                    r.get::<i64, _>("wins"),
+                    r.get::<i64, _>("losses"),
+                    r.get::<i64, _>("games_played"),
+                )
+            } else {
+                let res = sqlx::query(
+                    "INSERT INTO ai_nations (name, rating, last_delta, wins, losses, games_played, updated_at)
+                     VALUES (?1, ?2, 0.0, 0, 0, 0, ?3)",
+                )
+                .bind(&ai.name)
+                .bind(cfg.initial_rating)
+                .bind(&parsed.ended_at)
+                .execute(&mut **tx)
+                .await?;
+                (res.last_insert_rowid(), cfg.initial_rating, 0, 0, 0)
+            };
+
+            let (after, delta) = elo_v2::evaluate_ai_nation_outcome(
+                before,
+                games_played,
+                human_avg_rating,
+                ai.won,
+                cfg,
+            );
+            let next_wins = wins + i64::from(ai.won);
+            let next_losses = losses + i64::from(!ai.won);
+            let next_games = games_played + 1;
+
+            sqlx::query(
+                "UPDATE ai_nations
+                 SET rating = ?1, last_delta = ?2, wins = ?3, losses = ?4, games_played = ?5, updated_at = ?6
+                 WHERE id = ?7",
+            )
+            .bind(after)
+            .bind(delta)
+            .bind(next_wins)
+            .bind(next_losses)
+            .bind(next_games)
+            .bind(&parsed.ended_at)
+            .bind(ai_nation_id)
+            .execute(&mut **tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT OR REPLACE INTO ai_nation_matches (match_id, ai_nation_id, difficulty, won, rating_before, rating_after, delta)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .bind(match_id)
+            .bind(ai_nation_id)
+            .bind(&ai.difficulty)
+            .bind(if ai.won { 1_i64 } else { 0_i64 })
+            .bind(before)
+            .bind(after)
+            .bind(delta)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+
+    if !any_rated {
         return Ok(());
     }
 
     // 4. Upsert rated players, nations, match_participants, and rating_history.
     let mut resolved_nations: HashMap<String, i64> = HashMap::new();
-    for (p, upd) in parsed.participants.iter().zip(eval.updates.iter()) {
+    let participants_by_ext: HashMap<&str, &openfront::ParsedParticipant> = parsed
+        .participants
+        .iter()
+        .map(|p| (p.external_id.as_str(), p))
+        .collect();
+    for upd in &deltas {
         if !upd.rated {
             continue;
         }
+        let Some(p) = participants_by_ext.get(upd.external_id.as_str()).copied() else {
+            continue;
+        };
         if let Some(tag) = &p.clan_tag
             && !resolved_nations.contains_key(tag)
         {
@@ -1398,7 +2398,7 @@ async fn apply_match_in_tx(
         let (player_id_opt, prev_nation_opt, _) = existing_ids
             .get(&p.external_id)
             .cloned()
-            .unwrap_or((None, None, PlayerRatingState::new(&p.external_id)));
+            .unwrap_or((None, None, V2PlayerRatingState::new(&p.external_id)));
         if let Some(pn) = prev_nation_opt {
             touched_nations.insert(pn);
         }
@@ -1781,6 +2781,26 @@ pub async fn purge_deleted_players(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineCommitStatus {
+    pub git_commit: String,
+    pub status: String,
+    pub built_at: Option<String>,
+    pub last_used: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyLobbyOffsetRow {
+    pub match_day: String,
+    pub difficulty: String,
+    pub size_bucket: String,
+    pub offset: f64,
+    pub sample_games: i64,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct HealthStats {
     pub db_ok: bool,
     pub ingest_mode: String,
@@ -1788,7 +2808,12 @@ pub struct HealthStats {
     pub backfill_cursor: Option<String>,
     pub tracked_players: i64,
     pub tracked_nations: i64,
+    pub tracked_ai_nations: i64,
     pub tracked_matches: i64,
+    pub telemetry_coverage_pct: f64,
+    pub desync_rate_pct: f64,
+    pub engine_commits: Vec<EngineCommitStatus>,
+    pub lobby_difficulty_daily: Vec<DailyLobbyOffsetRow>,
 }
 
 pub async fn health_stats(pool: &SqlitePool) -> HealthStats {
@@ -1796,7 +2821,11 @@ pub async fn health_stats(pool: &SqlitePool) -> HealthStats {
         "SELECT
             (SELECT COUNT(*) FROM players) AS players_cnt,
             (SELECT COUNT(*) FROM nations WHERE active_players > 0) AS nations_cnt,
-            (SELECT COUNT(*) FROM matches) AS matches_cnt",
+            (SELECT COUNT(*) FROM ai_nations WHERE games_played > 0) AS ai_nations_cnt,
+            (SELECT COUNT(*) FROM matches) AS matches_cnt,
+            (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'verified') AS verified_cnt,
+            (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'desync') AS desync_cnt,
+            (SELECT COUNT(*) FROM matches WHERE telemetry_status IN ('verified', 'desync', 'failed')) AS processed_cnt",
     )
     .fetch_one(pool)
     .await;
@@ -1810,6 +2839,71 @@ pub async fn health_stats(pool: &SqlitePool) -> HealthStats {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "idle".to_string());
+
+            let matches_cnt: i64 = row.get("matches_cnt");
+            let verified_cnt: i64 = row.get("verified_cnt");
+            let desync_cnt: i64 = row.get("desync_cnt");
+            let processed_cnt: i64 = row.get("processed_cnt");
+            let telemetry_coverage_pct = if matches_cnt > 0 {
+                elo_v2::round2(verified_cnt as f64 * 100.0 / matches_cnt as f64)
+            } else {
+                0.0
+            };
+            let desync_rate_pct = if processed_cnt > 0 {
+                elo_v2::round2(desync_cnt as f64 * 100.0 / processed_cnt as f64)
+            } else {
+                0.0
+            };
+
+            let engine_commits = sqlx::query(
+                "SELECT git_commit, status, built_at, last_used
+                 FROM engine_commits
+                 ORDER BY COALESCE(last_used, built_at) DESC
+                 LIMIT 20",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| EngineCommitStatus {
+                git_commit: r.get("git_commit"),
+                status: r.get("status"),
+                built_at: r.get("built_at"),
+                last_used: r.get("last_used"),
+            })
+            .collect();
+
+            let latest_day: Option<String> =
+                sqlx::query_scalar("SELECT MAX(match_day) FROM lobby_difficulty_daily")
+                    .fetch_optional(pool)
+                    .await
+                    .ok()
+                    .flatten();
+            let lobby_difficulty_daily = if let Some(day) = latest_day {
+                sqlx::query(
+                    "SELECT match_day, difficulty, size_bucket, offset, sample_games, win_rate
+                     FROM lobby_difficulty_daily
+                     WHERE match_day = ?1
+                     ORDER BY difficulty ASC, size_bucket ASC",
+                )
+                .bind(day)
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| DailyLobbyOffsetRow {
+                    match_day: r.get("match_day"),
+                    difficulty: r.get("difficulty"),
+                    size_bucket: r.get("size_bucket"),
+                    offset: r.get("offset"),
+                    sample_games: r.get("sample_games"),
+                    win_rate: r.get("win_rate"),
+                })
+                .collect()
+            } else {
+                Vec::new()
+            };
+
             HealthStats {
                 db_ok: true,
                 ingest_mode,
@@ -1817,7 +2911,12 @@ pub async fn health_stats(pool: &SqlitePool) -> HealthStats {
                 backfill_cursor,
                 tracked_players: row.get("players_cnt"),
                 tracked_nations: row.get("nations_cnt"),
-                tracked_matches: row.get("matches_cnt"),
+                tracked_ai_nations: row.get("ai_nations_cnt"),
+                tracked_matches: matches_cnt,
+                telemetry_coverage_pct,
+                desync_rate_pct,
+                engine_commits,
+                lobby_difficulty_daily,
             }
         }
         Err(_) => HealthStats {
@@ -1827,7 +2926,12 @@ pub async fn health_stats(pool: &SqlitePool) -> HealthStats {
             backfill_cursor: None,
             tracked_players: 0,
             tracked_nations: 0,
+            tracked_ai_nations: 0,
             tracked_matches: 0,
+            telemetry_coverage_pct: 0.0,
+            desync_rate_pct: 0.0,
+            engine_commits: Vec::new(),
+            lobby_difficulty_daily: Vec::new(),
         },
     }
 }
@@ -2038,6 +3142,8 @@ pub struct PlayerMatchEntry {
     pub map: String,
     pub mode: String,
     pub difficulty: String,
+    pub elo_mode: String,
+    pub lobby_offset: f64,
     pub won: bool,
     pub placement: i64,
     pub rating_before: f64,
@@ -2045,6 +3151,16 @@ pub struct PlayerMatchEntry {
     pub delta: f64,
     pub duration_secs: i64,
     pub ended_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerRoleBadge {
+    pub role: String,
+    pub label: String,
+    pub rank: i64,
+    pub rating: f64,
+    pub games_played: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2061,6 +3177,7 @@ pub struct RatingPoint {
 pub struct PlayerDetailResponse {
     pub player: PlayerRow,
     pub elo_version: &'static str,
+    pub role_badges: Vec<PlayerRoleBadge>,
     pub recent_matches: Vec<PlayerMatchEntry>,
     pub rating_history: Vec<RatingPoint>,
 }
@@ -2129,6 +3246,8 @@ pub async fn get_player_detail(
 
     let match_rows = sqlx::query(
         "SELECT m.id AS match_id, m.external_id, m.map, m.mode, m.difficulty,
+                COALESCE(m.elo_mode, 'lite') AS elo_mode,
+                COALESCE(m.lobby_offset, 0.0) AS lobby_offset,
                 mp.won, mp.placement, mp.rating_before, mp.rating_after, mp.delta,
                 m.duration_secs, m.ended_at
          FROM match_participants mp
@@ -2149,6 +3268,8 @@ pub async fn get_player_detail(
             map: mr.get("map"),
             mode: mr.get("mode"),
             difficulty: mr.get("difficulty"),
+            elo_mode: mr.get("elo_mode"),
+            lobby_offset: mr.get("lobby_offset"),
             won: mr.get::<i64, _>("won") != 0,
             placement: mr.get("placement"),
             rating_before: mr.get("rating_before"),
@@ -2156,6 +3277,42 @@ pub async fn get_player_detail(
             delta: mr.get("delta"),
             duration_secs: mr.get("duration_secs"),
             ended_at: mr.get("ended_at"),
+        })
+        .collect();
+
+    let badge_rows = sqlx::query(
+        "WITH ranked AS (
+            SELECT role, player_id, rating, games_played,
+                   ROW_NUMBER() OVER (PARTITION BY role ORDER BY rating DESC, games_played DESC, player_id ASC) AS rank
+            FROM role_ladders
+        )
+        SELECT role, rank, rating, games_played
+        FROM ranked
+        WHERE player_id = ?1
+        ORDER BY rating DESC",
+    )
+    .bind(pid)
+    .fetch_all(pool)
+    .await?;
+
+    let role_badges = badge_rows
+        .into_iter()
+        .map(|br| {
+            let role: String = br.get("role");
+            let label = match role.as_str() {
+                "slayer" => "Slayer",
+                "feeder" => "Feeder",
+                "rail-eco" => "Rail/Eco",
+                _ => "Specialist",
+            }
+            .to_string();
+            PlayerRoleBadge {
+                role,
+                label,
+                rank: br.get("rank"),
+                rating: br.get("rating"),
+                games_played: br.get("games_played"),
+            }
         })
         .collect();
 
@@ -2182,10 +3339,132 @@ pub async fn get_player_detail(
 
     Ok(Some(PlayerDetailResponse {
         player,
-        elo_version: elo::active_elo_version(),
+        elo_version: elo_v2::active_elo_version(),
+        role_badges,
         recent_matches,
         rating_history,
     }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleLeaderboardRow {
+    pub id: i64,
+    pub external_id: String,
+    pub rank: i64,
+    pub name: String,
+    pub nation: String,
+    pub tier: &'static str,
+    pub rating: f64,
+    pub games_played: i64,
+    pub avg_role_score: f64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleLeaderboardPage {
+    pub role: String,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub elo_version: &'static str,
+    pub last_sync_at: Option<String>,
+    pub items: Vec<RoleLeaderboardRow>,
+}
+
+pub async fn list_role_leaderboard(
+    pool: &SqlitePool,
+    role: &str,
+    q: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<RoleLeaderboardPage, sqlx::Error> {
+    let search = normalized_search(q).map(|s| like_contains_pattern(&s));
+
+    let mut count_qb = QueryBuilder::<Sqlite>::new(
+        "SELECT COUNT(*) FROM role_ladders rl
+         JOIN players p ON p.id = rl.player_id
+         LEFT JOIN nations n ON n.id = p.nation_id
+         WHERE rl.role = ",
+    );
+    count_qb.push_bind(role);
+    if let Some(ref pat) = search {
+        count_qb
+            .push(" AND (p.handle LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR p.external_id LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR COALESCE(n.name, '') LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\')");
+    }
+    let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
+
+    let mut qb = QueryBuilder::<Sqlite>::new(
+        "WITH ranked AS (
+            SELECT
+                p.id, p.external_id, p.handle, n.name AS nation_name,
+                rl.rating, rl.games_played, rl.avg_role_score, rl.updated_at,
+                ROW_NUMBER() OVER (ORDER BY rl.rating DESC, rl.games_played DESC, p.id ASC) AS rank
+            FROM role_ladders rl
+            JOIN players p ON p.id = rl.player_id
+            LEFT JOIN nations n ON n.id = p.nation_id
+            WHERE rl.role = ",
+    );
+    qb.push_bind(role);
+    qb.push(
+        "
+        )
+        SELECT id, external_id, rank, handle, nation_name, rating, games_played, avg_role_score, updated_at
+        FROM ranked WHERE 1=1",
+    );
+    if let Some(ref pat) = search {
+        qb.push(" AND (handle LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR external_id LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\' OR COALESCE(nation_name, '') LIKE ")
+            .push_bind(pat)
+            .push(" ESCAPE '\\')");
+    }
+    qb.push(" ORDER BY rank ASC LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+
+    let rows = qb.build().fetch_all(pool).await?;
+    let items = rows
+        .into_iter()
+        .map(|r| {
+            let rating: f64 = r.get("rating");
+            RoleLeaderboardRow {
+                id: r.get("id"),
+                external_id: r.get("external_id"),
+                rank: r.get("rank"),
+                name: r.get("handle"),
+                nation: r
+                    .get::<Option<String>, _>("nation_name")
+                    .unwrap_or_else(|| "Independent".to_string()),
+                tier: elo::rating_tier(rating),
+                rating,
+                games_played: r.get("games_played"),
+                avg_role_score: r.get("avg_role_score"),
+                updated_at: r.get("updated_at"),
+            }
+        })
+        .collect();
+
+    let last_sync_at = get_sync_state(pool, "last_sync_at").await.ok().flatten();
+    Ok(RoleLeaderboardPage {
+        role: role.to_string(),
+        total,
+        limit,
+        offset,
+        elo_version: elo_v2::active_elo_version(),
+        last_sync_at,
+        items,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2598,16 +3877,20 @@ pub async fn get_clan_detail_with(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiNationRow {
+    pub id: i64,
     pub rank: i64,
     pub name: String,
     pub tag: String,
     pub difficulty: String,
     pub rating: f64,
+    pub delta: f64,
     pub matches: i64,
+    pub games_played: i64,
     pub wins: i64,
     pub losses: i64,
     pub win_rate: f64,
     pub avg_duration_secs: i64,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2631,27 +3914,136 @@ pub struct AiNationDetailResponse {
 
 pub async fn list_ai_nations(
     pool: &SqlitePool,
+    q: Option<&str>,
     sort: Option<&str>,
     dir: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<AiNationsPage, sqlx::Error> {
+    let named_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ai_nations WHERE games_played > 0")
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+
+    if named_count > 0 {
+        let dir_sql = match dir.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("asc") => "ASC",
+            Some("desc") => "DESC",
+            _ => match sort {
+                Some("rank") | Some("name") => "ASC",
+                _ => "DESC",
+            },
+        };
+
+        let order_sql = match sort {
+            Some("rank") => format!("rank {dir_sql}"),
+            Some("name") => format!("name COLLATE NOCASE {dir_sql}, rank ASC"),
+            Some("delta") => format!("last_delta {dir_sql}, rank ASC"),
+            Some("games") | Some("gamesPlayed") | Some("games_played") | Some("matches") => {
+                format!("games_played {dir_sql}, wins DESC, rank ASC")
+            }
+            Some("wins") => format!("wins {dir_sql}, rating DESC, rank ASC"),
+            Some("winRate") | Some("win_rate") => {
+                format!("win_rate {dir_sql}, wins DESC, rank ASC")
+            }
+            _ => format!("rating {dir_sql}, wins DESC, id ASC"),
+        };
+
+        let search = normalized_search(q).map(|s| like_contains_pattern(&s));
+
+        let mut count_qb =
+            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM ai_nations WHERE games_played > 0");
+        if let Some(ref pat) = search {
+            count_qb
+                .push(" AND LOWER(name) LIKE LOWER(")
+                .push_bind(pat)
+                .push(") ESCAPE '\\'");
+        }
+        let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
+
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "WITH ranked AS (
+                SELECT
+                    an.id, an.name, an.rating, an.last_delta, an.games_played, an.wins, an.losses, an.updated_at,
+                    CASE WHEN an.games_played > 0 THEN (CAST(an.wins AS REAL) * 100.0 / an.games_played) ELSE 0.0 END AS win_rate,
+                    COALESCE((SELECT CAST(ROUND(AVG(m.duration_secs)) AS INTEGER) FROM ai_nation_matches anm JOIN matches m ON m.id = anm.match_id WHERE anm.ai_nation_id = an.id), 0) AS avg_duration_secs,
+                    COALESCE((SELECT anm.difficulty FROM ai_nation_matches anm WHERE anm.ai_nation_id = an.id ORDER BY anm.match_id DESC LIMIT 1), 'Mixed') AS latest_difficulty,
+                    ROW_NUMBER() OVER (ORDER BY an.rating DESC, an.wins DESC, an.id ASC) AS rank
+                FROM ai_nations an
+                WHERE an.games_played > 0
+            )
+            SELECT id, rank, name, rating, last_delta, games_played, wins, losses, win_rate, avg_duration_secs, latest_difficulty, updated_at
+            FROM ranked WHERE 1=1",
+        );
+        if let Some(ref pat) = search {
+            qb.push(" AND LOWER(name) LIKE LOWER(")
+                .push_bind(pat)
+                .push(") ESCAPE '\\'");
+        }
+        qb.push(" ORDER BY ").push(order_sql);
+        qb.push(" LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+
+        let rows = qb.build().fetch_all(pool).await?;
+        let items = rows
+            .into_iter()
+            .map(|r| {
+                let name: String = r.get("name");
+                let wr: f64 = r.get("win_rate");
+                let games_played: i64 = r.get("games_played");
+                AiNationRow {
+                    id: r.get("id"),
+                    rank: r.get("rank"),
+                    tag: name.to_ascii_uppercase(),
+                    name,
+                    difficulty: r.get("latest_difficulty"),
+                    rating: r.get("rating"),
+                    delta: r.get("last_delta"),
+                    matches: games_played,
+                    games_played,
+                    wins: r.get("wins"),
+                    losses: r.get("losses"),
+                    win_rate: (wr * 10.0).round() / 10.0,
+                    avg_duration_secs: r.get("avg_duration_secs"),
+                    updated_at: r.get("updated_at"),
+                }
+            })
+            .collect();
+
+        let last_sync_at = get_sync_state(pool, "last_sync_at").await.ok().flatten();
+        return Ok(AiNationsPage {
+            total,
+            limit,
+            offset,
+            elo_version: elo_v2::active_elo_version(),
+            last_sync_at,
+            items,
+        });
+    }
+
+    // Fallback for databases whose stored matches do not contain `info.tribes`.
     let rows = sqlx::query(
         "SELECT
             difficulty,
             COUNT(*) AS matches,
             SUM(CASE WHEN humans_won = 0 THEN 1 ELSE 0 END) AS wins,
             SUM(CASE WHEN humans_won = 1 THEN 1 ELSE 0 END) AS losses,
-            CAST(ROUND(AVG(duration_secs)) AS INTEGER) AS avg_duration_secs
+            CAST(ROUND(AVG(duration_secs)) AS INTEGER) AS avg_duration_secs,
+            MAX(ended_at) AS updated_at
          FROM matches
          GROUP BY difficulty",
     )
     .fetch_all(pool)
     .await?;
 
+    let search_lower = normalized_search(q).map(|s| s.to_ascii_lowercase());
     let mut all: Vec<AiNationRow> = rows
         .into_iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(i, r)| {
             let difficulty: String = r.get("difficulty");
             let matches: i64 = r.get("matches");
             let wins: i64 = r.get("wins");
@@ -2664,21 +4056,24 @@ pub async fn list_ai_nations(
                 0.0
             };
             AiNationRow {
+                id: (i + 1) as i64,
                 rank: 0,
                 name: format!("AI Nations ({difficulty})"),
                 tag: difficulty.trim().to_ascii_uppercase(),
-                rating: elo::difficulty_benchmark(&difficulty),
+                rating: elo_v2::difficulty_benchmark(&difficulty),
+                delta: 0.0,
                 difficulty,
                 matches,
+                games_played: matches,
                 wins,
                 losses,
                 win_rate: wr,
                 avg_duration_secs,
+                updated_at: r.get::<Option<String>, _>("updated_at").unwrap_or_default(),
             }
         })
         .collect();
 
-    // Assign default rank by benchmark rating desc, then win rate desc.
     all.sort_by(|a, b| {
         b.rating
             .total_cmp(&a.rating)
@@ -2687,6 +4082,13 @@ pub async fn list_ai_nations(
     });
     for (idx, item) in all.iter_mut().enumerate() {
         item.rank = (idx + 1) as i64;
+    }
+
+    if let Some(ref needle) = search_lower {
+        all.retain(|n| {
+            n.name.to_ascii_lowercase().contains(needle)
+                || n.difficulty.to_ascii_lowercase().contains(needle)
+        });
     }
 
     let asc = match dir.map(|s| s.to_ascii_lowercase()).as_deref() {
@@ -2699,7 +4101,7 @@ pub async fn list_ai_nations(
         let ord = match sort {
             Some("rank") => a.rank.cmp(&b.rank),
             Some("name") => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            Some("matches") => a.matches.cmp(&b.matches),
+            Some("matches") | Some("games") | Some("gamesPlayed") => a.matches.cmp(&b.matches),
             Some("winRate") | Some("win_rate") => a.win_rate.total_cmp(&b.win_rate),
             Some("avgDuration") | Some("avg_duration_secs") => {
                 a.avg_duration_secs.cmp(&b.avg_duration_secs)
@@ -2720,7 +4122,7 @@ pub async fn list_ai_nations(
         total,
         limit,
         offset,
-        elo_version: elo::active_elo_version(),
+        elo_version: elo_v2::active_elo_version(),
         last_sync_at,
         items,
     })
@@ -2728,16 +4130,93 @@ pub async fn list_ai_nations(
 
 pub async fn get_ai_nation_detail(
     pool: &SqlitePool,
-    difficulty_or_tag: &str,
+    id_or_name: &str,
 ) -> Result<Option<AiNationDetailResponse>, sqlx::Error> {
-    let target = difficulty_or_tag.trim().to_ascii_uppercase();
-    let page = list_ai_nations(pool, Some("rating"), Some("desc"), 100, 0).await?;
+    let trimmed = id_or_name.trim();
+    let parsed_id = trimmed.parse::<i64>().ok();
+
+    let named_row = sqlx::query(
+        "WITH ranked AS (
+            SELECT
+                an.id, an.name, an.rating, an.last_delta, an.games_played, an.wins, an.losses, an.updated_at,
+                CASE WHEN an.games_played > 0 THEN (CAST(an.wins AS REAL) * 100.0 / an.games_played) ELSE 0.0 END AS win_rate,
+                COALESCE((SELECT CAST(ROUND(AVG(m.duration_secs)) AS INTEGER) FROM ai_nation_matches anm JOIN matches m ON m.id = anm.match_id WHERE anm.ai_nation_id = an.id), 0) AS avg_duration_secs,
+                COALESCE((SELECT anm.difficulty FROM ai_nation_matches anm WHERE anm.ai_nation_id = an.id ORDER BY anm.match_id DESC LIMIT 1), 'Mixed') AS latest_difficulty,
+                ROW_NUMBER() OVER (ORDER BY an.rating DESC, an.wins DESC, an.id ASC) AS rank
+            FROM ai_nations an
+            WHERE an.games_played > 0
+        )
+        SELECT id, rank, name, rating, last_delta, games_played, wins, losses, win_rate, avg_duration_secs, latest_difficulty, updated_at
+        FROM ranked
+        WHERE LOWER(name) = LOWER(?1) OR (?2 IS NOT NULL AND id = ?2)
+        LIMIT 1",
+    )
+    .bind(trimmed)
+    .bind(parsed_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(r) = named_row {
+        let nid: i64 = r.get("id");
+        let name: String = r.get("name");
+        let wr: f64 = r.get("win_rate");
+        let games_played: i64 = r.get("games_played");
+        let nation = AiNationRow {
+            id: nid,
+            rank: r.get("rank"),
+            tag: name.to_ascii_uppercase(),
+            name,
+            difficulty: r.get("latest_difficulty"),
+            rating: r.get("rating"),
+            delta: r.get("last_delta"),
+            matches: games_played,
+            games_played,
+            wins: r.get("wins"),
+            losses: r.get("losses"),
+            win_rate: (wr * 10.0).round() / 10.0,
+            avg_duration_secs: r.get("avg_duration_secs"),
+            updated_at: r.get("updated_at"),
+        };
+
+        let rows = sqlx::query(
+            "SELECT m.id, m.external_id, m.map, m.mode, m.difficulty,
+                    COALESCE(m.elo_mode, 'lite') AS elo_mode,
+                    COALESCE(m.lobby_offset, 0.0) AS lobby_offset,
+                    COALESCE(m.telemetry_status, 'pending') AS telemetry_status,
+                    m.num_players, m.max_players,
+                    m.humans_won, m.winner_label, m.runner_up_label, m.rating_swing,
+                    m.started_at, m.ended_at, m.duration_secs
+             FROM ai_nation_matches anm
+             JOIN matches m ON m.id = anm.match_id
+             WHERE anm.ai_nation_id = ?1
+             ORDER BY m.ended_at DESC, m.id DESC
+             LIMIT 25",
+        )
+        .bind(nid)
+        .fetch_all(pool)
+        .await?;
+
+        let recent_matches = rows.into_iter().map(match_row_from).collect();
+        return Ok(Some(AiNationDetailResponse {
+            nation,
+            elo_version: elo_v2::active_elo_version(),
+            recent_matches,
+        }));
+    }
+
+    // Fallback to difficulty-grouped AI Nations lookup (e.g. `HARD`).
+    let target = trimmed.to_ascii_uppercase();
+    let page = list_ai_nations(pool, None, Some("rating"), Some("desc"), 100, 0).await?;
     let Some(nation) = page.items.into_iter().find(|n| n.tag == target) else {
         return Ok(None);
     };
 
     let rows = sqlx::query(
-        "SELECT id, external_id, map, mode, difficulty, num_players, max_players,
+        "SELECT id, external_id, map, mode, difficulty,
+                COALESCE(elo_mode, 'lite') AS elo_mode,
+                COALESCE(lobby_offset, 0.0) AS lobby_offset,
+                COALESCE(telemetry_status, 'pending') AS telemetry_status,
+                num_players, max_players,
                 humans_won, winner_label, runner_up_label, rating_swing,
                 started_at, ended_at, duration_secs
          FROM matches
@@ -2749,29 +4228,11 @@ pub async fn get_ai_nation_detail(
     .fetch_all(pool)
     .await?;
 
-    let recent_matches = rows
-        .into_iter()
-        .map(|r| MatchRow {
-            id: r.get("id"),
-            external_id: r.get("external_id"),
-            map: r.get("map"),
-            mode: r.get("mode"),
-            difficulty: r.get("difficulty"),
-            num_players: r.get("num_players"),
-            max_players: r.get("max_players"),
-            humans_won: r.get::<i64, _>("humans_won") != 0,
-            winner: r.get("winner_label"),
-            runner_up: r.get("runner_up_label"),
-            rating_swing: r.get("rating_swing"),
-            started_at: r.get("started_at"),
-            ended_at: r.get("ended_at"),
-            duration_secs: r.get("duration_secs"),
-        })
-        .collect();
+    let recent_matches = rows.into_iter().map(match_row_from).collect();
 
     Ok(Some(AiNationDetailResponse {
         nation,
-        elo_version: elo::active_elo_version(),
+        elo_version: elo_v2::active_elo_version(),
         recent_matches,
     }))
 }
@@ -2997,7 +4458,11 @@ pub async fn get_ai_map_detail(
     };
 
     let rows = sqlx::query(
-        "SELECT id, external_id, map, mode, difficulty, num_players, max_players,
+        "SELECT id, external_id, map, mode, difficulty,
+                COALESCE(elo_mode, 'lite') AS elo_mode,
+                COALESCE(lobby_offset, 0.0) AS lobby_offset,
+                COALESCE(telemetry_status, 'pending') AS telemetry_status,
+                num_players, max_players,
                 humans_won, winner_label, runner_up_label, rating_swing,
                 started_at, ended_at, duration_secs
          FROM matches
@@ -3010,31 +4475,35 @@ pub async fn get_ai_map_detail(
     .fetch_all(pool)
     .await?;
 
-    let recent_matches = rows
-        .into_iter()
-        .map(|r| MatchRow {
-            id: r.get("id"),
-            external_id: r.get("external_id"),
-            map: r.get("map"),
-            mode: r.get("mode"),
-            difficulty: r.get("difficulty"),
-            num_players: r.get("num_players"),
-            max_players: r.get("max_players"),
-            humans_won: r.get::<i64, _>("humans_won") != 0,
-            winner: r.get("winner_label"),
-            runner_up: r.get("runner_up_label"),
-            rating_swing: r.get("rating_swing"),
-            started_at: r.get("started_at"),
-            ended_at: r.get("ended_at"),
-            duration_secs: r.get("duration_secs"),
-        })
-        .collect();
+    let recent_matches = rows.into_iter().map(match_row_from).collect();
 
     Ok(Some(AiMapDetailResponse {
         group,
-        elo_version: elo::active_elo_version(),
+        elo_version: elo_v2::active_elo_version(),
         recent_matches,
     }))
+}
+
+fn match_row_from(r: sqlx::sqlite::SqliteRow) -> MatchRow {
+    MatchRow {
+        id: r.get("id"),
+        external_id: r.get("external_id"),
+        map: r.get("map"),
+        mode: r.get("mode"),
+        difficulty: r.get("difficulty"),
+        elo_mode: r.get("elo_mode"),
+        lobby_offset: r.get("lobby_offset"),
+        telemetry_status: r.get("telemetry_status"),
+        num_players: r.get("num_players"),
+        max_players: r.get("max_players"),
+        humans_won: r.get::<i64, _>("humans_won") != 0,
+        winner: r.get("winner_label"),
+        runner_up: r.get("runner_up_label"),
+        duration_secs: r.get("duration_secs"),
+        rating_swing: r.get("rating_swing"),
+        started_at: r.get("started_at"),
+        ended_at: r.get("ended_at"),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3045,6 +4514,9 @@ pub struct MatchRow {
     pub map: String,
     pub mode: String,
     pub difficulty: String,
+    pub elo_mode: String,
+    pub lobby_offset: f64,
+    pub telemetry_status: String,
     pub num_players: i64,
     pub max_players: i64,
     pub humans_won: bool,
@@ -3140,7 +4612,11 @@ pub async fn list_matches_filtered(
     let total: i64 = count_qb.build_query_scalar().fetch_one(pool).await?;
 
     let mut qb = QueryBuilder::<Sqlite>::new(
-        "SELECT m.id, m.external_id, m.map, m.mode, m.difficulty, m.num_players, m.max_players,
+        "SELECT m.id, m.external_id, m.map, m.mode, m.difficulty,
+                COALESCE(m.elo_mode, 'lite') AS elo_mode,
+                COALESCE(m.lobby_offset, 0.0) AS lobby_offset,
+                COALESCE(m.telemetry_status, 'pending') AS telemetry_status,
+                m.num_players, m.max_players,
                 m.humans_won, m.winner_label, m.runner_up_label, m.duration_secs,
                 m.rating_swing, m.started_at, m.ended_at
          FROM matches m
@@ -3154,25 +4630,7 @@ pub async fn list_matches_filtered(
 
     let rows = qb.build().fetch_all(pool).await?;
 
-    let items = rows
-        .into_iter()
-        .map(|r| MatchRow {
-            id: r.get("id"),
-            external_id: r.get("external_id"),
-            map: r.get("map"),
-            mode: r.get("mode"),
-            difficulty: r.get("difficulty"),
-            num_players: r.get("num_players"),
-            max_players: r.get("max_players"),
-            humans_won: r.get::<i64, _>("humans_won") != 0,
-            winner: r.get("winner_label"),
-            runner_up: r.get("runner_up_label"),
-            duration_secs: r.get("duration_secs"),
-            rating_swing: r.get("rating_swing"),
-            started_at: r.get("started_at"),
-            ended_at: r.get("ended_at"),
-        })
-        .collect();
+    let items = rows.into_iter().map(match_row_from).collect();
 
     let last_sync_at = get_sync_state(pool, "last_sync_at").await.ok().flatten();
 
@@ -3245,7 +4703,11 @@ pub async fn get_match_detail(
     }
     let parsed_id = trimmed.parse::<i64>().ok();
     let row = sqlx::query(
-        "SELECT id, external_id, map, mode, difficulty, num_players, max_players,
+        "SELECT id, external_id, map, mode, difficulty,
+                COALESCE(elo_mode, 'lite') AS elo_mode,
+                COALESCE(lobby_offset, 0.0) AS lobby_offset,
+                COALESCE(telemetry_status, 'pending') AS telemetry_status,
+                num_players, max_players,
                 humans_won, winner_label, runner_up_label, duration_secs,
                 rating_swing, started_at, ended_at, raw_json, elo_version
          FROM matches
@@ -3265,22 +4727,7 @@ pub async fn get_match_detail(
     let match_id: i64 = r.get("id");
     let raw_json: String = r.get("raw_json");
     let elo_version: String = r.get("elo_version");
-    let m_row = MatchRow {
-        id: match_id,
-        external_id: r.get("external_id"),
-        map: r.get("map"),
-        mode: r.get("mode"),
-        difficulty: r.get("difficulty"),
-        num_players: r.get("num_players"),
-        max_players: r.get("max_players"),
-        humans_won: r.get::<i64, _>("humans_won") != 0,
-        winner: r.get("winner_label"),
-        runner_up: r.get("runner_up_label"),
-        duration_secs: r.get("duration_secs"),
-        rating_swing: r.get("rating_swing"),
-        started_at: r.get("started_at"),
-        ended_at: r.get("ended_at"),
-    };
+    let m_row = match_row_from(r);
 
     let p_rows = sqlx::query(
         "SELECT p.external_id, p.handle, COALESCE(n.tag, p.clan_tag) AS clan_tag,
@@ -4401,5 +5848,50 @@ mod tests {
         assert_eq!(replay.players, 5);
         assert!(get_player_detail(&pool, "delPub1").await.unwrap().is_none());
         assert!(get_clan_detail(&pool, "SOLO").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ai_nations_ranked_by_name_and_survive_replay() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let raw = r#"{
+            "gitCommit": "abc123def456",
+            "info": {
+                "gameID": "gTribe1",
+                "num_turns": 4000,
+                "config": { "gameMap": "White Sea", "difficulty": "Hard", "maxPlayers": 12 },
+                "tribes": [
+                    { "name": "ROYS" },
+                    { "name": "Pre-Sapient Horde" },
+                    { "name": "roys" }
+                ],
+                "players": [
+                    { "clientID": "c1", "username": "Alpha", "team": "Humans", "publicID": "p1", "stats": { "attacks": ["800000","200000","0"], "conquests": ["0","2","5"], "tiles": ["60000"], "finalTiles": "50000", "peakTroops": "600000", "gold": ["300000","100000","200000","0","0","0"], "units": { "city": ["4","1","0"], "wshp": ["4","4","0","1"] }, "boats": { "trans": ["0","0","0","5","0"] } } },
+                    { "clientID": "c2", "username": "Beta", "team": "Humans", "publicID": "p2", "stats": { "attacks": ["300000","100000","0"], "conquests": ["0","0","2"], "tiles": ["20000"], "finalTiles": "15000", "peakTroops": "200000", "gold": ["100000","50000","50000","0","0","0"], "units": { "city": ["2","0","0"] } } }
+                ],
+                "start": 1793491270407,
+                "end": 1793491695069,
+                "duration": 424,
+                "winner": ["team", "Nations"]
+            }
+        }"#;
+        let parsed = openfront::parse_game_detail(raw, None).unwrap();
+        assert_eq!(parsed.git_commit.as_deref(), Some("abc123def456"));
+        assert_eq!(parsed.ai_nations.len(), 2);
+        assert!(ingest_match(&pool, &parsed).await.unwrap());
+
+        let page = list_ai_nations(&pool, Some("sapient"), None, None, 25, 0)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].name, "Pre-Sapient Horde");
+        assert_eq!(page.items[0].wins, 1);
+
+        let detail = get_ai_nation_detail(&pool, "ROYS").await.unwrap().unwrap();
+        assert_eq!(detail.nation.name, "ROYS");
+        assert_eq!(detail.recent_matches.len(), 1);
+
+        let summary = replay_all_matches(&pool).await.unwrap();
+        assert_eq!(summary.ai_nations, 2);
+        assert_eq!(summary.rated_matches, 1);
     }
 }

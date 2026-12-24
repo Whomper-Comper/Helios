@@ -6,6 +6,7 @@
   const state = {
     health: null,
     players: {
+      role: 'overall',
       items: [],
       total: 0,
       offset: 0,
@@ -16,7 +17,7 @@
       q: '',
       starredOnly: false,
       lastSyncAt: null,
-      eloVersion: 'hvn-teammate-v1',
+      eloVersion: 'hvn-elo-v2',
       loading: false,
       loaded: false,
       error: null
@@ -28,8 +29,9 @@
       limit: PAGE_SIZE,
       sort: 'rating',
       dir: 'desc',
+      q: '',
       lastSyncAt: null,
-      eloVersion: 'hvn-teammate-v1',
+      eloVersion: 'hvn-elo-v2',
       loading: false,
       loaded: false,
       error: null
@@ -43,7 +45,7 @@
       dir: 'asc',
       q: '',
       lastSyncAt: null,
-      eloVersion: 'hvn-teammate-v1',
+      eloVersion: 'hvn-elo-v2',
       loading: false,
       loaded: false,
       error: null
@@ -60,7 +62,7 @@
       minClanPlayers: 11,
       clanActiveDays: 30,
       lastSyncAt: null,
-      eloVersion: 'hvn-teammate-v1',
+      eloVersion: 'hvn-elo-v2',
       loading: false,
       loaded: false,
       error: null
@@ -74,7 +76,7 @@
       difficulty: 'ALL',
       winner: 'ALL',
       lastSyncAt: null,
-      eloVersion: 'hvn-teammate-v1',
+      eloVersion: 'hvn-elo-v2',
       loading: false,
       loaded: false,
       error: null
@@ -303,7 +305,11 @@
     if (popMatches) popMatches.textContent = formatInt(h.tracked_matches);
     if (popPlayers) popPlayers.textContent = formatInt(h.tracked_players);
     if (popClans) popClans.textContent = formatInt(h.tracked_nations);
-    if (popElo) popElo.textContent = h.elo_version || 'hvn-teammate-v1';
+    const eloVer = h.elo_version || 'hvn-elo-v2';
+    if (popElo) popElo.textContent = eloVer;
+    document.querySelectorAll('[data-elo-version]').forEach(el => {
+      el.textContent = eloVer;
+    });
 
     const statMatches = document.getElementById('stat-matches');
     const statPlayers = document.getElementById('stat-players');
@@ -312,7 +318,7 @@
     if (statMatches) statMatches.textContent = formatInt(h.tracked_matches);
     if (statPlayers) statPlayers.textContent = formatInt(h.tracked_players);
     if (statNations) statNations.textContent = formatInt(h.tracked_nations);
-    if (statElo) statElo.textContent = h.elo_version || 'hvn-teammate-v1';
+    if (statElo) statElo.textContent = eloVer;
 
     const cardPlayers = document.getElementById('card-players-meta');
     const cardNations = document.getElementById('card-nations-meta');
@@ -321,14 +327,18 @@
     const footerBadge = document.getElementById('footer-sync-badge');
 
     if (cardPlayers) cardPlayers.textContent = `${formatInt(h.tracked_players)} ranked players`;
-    if (cardNations) cardNations.textContent = 'AI Nations by difficulty tier';
+    if (cardNations) {
+      cardNations.textContent = h.tracked_ai_nations > 0
+        ? `${formatInt(h.tracked_ai_nations)} ranked AI nations`
+        : 'AI Nations by difficulty tier';
+    }
     if (cardClans) cardClans.textContent = `${formatInt(h.tracked_nations)} active clans`;
     if (cardMatches) cardMatches.textContent = `${formatInt(h.tracked_matches)} indexed HvN matches`;
     if (footerBadge) {
       const customNote = footerBadge.dataset.customNote;
       footerBadge.textContent = customNote
         ? `${customNote} · Synced ${rel}`
-        : `Synced ${rel} · HvN Elo (${h.elo_version || 'hvn-teammate-v1'})`;
+        : `Synced ${rel} · HvN Elo (${eloVer})`;
     }
   }
 
@@ -402,24 +412,84 @@
     }
   }
 
-  // ── Players Table ───────────────────────────────────────────────
+  // ── Players Table & Role Sub-Ladders ────────────────────────────
+  const ROLE_LABELS = {
+    overall: 'players',
+    slayer: 'Slayers (30d)',
+    feeder: 'Feeders (30d)',
+    'rail-eco': 'Rail/Eco Architects (30d)'
+  };
+
+  const OVERALL_THEAD_HTML = `
+    <tr>
+      <th class="th-center" style="width:44px">★</th>
+      <th class="sortable th-center" data-table="players" data-key="rank" style="width:68px">Rank</th>
+      <th class="sortable th-left" data-table="players" data-key="name">Player</th>
+      <th class="sortable th-left col-divider" data-table="players" data-key="nation">Clan</th>
+      <th class="th-center col-divider" style="width:72px">Tier</th>
+      <th class="sortable th-right col-divider sorted-desc" data-table="players" data-key="rating" style="width:105px">Rating</th>
+      <th class="sortable th-right col-divider" data-table="players" data-key="delta" style="width:88px">Delta</th>
+      <th class="sortable th-right col-divider" data-table="players" data-key="wins" style="width:100px">W-L</th>
+      <th class="sortable th-right col-divider" data-table="players" data-key="winRate" style="width:95px">Win %</th>
+      <th class="th-center col-divider" style="width:80px">Streak</th>
+    </tr>
+  `;
+
+  const ROLE_THEAD_HTML = `
+    <tr>
+      <th class="th-center" style="width:44px">★</th>
+      <th class="th-center" style="width:68px">Rank</th>
+      <th class="th-left">Player</th>
+      <th class="th-left col-divider">Clan</th>
+      <th class="th-center col-divider" style="width:72px">Tier</th>
+      <th class="th-right col-divider" style="width:115px">Role Rating</th>
+      <th class="th-right col-divider" style="width:110px">Avg Score</th>
+      <th class="th-right col-divider" style="width:110px">30d Games</th>
+    </tr>
+  `;
+
+  function bindPlayerHeaderSort() {
+    document.querySelectorAll('#players-thead th.sortable').forEach(th => {
+      th.addEventListener('click', () => {
+        const key = th.dataset.key;
+        const target = state.players;
+        if (target.sort === key) {
+          target.dir = target.dir === 'asc' ? 'desc' : 'asc';
+        } else {
+          target.sort = key;
+          target.dir = key === 'rank' || key === 'name' ? 'asc' : 'desc';
+        }
+        target.offset = 0;
+        th.closest('tr').querySelectorAll('th').forEach(h => h.classList.remove('sorted-asc', 'sorted-desc'));
+        th.classList.add(target.dir === 'asc' ? 'sorted-asc' : 'sorted-desc');
+        loadPlayers();
+      });
+    });
+  }
+
   function renderPlayers() {
     const tbody = document.getElementById('players-tbody');
     const meta = document.getElementById('players-meta');
     const pState = state.players;
+    const isRoleSub = pState.role !== 'overall';
+    const colSpan = isRoleSub ? 8 : 10;
 
     if (meta && pState.loaded) {
       const syncText = pState.lastSyncAt ? `Last synced: ${formatRelativeTime(pState.lastSyncAt)}` : 'Syncing…';
-      meta.textContent = `${formatInt(pState.total)} players · ${syncText} · ${pState.eloVersion}`;
+      const label = ROLE_LABELS[pState.role] || 'players';
+      meta.textContent = `${formatInt(pState.total)} ${label} · ${syncText} · ${pState.eloVersion}`;
     }
 
     if (pState.loading && !pState.items.length) {
-      renderSkeletonRows(tbody, 10, 10);
+      renderSkeletonRows(tbody, colSpan, 10);
       return;
     }
 
     if (!pState.items.length) {
-      tbody.innerHTML = '<tr class="table-status-row"><td colspan="10">No players match your current filter.</td></tr>';
+      const emptyMsg = isRoleSub
+        ? 'No players qualify for this 30-day role sub-ladder yet (requires 5+ full-telemetry matches).'
+        : 'No players match your current filter.';
+      tbody.innerHTML = `<tr class="table-status-row"><td colspan="${colSpan}">${emptyMsg}</td></tr>`;
       renderPagination('players-pagination', pState, offset => {
         pState.offset = offset;
         loadPlayers();
@@ -434,6 +504,20 @@
       const nationBadge = p.nation && p.nation !== 'Independent'
         ? clanTagButton(p.nation)
         : '<span style="color:var(--text-dim)">Independent</span>';
+      if (isRoleSub) {
+        return `
+          <tr class="animated-row ${isFav ? 'is-favorited' : ''} ${isTracked ? 'is-tracked' : ''}" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="player" data-id="${escapeHtml(p.externalId)}">
+            <td class="td-center"><button class="fav-btn ${isFav ? 'favorited' : ''}" data-fav="${escapeHtml(favKey)}" title="Favorite">★</button></td>
+            <td class="td-center">#${p.rank.toLocaleString()}</td>
+            <td class="td-left"><strong>${escapeHtml(p.name)}</strong></td>
+            <td class="td-left col-divider">${nationBadge}</td>
+            <td class="td-center col-divider">${tierBadge(p.tier)}</td>
+            <td class="td-right col-divider">${formatRating(p.rating)}</td>
+            <td class="td-right col-divider">${Number(p.avgRoleScore || 0).toFixed(2)}</td>
+            <td class="td-right col-divider">${formatInt(p.gamesPlayed)}</td>
+          </tr>
+        `;
+      }
       return `
         <tr class="animated-row ${isFav ? 'is-favorited' : ''} ${isTracked ? 'is-tracked' : ''}" style="animation-delay:${Math.min(idx, 20) * 18}ms" data-type="player" data-id="${escapeHtml(p.externalId)}">
           <td class="td-center"><button class="fav-btn ${isFav ? 'favorited' : ''}" data-fav="${escapeHtml(favKey)}" title="Favorite">★</button></td>
@@ -467,27 +551,33 @@
     if (!pState.items.length) renderPlayers();
 
     const params = new URLSearchParams({
-      sort: pState.sort,
-      dir: pState.dir,
       limit: String(pState.limit),
       offset: String(pState.offset)
     });
-    if (pState.region && pState.region !== 'ALL') params.set('region', pState.region);
-    if (pState.q) params.set('q', pState.q);
-    if (pState.starredOnly) {
-      const ids = [...favorites]
-        .filter(k => k.startsWith('p:') || !k.startsWith('n:'))
-        .map(k => k.replace(/^p:/, ''));
-      params.set('ids', ids.join(','));
+    if (pState.role === 'overall') {
+      params.set('sort', pState.sort);
+      params.set('dir', pState.dir);
+      if (pState.region && pState.region !== 'ALL') params.set('region', pState.region);
+      if (pState.starredOnly) {
+        const ids = [...favorites]
+          .filter(k => k.startsWith('p:') || !k.startsWith('n:'))
+          .map(k => k.replace(/^p:/, ''));
+        params.set('ids', ids.join(','));
+      }
     }
+    if (pState.q) params.set('q', pState.q);
+
+    const endpoint = pState.role === 'overall'
+      ? `/api/players?${params.toString()}`
+      : `/api/leaderboard/${encodeURIComponent(pState.role)}?${params.toString()}`;
 
     try {
-      const data = await fetchJson(`/api/players?${params.toString()}`);
+      const data = await fetchJson(endpoint);
       if (reqId !== playersReqId) return;
       pState.items = data.items || [];
       pState.total = data.total || 0;
       pState.lastSyncAt = data.lastSyncAt || null;
-      pState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
+      pState.eloVersion = data.eloVersion || 'hvn-elo-v2';
       pState.loaded = true;
     } catch (err) {
       if (reqId !== playersReqId) return;
@@ -501,6 +591,28 @@
       }
     }
   }
+
+  document.querySelectorAll('[data-role-tab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const role = btn.dataset.roleTab || 'overall';
+      if (state.players.role === role) return;
+      state.players.role = role;
+      state.players.offset = 0;
+      state.players.items = [];
+      state.players.loaded = false;
+      document.querySelectorAll('[data-role-tab]').forEach(b => {
+        const active = b.dataset.roleTab === role;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      const thead = document.getElementById('players-thead');
+      if (thead) {
+        thead.innerHTML = role === 'overall' ? OVERALL_THEAD_HTML : ROLE_THEAD_HTML;
+        if (role === 'overall') bindPlayerHeaderSort();
+      }
+      loadPlayers();
+    });
+  });
 
   // ── Nations Table (AI Nations) ──────────────────────────────────
   function renderNations() {
@@ -561,6 +673,7 @@
       limit: String(nState.limit),
       offset: String(nState.offset)
     });
+    if (nState.q) params.set('q', nState.q);
 
     try {
       const data = await fetchJson(`/api/nations?${params.toString()}`);
@@ -568,7 +681,7 @@
       nState.items = data.items || [];
       nState.total = data.total || 0;
       nState.lastSyncAt = data.lastSyncAt || null;
-      nState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
+      nState.eloVersion = data.eloVersion || 'hvn-elo-v2';
       nState.loaded = true;
     } catch (err) {
       if (reqId !== nationsReqId) return;
@@ -654,7 +767,7 @@
       aState.items = data.items || [];
       aState.total = data.total || 0;
       aState.lastSyncAt = data.lastSyncAt || null;
-      aState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
+      aState.eloVersion = data.eloVersion || 'hvn-elo-v2';
       aState.loaded = true;
     } catch (err) {
       if (reqId !== aiMapsReqId) return;
@@ -759,7 +872,7 @@
       if (data.minClanPlayers) cState.minClanPlayers = data.minClanPlayers;
       if (data.clanActiveDays != null) cState.clanActiveDays = data.clanActiveDays;
       cState.lastSyncAt = data.lastSyncAt || null;
-      cState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
+      cState.eloVersion = data.eloVersion || 'hvn-elo-v2';
       cState.loaded = true;
     } catch (err) {
       if (reqId !== clansReqId) return;
@@ -846,7 +959,7 @@
       mState.items = data.items || [];
       mState.total = data.total || 0;
       mState.lastSyncAt = data.lastSyncAt || null;
-      mState.eloVersion = data.eloVersion || 'hvn-teammate-v1';
+      mState.eloVersion = data.eloVersion || 'hvn-elo-v2';
       mState.loaded = true;
     } catch (err) {
       if (reqId !== matchesReqId) return;
@@ -1126,9 +1239,13 @@
         const p = detail.player;
         const history = detail.ratingHistory || [];
         const recent = detail.recentMatches || [];
+        const badges = detail.roleBadges || [];
         document.title = `${p.name} — Player Profile — HvN Elo`;
         modalTitle.textContent = `${p.name} · ${p.nation}`;
         const clanLink = clanTagButton(p.nation);
+        const badgesHtml = badges.length
+          ? `<div class="role-badge-strip">${badges.map(b => `<span class="badge badge-tier-a">${escapeHtml(b.label)} #${b.rank} (${formatRating(b.rating)})</span>`).join('')}</div>`
+          : '';
         modalSummary.innerHTML = `
           <span>Rank: <strong>#${p.rank.toLocaleString()}</strong></span>
           ${clanLink ? `<span>Clan: ${clanLink}</span>` : ''}
@@ -1136,6 +1253,7 @@
           <span>Record: <strong>${p.wins}W-${p.losses}L (${Number(p.winRate || 0).toFixed(1)}%)</strong></span>
           <span>Streak: <strong>${streakBadge(p.streak)}</strong></span>
           <span>Delta: ${formatDelta(p.delta)}</span>
+          ${badgesHtml}
         `;
 
         const matchesHtml = recent.length
@@ -1154,16 +1272,24 @@
                   </tr>
                 </thead>
                 <tbody>
-                  ${recent.map(m => `
+                  ${recent.map(m => {
+                    const modeTag = m.eloMode === 'full'
+                      ? '<span class="badge badge-mode-full" title="Full replay telemetry">full</span>'
+                      : '<span class="badge badge-mode-lite" title="Summary lite telemetry">lite</span>';
+                    const offsetTag = m.lobbyOffset
+                      ? ` <span style="color:var(--text-dim);font-size:11px" title="Daily lobby difficulty offset">(${m.lobbyOffset >= 0 ? '+' : ''}${Number(m.lobbyOffset).toFixed(1)})</span>`
+                      : '';
+                    return `
                     <tr class="clickable-row" data-open-match="${escapeHtml(m.externalId)}">
-                      <td class="td-left"><strong>${escapeHtml(m.map)}</strong> <span class="mobile-hide" style="color:var(--text-dim)">(${escapeHtml(m.mode)})</span></td>
-                      <td class="td-center">${escapeHtml(m.difficulty)}</td>
+                      <td class="td-left"><strong>${escapeHtml(m.map)}</strong> <span class="mobile-hide" style="color:var(--text-dim)">(${escapeHtml(m.mode)})</span> ${modeTag}</td>
+                      <td class="td-center">${escapeHtml(m.difficulty)}${offsetTag}</td>
                       <td class="td-center ${m.won ? 'val-pos' : 'val-neg'}">${m.won ? 'WIN' : 'LOSS'}</td>
                       <td class="td-right mobile-hide">${formatRating(m.ratingAfter)}</td>
                       <td class="td-right">${formatDelta(m.delta)}</td>
                       <td class="td-right" title="${escapeHtml(m.endedAt)}">${formatRelativeTime(m.endedAt)}</td>
                     </tr>
-                  `).join('')}
+                  `;
+                  }).join('')}
                 </tbody>
               </table>
             </div>
@@ -1174,7 +1300,7 @@
           <div class="chart-card">
             <div class="chart-card-header">
               <strong>Rating Progression</strong>
-              <span>${history.length} match points · ${escapeHtml(detail.eloVersion || 'hvn-teammate-v1')}</span>
+              <span>${history.length} match points · ${escapeHtml(detail.eloVersion || 'hvn-elo-v2')}</span>
             </div>
             ${history.length > 0
               ? '<div class="chart-wrap"><canvas id="modal-trend-chart"></canvas></div>'
@@ -1196,9 +1322,17 @@
         document.title = `${m.map} (${shortId}) — Match — HvN Elo`;
         modalTitle.textContent = `${m.map} · ${m.difficulty} (${m.mode})`;
         const resLabel = m.humansWon ? '<span class="val-pos">✓ HUMANS WIN</span>' : '<span class="val-neg">✕ NATIONS WIN</span>';
+        const modeBadge = m.eloMode === 'full'
+          ? '<span class="badge badge-mode-full">v2-full</span>'
+          : '<span class="badge badge-mode-lite">v2-lite</span>';
+        const offsetSpan = m.lobbyOffset != null
+          ? `<span>Lobby Offset: <strong>${m.lobbyOffset >= 0 ? '+' : ''}${Number(m.lobbyOffset).toFixed(1)}</strong></span>`
+          : '';
         modalSummary.innerHTML = `
           <span>ID: <code>${escapeHtml(shortId)}</code></span>
           <span>Result: <strong>${resLabel}</strong></span>
+          <span>Mode: ${modeBadge}</span>
+          ${offsetSpan}
           <span>Duration: <strong>${formatDuration(m.durationSecs)}</strong></span>
           <span>Players: <strong>${parts.length}</strong></span>
           ${s.avgRatingBefore != null ? `<span>Avg Rating: <strong>${formatRating(s.avgRatingBefore)}</strong></span>` : ''}
@@ -1210,7 +1344,7 @@
             <div class="chart-card">
               <div class="chart-card-header">
                 <strong>Elo Gained / Lost</strong>
-                <span>${escapeHtml(detail.eloVersion || 'hvn-teammate-v1')}</span>
+                <span>${escapeHtml(detail.eloVersion || 'hvn-elo-v2')}</span>
               </div>
               <div class="chart-wrap" style="height:${Math.max(160, Math.min(340, parts.length * 26))}px">
                 <canvas id="modal-match-chart"></canvas>
@@ -1409,7 +1543,7 @@
           <div class="chart-card">
             <div class="chart-card-header">
               <strong>Top Roster Ratings</strong>
-              <span>Top ${Math.min(10, roster.length)} players · ${escapeHtml(detail.eloVersion || 'hvn-teammate-v1')}</span>
+              <span>Top ${Math.min(10, roster.length)} players · ${escapeHtml(detail.eloVersion || 'hvn-elo-v2')}</span>
             </div>
             ${roster.length > 0
               ? '<div class="chart-wrap"><canvas id="modal-trend-chart"></canvas></div>'
@@ -1773,6 +1907,7 @@
     }
   }
   wireTableSearch('clans-search-input', 'clans-search-clear', state.clans, loadClans);
+  wireTableSearch('nations-search-input', null, state.nations, loadNations);
   wireTableSearch('ai-maps-search-input', 'ai-maps-search-clear', state.aiMaps, loadAiMaps);
   wireTableSearch('matches-search-input', 'matches-search-clear', state.matches, loadMatches);
 

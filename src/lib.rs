@@ -4,6 +4,7 @@ pub mod assets;
 pub mod config;
 pub mod db;
 pub mod elo;
+pub mod elo_v2;
 pub mod ingest;
 pub mod openfront;
 pub mod tuner;

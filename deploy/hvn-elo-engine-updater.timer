@@ -1,0 +1,11 @@
+[Unit]
+Description=Run HvN Elo v2 OpenFrontIO Engine Updater every 30 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target
