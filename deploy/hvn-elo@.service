@@ -1,0 +1,37 @@
+[Unit]
+Description=HvN Elo (%i slot) — Unofficial Human vs Nation Tracker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hvn-elo
+Group=hvn-elo
+WorkingDirectory=/opt/hvn-elo
+Environment=HOST=127.0.0.1
+Environment=PUBLIC_DIR=/opt/hvn-elo/releases/%i/public
+Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
+Environment=INGEST_ENABLED=true
+Environment=INGEST_MAX_REQ_PER_10S=150
+Environment=INGEST_CONCURRENCY=8
+Environment=INGEST_LIVE_POLL_SECS=60
+Environment=RUST_LOG=hvn_elo=info,tower_http=info
+EnvironmentFile=-/etc/hvn-elo/env
+EnvironmentFile=-/opt/hvn-elo/.env
+# Slot env is loaded last so blue/green HOST and PORT always win over .env overrides.
+EnvironmentFile=/etc/hvn-elo/slot-%i.env
+StateDirectory=hvn-elo
+ExecStart=/opt/hvn-elo/releases/%i/bin/hvn-elo
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/hvn-elo
+ReadWritePaths=/var/lib/hvn-elo
+
+[Install]
+WantedBy=multi-user.target
