@@ -179,30 +179,17 @@
     }
   }
 
-  // Derive a harmonious void backdrop color from the actual stolen background pixels
-  function computeAdaptiveVoid(srcData, count) {
-    let sumR = 0, sumG = 0, sumB = 0;
+  // Measure average background luminance [0..1] to apply a subtle contrast lift on very dark themes
+  function computeAvgLuminance(srcData, count) {
+    let sum = 0;
     const step = Math.max(1, (count / 512) | 0);
     let n = 0;
     for (let i = 0; i < count; i += step) {
       const o = i * 4;
-      sumR += srcData[o];
-      sumG += srcData[o + 1];
-      sumB += srcData[o + 2];
+      sum += (0.299 * srcData[o] + 0.587 * srcData[o + 1] + 0.114 * srcData[o + 2]) / 255;
       n++;
     }
-    const avgR = sumR / n;
-    const avgG = sumG / n;
-    const avgB = sumB / n;
-    const lum = (0.299 * avgR + 0.587 * avgG + 0.114 * avgB) / 255;
-
-    // Dark themes: deeper void matching the theme hue; Light themes: softly shaded tinted void
-    const factor = lum < 0.5 ? 0.42 : 0.84;
-    return [
-      Math.max(0, Math.min(255, Math.round(avgR * factor))),
-      Math.max(0, Math.min(255, Math.round(avgG * factor))),
-      Math.max(0, Math.min(255, Math.round(avgB * factor))),
-    ];
+    return n > 0 ? sum / n : 0.2;
   }
 
   let activeCleanup = null;
@@ -259,8 +246,9 @@
       paintActualCssBackground(sCtx, cols, rows, vw, vh);
     }
     const srcData = sCtx.getImageData(0, 0, cols, rows).data;
-    const voidRgb = computeAdaptiveVoid(srcData, count);
-    const voidCss = `rgb(${voidRgb[0]},${voidRgb[1]},${voidRgb[2]})`;
+    const avgLum = computeAvgLuminance(srcData, count);
+    // Keep exact background hues; add a gentle visibility lift only on very dark themes so the star pops on black void
+    const starBoost = avgLum < 0.25 ? 1.55 : avgLum < 0.45 ? 1.25 : 1.0;
 
     // 2. Sample `count` target coordinates strictly inside the Gemini star
     const starBox = Math.min(vw, vh) * 0.6;
@@ -415,7 +403,6 @@
     canvas.className = 'geminify-bg-canvas';
     canvas.width = vw;
     canvas.height = vh;
-    canvas.style.background = voidCss;
     canvas.setAttribute('aria-hidden', 'true');
     document.body.appendChild(canvas);
 
@@ -441,6 +428,7 @@
         uniform vec2 uViewport;
         uniform float uTileStart;
         uniform float uTileEnd;
+        uniform float uStarBoost;
         varying vec3 vColor;
         float ease(float x) {
           return x < 0.5 ? 4.0 * x * x * x : 1.0 - pow(-2.0 * x + 2.0, 3.0) / 2.0;
@@ -453,9 +441,9 @@
           vec2 clip = (pos / uViewport) * 2.0 - 1.0;
           gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
           gl_PointSize = mix(uTileStart, uTileEnd, e);
-          // Stolen background pixel ignites into its Gemini color as it gets pulled into the star
-          float colorShift = smoothstep(0.18, 0.92, e);
-          vColor = mix(aSrcColor, aTgtColor, colorShift);
+          // Keep 100% of the actual stolen background pixel colors to form the Gemini logo
+          float boost = mix(1.0, uStarBoost, smoothstep(0.25, 1.0, e));
+          vColor = clamp(aSrcColor * boost, 0.0, 1.0);
         }
       `);
       gl.compileShader(vs);
@@ -514,21 +502,23 @@
         uViewport: gl.getUniformLocation(prog, 'uViewport'),
         uTileStart: gl.getUniformLocation(prog, 'uTileStart'),
         uTileEnd: gl.getUniformLocation(prog, 'uTileEnd'),
+        uStarBoost: gl.getUniformLocation(prog, 'uStarBoost'),
       };
       gl.viewport(0, 0, vw, vh);
     }
 
     function draw(t) {
       if (gl && glLoc) {
-        gl.clearColor(voidRgb[0] / 255, voidRgb[1] / 255, voidRgb[2] / 255, 1);
+        gl.clearColor(5 / 255, 6 / 255, 11 / 255, 1);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.uniform1f(glLoc.uProgress, t);
         gl.uniform2f(glLoc.uViewport, vw, vh);
         gl.uniform1f(glLoc.uTileStart, tileStart);
         gl.uniform1f(glLoc.uTileEnd, tileEnd);
+        gl.uniform1f(glLoc.uStarBoost, starBoost);
         gl.drawArrays(gl.POINTS, 0, count);
       } else if (ctx2d) {
-        ctx2d.fillStyle = voidCss;
+        ctx2d.fillStyle = '#05060b';
         ctx2d.fillRect(0, 0, vw, vh);
         const span = 0.58;
         for (let i = 0; i < count; i++) {
@@ -540,11 +530,11 @@
           const y = syArr[i] * inv + tyArr[i] * e + arcYArr[i] * arc;
           const sz = tileStart + (tileEnd - tileStart) * e;
           const half = sz * 0.5;
-          const cs = Math.max(0, Math.min(1, (e - 0.18) / 0.74));
-          const r = (srArr[i] + (trArr[i] - srArr[i]) * cs) | 0;
-          const g = (sgArr[i] + (tgArr[i] - sgArr[i]) * cs) | 0;
-          const b = (sbArr[i] + (tbArr[i] - sbArr[i]) * cs) | 0;
-          ctx2d.fillStyle = `rgb(${r},${g},${b})`;
+          const b = 1 + (starBoost - 1) * Math.max(0, Math.min(1, (e - 0.25) / 0.75));
+          const r = Math.min(255, (srArr[i] * b) | 0);
+          const g = Math.min(255, (sgArr[i] * b) | 0);
+          const bl = Math.min(255, (sbArr[i] * b) | 0);
+          ctx2d.fillStyle = `rgb(${r},${g},${bl})`;
           ctx2d.fillRect(x - half, y - half, sz, sz);
         }
       }
