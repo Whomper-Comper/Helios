@@ -1,6 +1,8 @@
-//! Humans vs. Nations teammate-comparison Elo engine (`hvn-teammate-v1`).
+//! Humans vs. Nations teammate-comparison Elo engine (legacy/tuner compatibility layer).
 //!
-//! Ports the `?turns=false` TeamStats.pro teammate-comparison methodology:
+//! Retained for `src/tuner.rs` dry-run simulations and `.env` parameter editing;
+//! live scoring and `--replay` use the role-adaptive `hvn-elo-v2` engine in `src/elo_v2.rs`.
+//!
 //! 1. Filter valid HvN matches (min duration, unmodded rules, min active human team size).
 //! 2. Normalize each per-match stat across active teammates relative to team average,
 //!    capped at `max_stat_ratio` and log-flattened via `ln(1 + ratio) / ln(2)`.
@@ -416,7 +418,7 @@ pub fn active_config() -> &'static EloConfig {
     ACTIVE_CONFIG.get_or_init(EloConfig::from_env)
 }
 
-/// Active Elo formula version string (from `ELO_VERSION` or default `hvn-teammate-v1`).
+/// Active Elo formula version string (from `ELO_VERSION` or default `hvn-elo-v2`).
 pub fn active_elo_version() -> &'static str {
     &active_config().elo_version
 }

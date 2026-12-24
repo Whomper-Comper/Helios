@@ -339,7 +339,7 @@
       announcementTone: 'info',
       announcementLink: '',
       announcementDismissible: true,
-      footerNote: 'Live API Sync · HvN Elo (hvn-teammate-v1)',
+      footerNote: 'Live API Sync · HvN Elo (hvn-elo-v2)',
     },
     testing: {
       canaryBadge: false,
@@ -835,8 +835,11 @@
 
     const footerNote = document.getElementById('footer-sync-badge');
     if (footerNote && cfg.branding.footerNote) {
-      footerNote.textContent = cfg.branding.footerNote;
-      footerNote.dataset.customNote = cfg.branding.footerNote;
+      const normalizedNote = cfg.branding.footerNote === 'Live API Sync · HvN Elo (hvn-teammate-v1)'
+        ? 'Live API Sync · HvN Elo (hvn-elo-v2)'
+        : cfg.branding.footerNote;
+      footerNote.textContent = normalizedNote;
+      footerNote.dataset.customNote = normalizedNote;
     }
 
     const canaryBadge = document.getElementById('canary-env-badge');

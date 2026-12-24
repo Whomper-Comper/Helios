@@ -1,19 +1,21 @@
 # Agentic Deployment Guide — HvN Elo
 
 ## Target Server & SSH Reference
-- **SSH Instructions:** `%USERPROFILE%\.gemini\antigravity\worktrees\bot-control-panel\oracle_subdomain_ip_lookup\ORACLE_SSH.local.md`
-- **Host / User:** `opc@203.0.113.10` (Oracle Cloud Ampere `aarch64`, Oracle Linux 9.8)
-- **Service:** `hvn-elo.service` (`systemd`, direct port `80` via `AmbientCapabilities=CAP_NET_BIND_SERVICE`)
+- **SSH Config:** Use `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_PORT`, and `DEPLOY_SSH_KEY` (stored as GitHub Actions secrets for CI or in local gitignored `.env` for `--tuner`).
+- **Host / User:** `<DEPLOY_USER>@<DEPLOY_HOST>` (Oracle Cloud Ampere `aarch64`, Oracle Linux 9)
+- **Service:** `hvn-elo.service` (`systemd`, behind Nginx HTTPS on port `8080`)
+- **Required Runtime Env (fail-fast on server boot):** `OPENFRONT_API_KEY` (`ofdata_*`) and `OPENFRONT_USER_AGENT` must be set in `/etc/hvn-elo/env` or `/opt/hvn-elo/.env`.
 - **Paths on VM:**
-  - Source directory: `/home/opc/hvn-elo`
+  - Source directory: `~/hvn-elo`
   - Installed runtime: `/opt/hvn-elo/bin/hvn-elo` and `/opt/hvn-elo/public`
-  - Healthcheck: `http://127.0.0.1/api/health` (and `http://203.0.113.10/api/health`)
+  - Optional v2 weights override: `/opt/hvn-elo/config/weights.private.toml` (gitignored; see `config/weights.example.toml`)
+  - Healthcheck: `http://127.0.0.1:8080/api/health` (and `https://helios.numb.dev/api/health`)
 
 ## Active CI/CD Pipeline
 - Push to `main` (or `workflow_dispatch`) runs `.github/workflows/deploy.yml`: pack source -> `scp`/`ssh` with the `DEPLOY_SSH_KEY` secret (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_PORT`) -> `deploy/update.sh` on the VM -> `/api/health` check. `concurrency: deploy-production` prevents overlapping deploys.
-- Runtime state the pipeline must never overwrite: `/opt/hvn-elo/.env` (config, incl. `MIN_CLAN_PLAYERS`), `/var/lib/hvn-elo/hvn-elo.db`, `/var/backups/hvn-elo/`.
+- Runtime state the pipeline must never overwrite: `/etc/hvn-elo/env`, `/opt/hvn-elo/.env` (config, incl. `MIN_CLAN_PLAYERS`, `OPENFRONT_API_KEY`, `OPENFRONT_USER_AGENT`), `/opt/hvn-elo/config/weights.private.toml`, `/var/lib/hvn-elo/hvn-elo.db`, `/var/backups/hvn-elo/`.
 - Optional repo secret `DEPLOY_KNOWN_HOSTS` (`ssh-keyscan -p <port> <host>` output) pins the VM host key; without it the workflow uses `StrictHostKeyChecking=accept-new`.
-- New `migrations/*.sql` files must use LF line endings (`.gitattributes` enforces `*.sql eol=lf`); a CRLF migration changes its checksum and sqlx refuses to start.
+- New `migrations/*.sql` files must use LF line endings (`.gitattributes` enforces `*.sql eol=lf`); a CRLF migration changes its checksum and sqlx refuses to start. Current migrations go through `0004_hvn_elo_v2.sql`.
 
 ## Backup + Replay After Schema or Elo Formula Changes
 ```bash
@@ -48,24 +50,21 @@ Because local development is on **Windows x86_64** and the Oracle VM is **Oracle
 3. Upload `target\aarch64-unknown-linux-gnu\release\hvn-elo` and `public/` via `scp`, install to `/opt/hvn-elo/bin/hvn-elo`, and `sudo systemctl restart hvn-elo.service`.
 
 ## Manual Fallback Update (Native VM Build, only if CI is unavailable)
-1. Pack and upload source (excluding `target/` and `.git/`):
-   ```powershell
-   $cfg = Get-Content (Join-Path $env:USERPROFILE 'Downloads\Antigravity\openfront\bot-control-panel\config.json') -Raw | ConvertFrom-Json
-   $s = $cfg.server
-   $tarPath = Join-Path $env:TEMP 'hvn-elo-src.tar.gz'
-   tar -czf $tarPath --exclude=target --exclude=.git .
-   scp -i $s.key -P $s.port -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=30 $tarPath "$($s.user)@$($s.host):/tmp/hvn-elo-src.tar.gz"
-   Remove-Item $tarPath -Force
-   ```
-2. Extract (preserving `/home/opc/hvn-elo/target` for fast incremental builds) and run `deploy/update.sh`:
+1. Pack and upload source (excluding `target/`, `.git/`, and `data/`):
    ```bash
-   tar -xzf /tmp/hvn-elo-src.tar.gz -C /home/opc/hvn-elo
+   tar -czf /tmp/hvn-elo-src.tar.gz --exclude=target --exclude=.git --exclude=data .
+   scp -i "$DEPLOY_SSH_KEY_PATH" -P "${DEPLOY_PORT:-22}" /tmp/hvn-elo-src.tar.gz "${DEPLOY_USER}@${DEPLOY_HOST}:/tmp/hvn-elo-src.tar.gz"
    rm -f /tmp/hvn-elo-src.tar.gz
-   sed -i 's/\r$//' /home/opc/hvn-elo/deploy/*.sh /home/opc/hvn-elo/deploy/hvn-elo.service
-   sudo bash /home/opc/hvn-elo/deploy/update.sh /home/opc/hvn-elo
+   ```
+2. Extract (preserving `~/hvn-elo/target` for fast incremental builds) and run `deploy/update.sh`:
+   ```bash
+   tar -xzf /tmp/hvn-elo-src.tar.gz -C ~/hvn-elo
+   rm -f /tmp/hvn-elo-src.tar.gz
+   sed -i 's/\r$//' ~/hvn-elo/deploy/*.sh ~/hvn-elo/deploy/hvn-elo.service
+   sudo bash ~/hvn-elo/deploy/update.sh ~/hvn-elo
    ```
 3. Verify:
    ```bash
    sudo systemctl status hvn-elo.service --no-pager
-   curl -fsS http://127.0.0.1/api/health
+   curl -fsS http://127.0.0.1:8080/api/health
    ```
