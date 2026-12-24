@@ -79,6 +79,132 @@
     return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
   }
 
+  // Resolve any CSS color (hex, rgb/rgba, oklab, CSS var) to [r, g, b]
+  function resolveCssRgb(colorStr, fallback) {
+    if (!colorStr) return fallback;
+    try {
+      const c = document.createElement('canvas');
+      c.width = 1;
+      c.height = 1;
+      const g = c.getContext('2d', { willReadFrequently: true });
+      g.fillStyle = `rgb(${fallback[0]},${fallback[1]},${fallback[2]})`;
+      g.fillRect(0, 0, 1, 1);
+      g.fillStyle = colorStr;
+      g.fillRect(0, 0, 1, 1);
+      const d = g.getImageData(0, 0, 1, 1).data;
+      return [d[0], d[1], d[2]];
+    } catch {
+      return fallback;
+    }
+  }
+
+  // Reconstruct the live CSS background (gradient / grid / solid) using active theme variables
+  function paintActualCssBackground(ctx, cols, rows, vw, vh) {
+    const rootStyle = getComputedStyle(document.documentElement);
+    const bodyStyle = getComputedStyle(document.body);
+    const bgMode = document.documentElement.dataset.bgMode || 'solid';
+
+    const bgRgb = resolveCssRgb(
+      rootStyle.getPropertyValue('--bg-color').trim() || bodyStyle.backgroundColor,
+      [11, 13, 23]
+    );
+    const cardRgb = resolveCssRgb(
+      rootStyle.getPropertyValue('--card-bg-solid').trim(),
+      bgRgb
+    );
+    const acc1Rgb = resolveCssRgb(
+      rootStyle.getPropertyValue('--accent-blue').trim(),
+      [116, 235, 213]
+    );
+    const acc2Rgb = resolveCssRgb(
+      rootStyle.getPropertyValue('--accent-purp').trim(),
+      [159, 172, 230]
+    );
+
+    const toRgb = (c, a = 1) =>
+      a < 1 ? `rgba(${c[0]},${c[1]},${c[2]},${a})` : `rgb(${c[0]},${c[1]},${c[2]})`;
+
+    if (bgMode === 'gradient') {
+      const angleDeg = parseFloat(rootStyle.getPropertyValue('--bg-gradient-angle')) || 135;
+      const rad = ((angleDeg - 90) * Math.PI) / 180;
+      const cx = cols * 0.5;
+      const cy = rows * 0.5;
+      const len = Math.hypot(cols, rows) * 0.5;
+      const dx = Math.cos(rad) * len;
+      const dy = Math.sin(rad) * len;
+      const mixRgb = [
+        Math.round(cardRgb[0] * 0.65 + bgRgb[0] * 0.35),
+        Math.round(cardRgb[1] * 0.65 + bgRgb[1] * 0.35),
+        Math.round(cardRgb[2] * 0.65 + bgRgb[2] * 0.35),
+      ];
+      const lin = ctx.createLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy);
+      lin.addColorStop(0, toRgb(bgRgb));
+      lin.addColorStop(1, toRgb(mixRgb));
+      ctx.fillStyle = lin;
+      ctx.fillRect(0, 0, cols, rows);
+
+      const maxDim = Math.max(cols, rows);
+      const r1 = ctx.createRadialGradient(cols * 0.18, rows * 0.12, 0, cols * 0.18, rows * 0.12, maxDim * 0.46);
+      r1.addColorStop(0, toRgb(acc1Rgb, 0.22));
+      r1.addColorStop(1, toRgb(acc1Rgb, 0));
+      ctx.fillStyle = r1;
+      ctx.fillRect(0, 0, cols, rows);
+
+      const r2 = ctx.createRadialGradient(cols * 0.82, rows * 0.88, 0, cols * 0.82, rows * 0.88, maxDim * 0.48);
+      r2.addColorStop(0, toRgb(acc2Rgb, 0.2));
+      r2.addColorStop(1, toRgb(acc2Rgb, 0));
+      ctx.fillStyle = r2;
+      ctx.fillRect(0, 0, cols, rows);
+      return;
+    }
+
+    ctx.fillStyle = toRgb(bgRgb);
+    ctx.fillRect(0, 0, cols, rows);
+
+    if (bgMode === 'grid') {
+      const stepX = Math.max(2, (32 / vw) * cols);
+      const stepY = Math.max(2, (32 / vh) * rows);
+      ctx.strokeStyle = toRgb(acc1Rgb, 0.14);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = 0; x < cols; x += stepX) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, rows);
+      }
+      for (let y = 0; y < rows; y += stepY) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(cols, y);
+      }
+      ctx.stroke();
+    }
+  }
+
+  // Derive a harmonious void backdrop color from the actual stolen background pixels
+  function computeAdaptiveVoid(srcData, count) {
+    let sumR = 0, sumG = 0, sumB = 0;
+    const step = Math.max(1, (count / 512) | 0);
+    let n = 0;
+    for (let i = 0; i < count; i += step) {
+      const o = i * 4;
+      sumR += srcData[o];
+      sumG += srcData[o + 1];
+      sumB += srcData[o + 2];
+      n++;
+    }
+    const avgR = sumR / n;
+    const avgG = sumG / n;
+    const avgB = sumB / n;
+    const lum = (0.299 * avgR + 0.587 * avgG + 0.114 * avgB) / 255;
+
+    // Dark themes: deeper void matching the theme hue; Light themes: softly shaded tinted void
+    const factor = lum < 0.5 ? 0.42 : 0.84;
+    return [
+      Math.max(0, Math.min(255, Math.round(avgR * factor))),
+      Math.max(0, Math.min(255, Math.round(avgG * factor))),
+      Math.max(0, Math.min(255, Math.round(avgB * factor))),
+    ];
+  }
+
   let activeCleanup = null;
 
   async function runGeminifyBackground(customOpts) {
@@ -129,15 +255,12 @@
     }
 
     if (!stoleAmbient) {
-      // Fallback matching Helios midnight theme when solid bg mode is active
-      const grad = sCtx.createRadialGradient(cols * 0.5, rows * 0.5, 2, cols * 0.5, rows * 0.5, Math.max(cols, rows) * 0.7);
-      grad.addColorStop(0, '#1c243d');
-      grad.addColorStop(0.55, '#121629');
-      grad.addColorStop(1, '#0b0d17');
-      sCtx.fillStyle = grad;
-      sCtx.fillRect(0, 0, cols, rows);
+      // Sample the actual live CSS theme background (gradient, grid, or solid — dark or light)
+      paintActualCssBackground(sCtx, cols, rows, vw, vh);
     }
     const srcData = sCtx.getImageData(0, 0, cols, rows).data;
+    const voidRgb = computeAdaptiveVoid(srcData, count);
+    const voidCss = `rgb(${voidRgb[0]},${voidRgb[1]},${voidRgb[2]})`;
 
     // 2. Sample `count` target coordinates strictly inside the Gemini star
     const starBox = Math.min(vw, vh) * 0.6;
@@ -292,6 +415,7 @@
     canvas.className = 'geminify-bg-canvas';
     canvas.width = vw;
     canvas.height = vh;
+    canvas.style.background = voidCss;
     canvas.setAttribute('aria-hidden', 'true');
     document.body.appendChild(canvas);
 
@@ -396,7 +520,7 @@
 
     function draw(t) {
       if (gl && glLoc) {
-        gl.clearColor(5 / 255, 6 / 255, 11 / 255, 1);
+        gl.clearColor(voidRgb[0] / 255, voidRgb[1] / 255, voidRgb[2] / 255, 1);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.uniform1f(glLoc.uProgress, t);
         gl.uniform2f(glLoc.uViewport, vw, vh);
@@ -404,7 +528,7 @@
         gl.uniform1f(glLoc.uTileEnd, tileEnd);
         gl.drawArrays(gl.POINTS, 0, count);
       } else if (ctx2d) {
-        ctx2d.fillStyle = '#05060b';
+        ctx2d.fillStyle = voidCss;
         ctx2d.fillRect(0, 0, vw, vh);
         const span = 0.58;
         for (let i = 0; i < count; i++) {
