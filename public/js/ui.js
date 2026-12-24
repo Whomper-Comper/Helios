@@ -1647,6 +1647,7 @@
     '/ai-maps': { panel: 'ai-maps', title: 'AI Nations by Map — HvN Elo' },
     '/clans': { panel: 'clans', title: 'Clan Standings — HvN Elo' },
     '/matches': { panel: 'matches', title: 'Recent Matches — HvN Elo' },
+    '/replay': { panel: 'replay', title: 'Replay Engine Progress — HvN Elo' },
     '/legal': { panel: 'legal', title: 'Legal & Disclaimer — HvN Elo' },
     '/cookies': { panel: 'cookies', title: 'Cookies & Storage — HvN Elo' },
     '/admin': { panel: 'admin', title: 'Admin & Theme Studio — HvN Elo' }
@@ -1742,8 +1743,11 @@
       if (route.panel === 'clans' && !state.clans.loaded) loadClans();
       if (route.panel === 'ai-maps' && !state.aiMaps.loaded) loadAiMaps();
       if (route.panel === 'matches' && !state.matches.loaded) loadMatches();
+      if (route.panel === 'replay') loadReplayStatus();
+      syncReplayAutoRefresh(route.panel === 'replay');
       window.dispatchEvent(new CustomEvent('hvn:route', { detail: { path: normalized, panel: route.panel } }));
     } else {
+      syncReplayAutoRefresh(false);
       activatePanel('not-found');
       const pathEl = document.getElementById('not-found-path');
       if (pathEl) pathEl.textContent = normalized;
@@ -2041,6 +2045,7 @@
       else if (target === 'clans') loadClans();
       else if (target === 'aiMaps') loadAiMaps();
       else if (target === 'matches') loadMatches();
+      else if (target === 'replay') loadReplayStatus();
       else {
         loadPlayers();
         loadNations();
@@ -2049,6 +2054,145 @@
       }
     });
   });
+
+  // ── Replay Engine Progress (/replay) ────────────────────────────
+  let replayReqId = 0;
+  let replayTimer = null;
+  let replayPrevSample = null;
+
+  function syncReplayAutoRefresh(isOnReplay) {
+    if (replayTimer) {
+      clearInterval(replayTimer);
+      replayTimer = null;
+    }
+    const toggle = document.getElementById('replay-auto-refresh');
+    if (isOnReplay && toggle && toggle.checked) {
+      replayTimer = setInterval(() => {
+        if (document.getElementById('panel-replay')?.classList.contains('active')) {
+          loadReplayStatus();
+        }
+      }, 15000);
+    }
+  }
+
+  document.getElementById('replay-auto-refresh')?.addEventListener('change', () => {
+    syncReplayAutoRefresh(document.getElementById('panel-replay')?.classList.contains('active'));
+  });
+
+  function renderReplayStatus(data) {
+    const total = Number(data.totalMatches || 0);
+    const verified = Number(data.verified || 0);
+    const pending = Number(data.pending || 0);
+    const desync = Number(data.desync || 0);
+    const unsupported = Number(data.unsupported || 0);
+    const failed = Number(data.failed || 0);
+    const pct = total > 0 ? Number(data.telemetryCoveragePct || 0) : 0;
+
+    const setText = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val;
+    };
+    const fmtNum = n => Number(n || 0).toLocaleString();
+    setText('rp-verified', fmtNum(verified));
+    setText('rp-pending', fmtNum(pending));
+    setText('rp-coverage', `${pct.toFixed(2)}%`);
+    setText('rp-desync', `${Number(data.desyncRatePct || 0).toFixed(2)}%`);
+    setText('rp-unsupported', fmtNum(unsupported));
+    setText('rp-failed', fmtNum(failed));
+    setText('rp-features', fmtNum(Number(data.playerFeaturesRows || 0)));
+    setText('rp-modes', `${fmtNum(Number(data.fullModeMatches || 0))} / ${fmtNum(Number(data.liteModeMatches || 0))}`);
+    setText('replay-meta', `${fmtNum(verified)} of ${fmtNum(total)} matches verified · Updated ${formatRelativeTime(data.serverTime)}`);
+
+    const bar = document.getElementById('replay-progressbar');
+    if (bar) bar.setAttribute('aria-valuenow', String(Math.round(pct)));
+    const w = n => (total > 0 ? `${Math.min(100, (n * 100) / total).toFixed(2)}%` : '0%');
+    const setW = (id, n) => {
+      const el = document.getElementById(id);
+      if (el) el.style.width = w(n);
+    };
+    setW('rp-bar-verified', verified);
+    setW('rp-bar-desync', desync);
+    setW('rp-bar-failed', failed);
+    setW('rp-bar-unsupported', unsupported);
+
+    const rateNote = document.getElementById('rp-rate-note');
+    if (rateNote) {
+      const nowMs = Date.parse(data.serverTime || '') || Date.now();
+      let extra = '';
+      if (replayPrevSample && nowMs > replayPrevSample.ms) {
+        const dv = verified - replayPrevSample.verified;
+        const dm = (nowMs - replayPrevSample.ms) / 60000;
+        if (dv > 0 && dm > 0.05) {
+          const perMin = dv / dm;
+          const etaMins = pending > 0 ? Math.round(pending / perMin) : 0;
+          extra = ` · Live rate: ${perMin.toFixed(1)} matches/min${etaMins > 0 ? ` · Est. remaining: ~${etaMins}m` : ''}`;
+        }
+      }
+      replayPrevSample = { ms: nowMs, verified };
+      rateNote.textContent = `Green = Verified · Gold = Desync · Red = Failed · Lavender = Unsupported${extra}`;
+    }
+
+    const commits = Array.isArray(data.commits) ? data.commits : [];
+    setText('rp-commits-meta', `${commits.length} tracked commit${commits.length === 1 ? '' : 's'}`);
+    const cBody = document.getElementById('replay-commits-tbody');
+    if (cBody) {
+      if (!commits.length) {
+        cBody.innerHTML = '<tr><td colspan="6" class="td-center" style="color:var(--text-muted)">No engine commits recorded yet.</td></tr>';
+      } else {
+        cBody.innerHTML = commits.map(c => {
+          const shortHash = String(c.gitCommit || '').slice(0, 12);
+          const safeStatus = String(c.status || 'PENDING').replace(/[^A-Za-z0-9_]/g, '');
+          return `<tr>
+            <td class="td-left"><code>${escapeHtml(shortHash)}</code></td>
+            <td class="td-center col-divider"><span class="badge badge-status-${escapeHtml(safeStatus)}">${escapeHtml(c.status || 'PENDING')}</span></td>
+            <td class="td-right col-divider">${fmtNum(c.totalMatches)}</td>
+            <td class="td-right col-divider">${fmtNum(c.verifiedMatches)}</td>
+            <td class="td-right col-divider">${fmtNum(c.pendingMatches)}</td>
+            <td class="td-right col-divider">${c.builtAt ? escapeHtml(formatRelativeTime(c.builtAt)) : '—'}</td>
+          </tr>`;
+        }).join('');
+      }
+    }
+
+    const recent = Array.isArray(data.recentProcessed) ? data.recentProcessed : [];
+    const rBody = document.getElementById('replay-recent-tbody');
+    if (rBody) {
+      if (!recent.length) {
+        rBody.innerHTML = '<tr><td colspan="7" class="td-center" style="color:var(--text-muted)">No matches processed yet — worker is currently working through the queue.</td></tr>';
+      } else {
+        rBody.innerHTML = recent.map(m => {
+          const shortHash = m.gitCommit ? String(m.gitCommit).slice(0, 10) : '—';
+          const safeStatus = String(m.telemetryStatus || 'pending').replace(/[^A-Za-z0-9_]/g, '');
+          const modeCls = m.eloMode === 'full' ? 'badge-mode-full' : 'badge-mode-lite';
+          return `<tr data-type="match" data-id="${escapeHtml(m.externalId)}" style="cursor:pointer">
+            <td class="td-left"><code>${escapeHtml(m.externalId)}</code></td>
+            <td class="td-left col-divider">${escapeHtml(m.map)}</td>
+            <td class="td-center col-divider">${escapeHtml(m.difficulty)}</td>
+            <td class="td-center col-divider"><span class="badge badge-status-${escapeHtml(safeStatus)}">${escapeHtml(m.telemetryStatus)}</span></td>
+            <td class="td-center col-divider"><span class="badge ${modeCls}">${escapeHtml(m.eloMode)}</span></td>
+            <td class="td-left col-divider"><code>${escapeHtml(shortHash)}</code></td>
+            <td class="td-right col-divider">${escapeHtml(formatRelativeTime(m.endedAt))}</td>
+          </tr>`;
+        }).join('');
+      }
+    }
+  }
+
+  async function loadReplayStatus() {
+    const reqId = ++replayReqId;
+    setStatusError('replay-status', null);
+    setRefreshSpinning('replay', true);
+    try {
+      const data = await fetchJson('/api/replay/status');
+      if (reqId !== replayReqId) return;
+      renderReplayStatus(data);
+    } catch (err) {
+      if (reqId !== replayReqId) return;
+      setStatusError('replay-status', `Could not load replay engine status: ${err.message}`, loadReplayStatus);
+    } finally {
+      if (reqId === replayReqId) setRefreshSpinning('replay', false);
+    }
+  }
 
   // ── Command Palette Overlay (/ or Ctrl+K) + Live Jump Search ────
   const overlay = document.getElementById('search-overlay');

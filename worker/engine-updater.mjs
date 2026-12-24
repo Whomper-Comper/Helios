@@ -197,15 +197,10 @@ export async function ensureCommitWorktree(gitCommit) {
     }
     linkMapsCache(worktreePath);
 
-    // Install & build only headless workspaces required by sim-worker.ts
+    // Install only headless workspaces required by sim-worker.ts (@openfront/engine exports raw .ts).
     execFileSync(
       'npm',
       ['ci', '--workspace=@openfront/engine', '--workspace=@openfront/engine-api', '--workspace=@openfront/shared', '--include-workspace-root=false'],
-      { cwd: worktreePath, stdio: 'inherit' }
-    );
-    execFileSync(
-      'npm',
-      ['run', 'build', '--workspace=@openfront/shared', '--workspace=@openfront/engine-api', '--workspace=@openfront/engine', '--if-present'],
       { cwd: worktreePath, stdio: 'inherit' }
     );
 

@@ -40,6 +40,15 @@ if [[ -d "$APP_DIR/public" ]]; then
   mv "$APP_DIR/public" "$APP_DIR/public.prev"
 fi
 mv "$APP_DIR/public.new" "$APP_DIR/public"
+if [[ -d worker ]]; then
+  rm -rf "$APP_DIR/worker.new"
+  cp -r worker "$APP_DIR/worker.new"
+  rm -rf "$APP_DIR/worker.prev"
+  if [[ -d "$APP_DIR/worker" ]]; then
+    mv "$APP_DIR/worker" "$APP_DIR/worker.prev"
+  fi
+  mv "$APP_DIR/worker.new" "$APP_DIR/worker"
+fi
 if [[ -f .env ]]; then
   install -m 0640 .env "$APP_DIR/.env"
 fi
@@ -97,10 +106,20 @@ if [[ -f deploy/hvn-elo-backup.service && -f deploy/hvn-elo-backup.timer ]]; the
   install -m 0644 deploy/hvn-elo-backup.service /etc/systemd/system/hvn-elo-backup.service
   install -m 0644 deploy/hvn-elo-backup.timer /etc/systemd/system/hvn-elo-backup.timer
 fi
+for unit in hvn-elo-worker.service hvn-elo-engine-updater.service hvn-elo-engine-updater.timer hvn-elo-compactor.service hvn-elo-compactor.timer; do
+  if [[ -f "deploy/$unit" ]]; then
+    install -m 0644 "deploy/$unit" "/etc/systemd/system/$unit"
+  fi
+done
 systemctl daemon-reload
 if [[ -f /etc/systemd/system/hvn-elo-backup.timer ]]; then
   systemctl enable --now hvn-elo-backup.timer
 fi
+for unit in hvn-elo-engine-updater.timer hvn-elo-compactor.timer; do
+  if [[ -f "/etc/systemd/system/$unit" ]]; then
+    systemctl enable --now "$unit"
+  fi
+done
 
 NGINX_SITE="/etc/nginx/conf.d/hvn-elo.conf"
 if [[ -f deploy/nginx-hvn-elo.conf && -f "$NGINX_SITE" ]]; then
@@ -128,7 +147,10 @@ for _ in $(seq 1 30); do
   if [[ "$HEALTH_JSON" == *'"status":"ok"'* && "$HEALTH_JSON" == *'"db_ok":true'* ]]; then
     echo "==> Healthcheck passed! ($HEALTH_URL)"
     rm -f "$BACKUP_PATH" "$UNIT_BACKUP"
-    rm -rf "$APP_DIR/public.prev"
+    rm -rf "$APP_DIR/public.prev" "$APP_DIR/worker.prev"
+    if systemctl is-enabled hvn-elo-worker.service >/dev/null 2>&1; then
+      systemctl restart hvn-elo-worker.service || true
+    fi
     exit 0
   fi
 done
@@ -144,6 +166,10 @@ fi
 if [[ -d "$APP_DIR/public.prev" ]]; then
   rm -rf "$APP_DIR/public"
   mv "$APP_DIR/public.prev" "$APP_DIR/public"
+fi
+if [[ -d "$APP_DIR/worker.prev" ]]; then
+  rm -rf "$APP_DIR/worker"
+  mv "$APP_DIR/worker.prev" "$APP_DIR/worker"
 fi
 if [[ -f "$UNIT_BACKUP" ]]; then
   mv -f "$UNIT_BACKUP" "$UNIT_PATH"

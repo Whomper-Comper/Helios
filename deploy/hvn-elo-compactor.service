@@ -8,11 +8,14 @@ Type=oneshot
 User=hvn-elo
 Group=hvn-elo
 WorkingDirectory=/opt/hvn-elo/worker
+Environment=PATH=/opt/node24/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=/var/lib/hvn-elo
+Environment=NPM_CONFIG_CACHE=/var/lib/hvn-elo/.npm
 EnvironmentFile=-/etc/hvn-elo/env
 EnvironmentFile=-/opt/hvn-elo/.env
 Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
 Environment=HVN_DATA_DIR=/var/lib/hvn-elo
 Nice=15
-ExecStart=/usr/bin/node /opt/hvn-elo/worker/storage-compactor.mjs
+ExecStart=/opt/node24/bin/node /opt/hvn-elo/worker/storage-compactor.mjs
 NoNewPrivileges=true
 PrivateTmp=true

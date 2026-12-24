@@ -2816,6 +2816,164 @@ pub struct HealthStats {
     pub lobby_difficulty_daily: Vec<DailyLobbyOffsetRow>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayEngineCommitRow {
+    pub git_commit: String,
+    pub status: String,
+    pub built_at: Option<String>,
+    pub last_used: Option<String>,
+    pub total_matches: i64,
+    pub verified_matches: i64,
+    pub pending_matches: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayRecentMatchRow {
+    pub external_id: String,
+    pub map: String,
+    pub difficulty: String,
+    pub git_commit: Option<String>,
+    pub telemetry_status: String,
+    pub elo_mode: String,
+    pub spawn_phase_end: Option<i64>,
+    pub garbage_time_tick: Option<i64>,
+    pub ended_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayEngineStatus {
+    pub server_time: String,
+    pub total_matches: i64,
+    pub pending: i64,
+    pub verified: i64,
+    pub desync: i64,
+    pub unsupported: i64,
+    pub failed: i64,
+    pub full_mode_matches: i64,
+    pub lite_mode_matches: i64,
+    pub player_features_rows: i64,
+    pub telemetry_coverage_pct: f64,
+    pub desync_rate_pct: f64,
+    pub commits: Vec<ReplayEngineCommitRow>,
+    pub recent_processed: Vec<ReplayRecentMatchRow>,
+}
+
+pub async fn get_replay_engine_status(
+    pool: &SqlitePool,
+) -> Result<ReplayEngineStatus, sqlx::Error> {
+    let counts = sqlx::query(
+        "SELECT
+            (SELECT COUNT(*) FROM matches) AS total_matches,
+            (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'pending') AS pending_cnt,
+            (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'verified') AS verified_cnt,
+            (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'desync') AS desync_cnt,
+            (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'unsupported') AS unsupported_cnt,
+            (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'failed') AS failed_cnt,
+            (SELECT COUNT(*) FROM matches WHERE elo_mode = 'full') AS full_cnt,
+            (SELECT COUNT(*) FROM matches WHERE elo_mode != 'full') AS lite_cnt,
+            (SELECT COUNT(*) FROM player_features) AS features_cnt",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    let total_matches: i64 = counts.get("total_matches");
+    let pending: i64 = counts.get("pending_cnt");
+    let verified: i64 = counts.get("verified_cnt");
+    let desync: i64 = counts.get("desync_cnt");
+    let unsupported: i64 = counts.get("unsupported_cnt");
+    let failed: i64 = counts.get("failed_cnt");
+    let processed = verified + desync + failed;
+
+    let telemetry_coverage_pct = if total_matches > 0 {
+        elo_v2::round2(verified as f64 * 100.0 / total_matches as f64)
+    } else {
+        0.0
+    };
+    let desync_rate_pct = if processed > 0 {
+        elo_v2::round2(desync as f64 * 100.0 / processed as f64)
+    } else {
+        0.0
+    };
+
+    let commit_rows = sqlx::query(
+        "SELECT
+            m.git_commit AS git_commit,
+            COALESCE(ec.status, 'PENDING') AS status,
+            ec.built_at AS built_at,
+            ec.last_used AS last_used,
+            COUNT(*) AS total_matches,
+            SUM(CASE WHEN m.telemetry_status = 'verified' THEN 1 ELSE 0 END) AS verified_matches,
+            SUM(CASE WHEN m.telemetry_status = 'pending' THEN 1 ELSE 0 END) AS pending_matches
+         FROM matches m
+         LEFT JOIN engine_commits ec ON ec.git_commit = m.git_commit
+         WHERE m.git_commit IS NOT NULL AND m.git_commit != ''
+         GROUP BY m.git_commit
+         ORDER BY total_matches DESC
+         LIMIT 25",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let commits = commit_rows
+        .into_iter()
+        .map(|r| ReplayEngineCommitRow {
+            git_commit: r.get("git_commit"),
+            status: r.get("status"),
+            built_at: r.get("built_at"),
+            last_used: r.get("last_used"),
+            total_matches: r.get("total_matches"),
+            verified_matches: r.get("verified_matches"),
+            pending_matches: r.get("pending_matches"),
+        })
+        .collect();
+
+    let recent_rows = sqlx::query(
+        "SELECT external_id, map, difficulty, git_commit, telemetry_status, elo_mode,
+                spawn_phase_end, garbage_time_tick, ended_at
+         FROM matches
+         WHERE telemetry_status != 'pending'
+         ORDER BY ended_at DESC, id DESC
+         LIMIT 25",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let recent_processed = recent_rows
+        .into_iter()
+        .map(|r| ReplayRecentMatchRow {
+            external_id: r.get("external_id"),
+            map: r.get("map"),
+            difficulty: r.get("difficulty"),
+            git_commit: r.get("git_commit"),
+            telemetry_status: r.get("telemetry_status"),
+            elo_mode: r.get("elo_mode"),
+            spawn_phase_end: r.get("spawn_phase_end"),
+            garbage_time_tick: r.get("garbage_time_tick"),
+            ended_at: r.get("ended_at"),
+        })
+        .collect();
+
+    Ok(ReplayEngineStatus {
+        server_time: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        total_matches,
+        pending,
+        verified,
+        desync,
+        unsupported,
+        failed,
+        full_mode_matches: counts.get("full_cnt"),
+        lite_mode_matches: counts.get("lite_cnt"),
+        player_features_rows: counts.get("features_cnt"),
+        telemetry_coverage_pct,
+        desync_rate_pct,
+        commits,
+        recent_processed,
+    })
+}
+
 pub async fn health_stats(pool: &SqlitePool) -> HealthStats {
     let counts = sqlx::query(
         "SELECT

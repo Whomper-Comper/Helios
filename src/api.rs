@@ -132,6 +132,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ai-maps/{id}", get(ai_map_detail))
         .route("/api/matches", get(matches_list))
         .route("/api/matches/{id}", get(match_detail))
+        .route("/api/replay/status", get(replay_status))
         .route("/api/admin/session", get(admin_session))
         .route("/api/admin/login", post(admin_login))
         .route("/api/admin/logout", post(admin_logout))
@@ -480,6 +481,21 @@ async fn ai_map_detail(
         .ok_or_else(|| ApiError::NotFound(format!("AI map group '{id}' not found")))?;
     let val = serde_json::to_value(detail)?;
     state.cache.insert(cache_key, val.clone()).await;
+    Ok(Json(val))
+}
+
+async fn replay_status(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let cache_key = "replay_status_v1";
+    if let Some(hit) = state
+        .cache
+        .get_with_ttl(cache_key, Duration::from_secs(5))
+        .await
+    {
+        return Ok(Json(hit));
+    }
+    let data = db::get_replay_engine_status(&state.pool).await?;
+    let val = serde_json::to_value(data)?;
+    state.cache.insert(cache_key.to_string(), val.clone()).await;
     Ok(Json(val))
 }
 

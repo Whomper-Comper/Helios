@@ -8,6 +8,9 @@ Type=simple
 User=hvn-elo
 Group=hvn-elo
 WorkingDirectory=/opt/hvn-elo/worker
+Environment=PATH=/opt/node24/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=/var/lib/hvn-elo
+Environment=NPM_CONFIG_CACHE=/var/lib/hvn-elo/.npm
 EnvironmentFile=-/etc/hvn-elo/env
 EnvironmentFile=-/opt/hvn-elo/.env
 Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
@@ -17,7 +20,7 @@ Environment=WORKER_CONCURRENCY=1
 Environment=WORKER_MAX_REQ_PER_10S=70
 Nice=15
 MemoryMax=4G
-ExecStart=/usr/bin/node /opt/hvn-elo/worker/sim-dispatcher.mjs
+ExecStart=/opt/node24/bin/node /opt/hvn-elo/worker/sim-dispatcher.mjs
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true

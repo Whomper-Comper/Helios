@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0" rel="stylesheet" />
-  <link rel="stylesheet" href="/css/theme.css?v=5.1" />
+  <link rel="stylesheet" href="/css/theme.css?v=5.2" />
 </head>
 <body>
   <div class="app-container">
@@ -32,6 +32,7 @@
             <a class="nav-link" href="/nations" data-route="/nations">Nations</a>
             <a class="nav-link" href="/ai-maps" data-route="/ai-maps">AI by Map</a>
             <a class="nav-link" href="/matches" data-route="/matches">Matches</a>
+            <a class="nav-link" href="/replay" data-route="/replay">Replay</a>
           </nav>
           <button type="button" class="search-pill" id="search-pill" aria-label="Search players, clans, or filter table">
             <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">search</span>
@@ -428,6 +429,84 @@
           </table>
           <div class="pagination-bar" id="matches-pagination"></div>
           <p class="table-hint">Click any match row to inspect every player and their Elo gained/lost</p>
+        </div>
+      </section>
+
+      <!-- Replay Engine Progress Panel -->
+      <section id="panel-replay" class="tab-panel">
+        <div class="panel-header">
+          <div class="panel-title-area">
+            <h2><span class="material-symbols-outlined panel-icon" style="color:var(--accent-blue)" aria-hidden="true">memory</span> Replay Engine Progress</h2>
+            <div class="panel-meta" id="replay-meta">Loading headless replay telemetry status…</div>
+          </div>
+          <div class="panel-controls">
+            <label class="switch-inline" for="replay-auto-refresh" style="font-size:13px;color:var(--text-muted)">
+              <input type="checkbox" id="replay-auto-refresh" checked /> Auto-refresh (15s)
+            </label>
+            <button class="refresh-btn" data-refresh="replay" title="Refresh replay status">
+              <span class="material-symbols-outlined">refresh</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="replay-status" class="status-bar error hidden"></div>
+
+        <div class="sleek-card replay-progress-card">
+          <div class="replay-kpi-grid" id="replay-kpis">
+            <div class="diag-stat"><div class="diag-stat-label">Verified</div><div class="diag-stat-value" id="rp-verified">—</div></div>
+            <div class="diag-stat"><div class="diag-stat-label">Pending</div><div class="diag-stat-value" id="rp-pending">—</div></div>
+            <div class="diag-stat"><div class="diag-stat-label">Coverage</div><div class="diag-stat-value" id="rp-coverage">—</div></div>
+            <div class="diag-stat"><div class="diag-stat-label">Desync Rate</div><div class="diag-stat-value" id="rp-desync">—</div></div>
+            <div class="diag-stat"><div class="diag-stat-label">Unsupported</div><div class="diag-stat-value" id="rp-unsupported">—</div></div>
+            <div class="diag-stat"><div class="diag-stat-label">Failed</div><div class="diag-stat-value" id="rp-failed">—</div></div>
+            <div class="diag-stat"><div class="diag-stat-label">Feature Rows</div><div class="diag-stat-value" id="rp-features">—</div></div>
+            <div class="diag-stat"><div class="diag-stat-label">Full / Lite</div><div class="diag-stat-value" id="rp-modes">—</div></div>
+          </div>
+          <div class="replay-bar-wrap">
+            <div class="replay-bar" role="progressbar" aria-label="Replay engine verification progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="replay-progressbar">
+              <div class="replay-seg replay-seg-verified" id="rp-bar-verified" style="width:0%"></div>
+              <div class="replay-seg replay-seg-desync" id="rp-bar-desync" style="width:0%"></div>
+              <div class="replay-seg replay-seg-failed" id="rp-bar-failed" style="width:0%"></div>
+              <div class="replay-seg replay-seg-unsupported" id="rp-bar-unsupported" style="width:0%"></div>
+            </div>
+            <div class="replay-bar-legend" id="rp-rate-note">Auto-refreshing every 15 seconds while viewing this page.</div>
+          </div>
+        </div>
+
+        <div class="table-container sleek-card" style="margin-top:18px">
+          <div class="replay-table-head"><h3>Engine Commits</h3><span class="panel-meta" id="rp-commits-meta">—</span></div>
+          <table>
+            <thead>
+              <tr>
+                <th class="th-left">Commit</th>
+                <th class="th-center col-divider" style="width:140px">Status</th>
+                <th class="th-right col-divider" style="width:110px">Matches</th>
+                <th class="th-right col-divider" style="width:110px">Verified</th>
+                <th class="th-right col-divider" style="width:110px">Pending</th>
+                <th class="th-right col-divider" style="width:150px">Last Built</th>
+              </tr>
+            </thead>
+            <tbody id="replay-commits-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="table-container sleek-card" style="margin-top:18px">
+          <div class="replay-table-head"><h3>Recently Processed Matches</h3><span class="panel-meta" id="rp-recent-meta">Latest 25 non-pending matches</span></div>
+          <table>
+            <thead>
+              <tr>
+                <th class="th-left" style="width:115px">Match</th>
+                <th class="th-left col-divider">Map</th>
+                <th class="th-center col-divider" style="width:105px">Difficulty</th>
+                <th class="th-center col-divider" style="width:115px">Status</th>
+                <th class="th-center col-divider" style="width:80px">Mode</th>
+                <th class="th-left col-divider" style="width:115px">Commit</th>
+                <th class="th-right col-divider" style="width:110px">Ended</th>
+              </tr>
+            </thead>
+            <tbody id="replay-recent-tbody"></tbody>
+          </table>
+          <p class="table-hint">Click any match row to inspect its scoreboard</p>
         </div>
       </section>
 
@@ -1415,7 +1494,7 @@
   <script src="/js/ambient-shader.js?v=5.0"></script>
   <script src="/js/geminify-bg.js?v=5.0"></script>
   <script src="/js/theme-runtime.js?v=5.0"></script>
-  <script src="/js/ui.js?v=5.1"></script>
+  <script src="/js/ui.js?v=5.2"></script>
   <script src="/js/admin.js?v=5.0"></script>
 </body>
 </html>

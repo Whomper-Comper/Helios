@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { Worker } from 'node:worker_threads';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import { requireOpenFrontAuth, SlidingRateLimiter, fetchAuthenticated } from './auth.mjs';
@@ -149,7 +149,7 @@ function commitBatchToSqlite(db, batch) {
   }
 }
 
-async function processPendingCycle(db, workers) {
+async function processPendingCycle(db, getWorkersForCommit) {
   const pending = db.prepare(
     `SELECT external_id, git_commit, map_id
      FROM matches
@@ -190,6 +190,7 @@ async function processPendingCycle(db, workers) {
       continue;
     }
 
+    const workers = await getWorkersForCommit(commit, engineEntry.worktreePath);
     let cursor = 0;
     await Promise.all(
       workers.map(async worker => {
@@ -256,6 +257,20 @@ async function processPendingCycle(db, workers) {
   return processed;
 }
 
+function resolveTsxExecArgv() {
+  const candidates = [
+    process.env.TSX_LOADER_PATH,
+    '/opt/node24/lib/node_modules/tsx/dist/loader.mjs',
+    path.join(__dirname, 'node_modules', 'tsx', 'dist', 'loader.mjs')
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      return ['--import', pathToFileURL(p).href];
+    }
+  }
+  return ['--import', 'tsx'];
+}
+
 async function main() {
   ensureDirs();
   const dbPath = resolveSqlitePath();
@@ -263,7 +278,35 @@ async function main() {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
 
   const workerScript = path.join(__dirname, 'sim-worker.ts');
-  const workers = Array.from({ length: WORKER_CONCURRENCY }, () => new Worker(workerScript));
+  const execArgv = resolveTsxExecArgv();
+  let activeCommit = null;
+  let activeWorkers = [];
+
+  async function terminateActiveWorkers() {
+    if (activeWorkers.length > 0) {
+      const toKill = activeWorkers;
+      activeWorkers = [];
+      activeCommit = null;
+      await Promise.all(toKill.map(w => w.terminate()));
+    }
+  }
+
+  async function getWorkersForCommit(commit, worktreePath) {
+    if (activeCommit === commit && activeWorkers.length > 0) {
+      return activeWorkers;
+    }
+    await terminateActiveWorkers();
+    const tsconfigPath = path.join(worktreePath, 'tsconfig.json');
+    const env = fs.existsSync(tsconfigPath)
+      ? { ...process.env, TSX_TSCONFIG_PATH: tsconfigPath }
+      : process.env;
+    activeWorkers = Array.from(
+      { length: WORKER_CONCURRENCY },
+      () => new Worker(workerScript, { execArgv, env })
+    );
+    activeCommit = commit;
+    return activeWorkers;
+  }
 
   const runOnce = process.argv.includes('--once');
   console.log(
@@ -272,14 +315,14 @@ async function main() {
 
   try {
     do {
-      const count = await processPendingCycle(db, workers);
+      const count = await processPendingCycle(db, getWorkersForCommit);
       if (runOnce) break;
       if (count === 0) {
         await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
       }
     } while (true);
   } finally {
-    await Promise.all(workers.map(w => w.terminate()));
+    await terminateActiveWorkers();
     db.close();
   }
 }

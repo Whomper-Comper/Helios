@@ -3281,3 +3281,67 @@ html[data-motion="reduced"] .animated-row { animation: none; opacity: 1; }
   background: rgba(159, 172, 230, 0.16);
   color: var(--accent-purp);
 }
+
+/* ── Replay Engine Progress Page (/replay) ───────────────────── */
+.replay-progress-card {
+  padding: 18px 20px;
+}
+.replay-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 10px;
+}
+.replay-bar-wrap {
+  margin-top: 16px;
+}
+.replay-bar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+}
+.replay-seg {
+  height: 100%;
+  transition: width 0.35s ease;
+}
+.replay-seg-verified { background: var(--green); }
+.replay-seg-desync { background: var(--gold); }
+.replay-seg-failed { background: var(--red); }
+.replay-seg-unsupported { background: rgba(159, 172, 230, 0.45); }
+.replay-bar-legend {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.replay-table-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.replay-table-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+.badge-status-verified, .badge-status-READY {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--green);
+}
+.badge-status-desync, .badge-status-PENDING {
+  background: rgba(251, 191, 36, 0.16);
+  color: var(--gold);
+}
+.badge-status-failed, .badge-status-NEEDS_ADAPTER {
+  background: rgba(248, 113, 113, 0.16);
+  color: var(--red);
+}
+.badge-status-unsupported, .badge-status-PRUNED {
+  background: rgba(159, 172, 230, 0.16);
+  color: var(--accent-purp);
+}

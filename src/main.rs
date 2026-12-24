@@ -788,6 +788,7 @@ mod tests {
             "/clans/JK",
             "/matches",
             "/matches/gApi1",
+            "/replay",
             "/legal",
             "/cookies",
             "/admin",
