@@ -3,14 +3,13 @@
 // Cross-platform (Linux/Windows/macOS):
 // - Blobless partial bare mirror (--filter=blob:none) for fast, low-disk clones
 // - Per-tree-SHA map cache (git rev-parse <commit>:resources/maps) with junction/symlink sharing
-// - Content-addressed node_modules cache keyed by package-lock.json SHA-256
+// - Per-worktree npm ci --prefer-offline --ignore-scripts (preserving valid workspace symlinks)
 // - Single-file esbuild engine pre-bundler (.hvn-engine-bundle.mjs) with tsx fallback
 // - Stale PID lockfile recovery & LRU worktree auto-pruning
 // AGPL-3.0; integrates OpenFront engine (© OpenFront and Contributors).
 
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -21,7 +20,6 @@ const ENGINE_POOL_DIR = path.resolve(process.env.ENGINE_POOL_DIR || path.join(RE
 const BARE_REPO_DIR = path.join(ENGINE_POOL_DIR, 'repo.git');
 const WORKTREES_DIR = path.join(ENGINE_POOL_DIR, 'worktrees');
 const MAPS_CACHE_DIR = path.join(ENGINE_POOL_DIR, 'maps-cache');
-const DEPS_CACHE_DIR = path.join(ENGINE_POOL_DIR, 'deps-cache');
 const COMMIT_MAP_PATH = path.join(ENGINE_POOL_DIR, 'commit-map.json');
 const OPENFRONT_GIT_URL = process.env.OPENFRONT_GIT_URL || 'https://github.com/openfrontio/OpenFrontIO.git';
 const GC_DAYS = Number(process.env.ENGINE_WORKTREE_GC_DAYS || 35);
@@ -91,7 +89,13 @@ export function getReadyCommitsOnDisk() {
   const map = loadCommitMap();
   const ready = [];
   for (const [commit, entry] of Object.entries(map)) {
-    if (entry && entry.status === 'READY' && entry.worktreePath && fs.existsSync(entry.worktreePath)) {
+    if (
+      entry &&
+      entry.status === 'READY' &&
+      entry.worktreePath &&
+      fs.existsSync(entry.worktreePath) &&
+      verifyWorktreeDependencies(entry.worktreePath)
+    ) {
       ready.push(commit);
     }
   }
@@ -135,7 +139,6 @@ export function bootstrapOrFetchMirror({ forceFetch = false } = {}) {
   fs.mkdirSync(ENGINE_POOL_DIR, { recursive: true });
   fs.mkdirSync(WORKTREES_DIR, { recursive: true });
   fs.mkdirSync(MAPS_CACHE_DIR, { recursive: true });
-  fs.mkdirSync(DEPS_CACHE_DIR, { recursive: true });
 
   if (!fs.existsSync(BARE_REPO_DIR)) {
     console.log(`[engine-updater] Cloning blobless bare mirror into ${BARE_REPO_DIR}...`);
@@ -249,79 +252,73 @@ function linkMapsCache(worktreePath, commitHash) {
   }
 }
 
-function sha256File(filePath) {
-  if (!fs.existsSync(filePath)) return null;
-  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+export function verifyWorktreeDependencies(worktreePath) {
+  const wtNodeModules = path.join(worktreePath, 'node_modules');
+  if (!fs.existsSync(wtNodeModules) || isSymlinkOrJunction(wtNodeModules)) {
+    return false;
+  }
+  let realWorktree;
+  try {
+    realWorktree = fs.realpathSync(worktreePath);
+  } catch {
+    return false;
+  }
+  const requiredPkgs = [
+    path.join(wtNodeModules, '@openfront', 'engine-api', 'package.json'),
+    path.join(wtNodeModules, '@openfront', 'engine', 'package.json'),
+    path.join(wtNodeModules, '@openfront', 'shared', 'package.json')
+  ];
+  if (fs.existsSync(path.join(worktreePath, 'packages', 'engine-lib', 'package.json'))) {
+    requiredPkgs.push(path.join(wtNodeModules, '@openfront', 'engine-lib', 'package.json'));
+  }
+  for (const pkgPath of requiredPkgs) {
+    if (!fs.existsSync(pkgPath)) return false;
+    try {
+      const realPkg = fs.realpathSync(pkgPath);
+      if (!realPkg.startsWith(realWorktree + path.sep)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
-function installOrLinkDependencies(worktreePath) {
-  const lockHash = sha256File(path.join(worktreePath, 'package-lock.json'));
+function installDependencies(worktreePath) {
   const wtNodeModules = path.join(worktreePath, 'node_modules');
+  // Remove broken symlinked/junctioned node_modules left by older deps-cache versions
+  if (isSymlinkOrJunction(wtNodeModules)) {
+    fs.rmSync(wtNodeModules, { recursive: true, force: true });
+  }
 
-  if (lockHash) {
-    const cachedDepsDir = path.join(DEPS_CACHE_DIR, lockHash);
-    const cachedNodeModules = path.join(cachedDepsDir, 'node_modules');
-    const readyMarker = path.join(cachedDepsDir, '.ready');
-
-    if (fs.existsSync(readyMarker) && fs.existsSync(cachedNodeModules)) {
-      if (fs.existsSync(wtNodeModules) || isSymlinkOrJunction(wtNodeModules)) {
-        fs.rmSync(wtNodeModules, { recursive: true, force: true });
-      }
-      try {
-        linkDir(cachedNodeModules, wtNodeModules);
-        return;
-      } catch (err) {
-        console.warn(`[engine-updater] deps cache link failed (${err.message}); falling back to npm ci`);
-      }
-    }
-
-    runNpm(
-      [
-        'ci',
-        '--engine-strict=false',
-        '--prefer-offline',
-        '--no-audit',
-        '--no-fund',
-        '--workspace=@openfront/engine',
-        '--workspace=@openfront/engine-api',
-        '--workspace=@openfront/shared',
-        '--include-workspace-root=false'
-      ],
-      worktreePath
-    );
-
-    if (fs.existsSync(wtNodeModules) && !fs.existsSync(readyMarker)) {
-      try {
-        fs.mkdirSync(cachedDepsDir, { recursive: true });
-        if (!fs.existsSync(cachedNodeModules)) {
-          fs.renameSync(wtNodeModules, cachedNodeModules);
-          fs.writeFileSync(readyMarker, `${new Date().toISOString()}\n`, 'utf8');
-          linkDir(cachedNodeModules, wtNodeModules);
-        }
-      } catch (err) {
-        // Non-fatal: keep local node_modules in worktree
-        console.warn(`[engine-updater] deps cache promote skipped: ${err.message}`);
-        if (!fs.existsSync(wtNodeModules) && fs.existsSync(cachedNodeModules)) {
-          linkDir(cachedNodeModules, wtNodeModules);
-        }
-      }
-    }
-    return;
+  const workspaceArgs = [
+    '--workspace=@openfront/engine',
+    '--workspace=@openfront/engine-api',
+    '--workspace=@openfront/shared'
+  ];
+  if (fs.existsSync(path.join(worktreePath, 'packages', 'engine-lib', 'package.json'))) {
+    workspaceArgs.push('--workspace=@openfront/engine-lib');
+  }
+  if (fs.existsSync(path.join(worktreePath, 'packages', 'zbin', 'package.json'))) {
+    workspaceArgs.push('--workspace=@openfront/zbin');
   }
 
   runNpm(
     [
       'ci',
+      '--engine-strict=false',
+      '--ignore-scripts',
       '--prefer-offline',
       '--no-audit',
       '--no-fund',
-      '--workspace=@openfront/engine',
-      '--workspace=@openfront/engine-api',
-      '--workspace=@openfront/shared',
+      ...workspaceArgs,
       '--include-workspace-root=false'
     ],
     worktreePath
   );
+
+  if (!verifyWorktreeDependencies(worktreePath)) {
+    throw new Error(`worktree dependencies verification failed in ${worktreePath} (@openfront/* workspace links invalid)`);
+  }
 }
 
 async function resolveEsbuild() {
@@ -490,7 +487,13 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
   const shortHash = fullCommit.slice(0, 12);
   const commitMap = loadCommitMap();
   const existing = commitMap[fullCommit];
-  if (existing && existing.status === 'READY' && existing.worktreePath && fs.existsSync(existing.worktreePath)) {
+  if (
+    existing &&
+    existing.status === 'READY' &&
+    existing.worktreePath &&
+    fs.existsSync(existing.worktreePath) &&
+    verifyWorktreeDependencies(existing.worktreePath)
+  ) {
     if (prebundle && !fs.existsSync(path.join(existing.worktreePath, BUNDLE_FILENAME))) {
       const bundlePath = await prebundleEngineWorktree(existing.worktreePath);
       if (bundlePath) existing.bundlePath = bundlePath;
@@ -540,7 +543,13 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
     }
 
     linkMapsCache(worktreePath, fullCommit);
-    installOrLinkDependencies(worktreePath);
+    installDependencies(worktreePath);
+    try {
+      fs.rmSync(path.join(worktreePath, BUNDLE_FILENAME), { force: true });
+      fs.rmSync(path.join(worktreePath, `${BUNDLE_FILENAME}.meta.json`), { force: true });
+    } catch {
+      // ignore
+    }
     const bundlePath = prebundle ? await prebundleEngineWorktree(worktreePath) : null;
 
     const entry = {

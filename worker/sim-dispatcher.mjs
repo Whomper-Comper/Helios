@@ -473,6 +473,16 @@ class LocalSqliteBackend {
   }
 }
 
+function isWorktreeEnvError(err) {
+  const msg = String(err?.message || err || '');
+  return (
+    msg.includes('Cannot find package') ||
+    msg.includes('Cannot find module') ||
+    msg.includes('ERR_MODULE_NOT_FOUND') ||
+    msg.includes('ERR_PACKAGE_PATH_NOT_EXPORTED')
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Core Dispatcher Runtime
 // ---------------------------------------------------------------------------
@@ -813,7 +823,10 @@ export class ReplayDispatcher {
     let queuedBytes = 0;
     let fetchIdx = 0;
     let fetchDone = false;
+    let batchAbortedReason = null;
     const waiters = [];
+    const batchGameIds = new Set(matches.map(m => m.gameId));
+    const handledGameIds = new Set();
 
     const notifyWaiters = () => {
       while (waiters.length > 0) waiters.shift()();
@@ -840,11 +853,11 @@ export class ReplayDispatcher {
     const fetchConcurrency = Math.min(6, Math.max(2, this.targetConcurrency));
     const producer = Promise.all(
       Array.from({ length: fetchConcurrency }, async () => {
-        while (!this.stopping) {
-          while ((readyQueue.length >= maxPrefetchItems || queuedBytes >= maxPrefetchBytes) && !this.stopping) {
+        while (!this.stopping && !batchAbortedReason) {
+          while ((readyQueue.length >= maxPrefetchItems || queuedBytes >= maxPrefetchBytes) && !this.stopping && !batchAbortedReason) {
             await waitForQueue();
           }
-          if (this.stopping || fetchIdx >= matches.length) break;
+          if (this.stopping || batchAbortedReason || fetchIdx >= matches.length) break;
           const item = matches[fetchIdx++];
           const fetched = await fetchOne(item);
           if (fetched.ab) queuedBytes += fetched.ab.byteLength;
@@ -859,11 +872,11 @@ export class ReplayDispatcher {
 
     // Consumers: one async loop per worker thread slot
     const consumers = slots.map(async slot => {
-      while (!this.stopping) {
-        while (readyQueue.length === 0 && !fetchDone && !this.stopping) {
+      while (!this.stopping && !batchAbortedReason) {
+        while (readyQueue.length === 0 && !fetchDone && !this.stopping && !batchAbortedReason) {
           await waitForQueue();
         }
-        if (this.stopping) break;
+        if (this.stopping || batchAbortedReason) break;
         const next = readyQueue.shift();
         if (!next) break;
         if (next.ab) queuedBytes = Math.max(0, queuedBytes - next.ab.byteLength);
@@ -873,11 +886,12 @@ export class ReplayDispatcher {
         this.activeMap = item.map || this.activeMap;
 
         if (error || !ab) {
-          if (this.stopping) {
-            // Re-release on shutdown instead of marking failed
+          if (this.stopping || batchAbortedReason) {
+            // Re-release on shutdown/abort instead of marking failed
             break;
           }
           this.totals.failed += 1;
+          handledGameIds.add(item.gameId);
           this.inFlightGameIds.delete(item.gameId);
           this.submitQueue.push({
             gameId: item.gameId,
@@ -895,6 +909,7 @@ export class ReplayDispatcher {
             });
             slot.jobsRun += 1;
             this.completedTimestamps.push(Date.now());
+            handledGameIds.add(item.gameId);
             this.inFlightGameIds.delete(item.gameId);
 
             if (result.status === 'verified') {
@@ -931,8 +946,19 @@ export class ReplayDispatcher {
               await this.replaceWorkerSlot(slot);
             }
           } catch (err) {
+            if (isWorktreeEnvError(err)) {
+              if (!batchAbortedReason) {
+                batchAbortedReason = String(err.message || err).slice(0, 220);
+                console.error(
+                  `[sim-dispatcher] CRITICAL worktree dependency error on commit ${commit.slice(0, 12)}: ${batchAbortedReason} — aborting batch & releasing leases without marking failed`
+                );
+                notifyWaiters();
+              }
+              break;
+            }
             console.warn(`[sim-dispatcher] match ${item.gameId} worker error: ${err.message}`);
             this.totals.failed += 1;
+            handledGameIds.add(item.gameId);
             this.inFlightGameIds.delete(item.gameId);
             this.submitQueue.push({
               gameId: item.gameId,
@@ -952,6 +978,16 @@ export class ReplayDispatcher {
 
     await Promise.all([producer, ...consumers]);
     await this.flushSubmitQueue(true);
+
+    if (batchAbortedReason) {
+      const unhandled = [...batchGameIds].filter(id => !handledGameIds.has(id));
+      for (const id of unhandled) this.inFlightGameIds.delete(id);
+      if (unhandled.length > 0 && this.useCoordinator) {
+        await this.backend.release(unhandled, false).catch(() => {});
+      }
+      this.skipCommits.add(commit);
+      await this.terminateAllWorkers();
+    }
   }
 
   async run() {
