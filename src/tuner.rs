@@ -160,6 +160,11 @@ pub const KNOWN_ENV_KEYS: &[&str] = &[
     "DEPLOY_SSH_KEY_PATH",
     "DEPLOY_REMOTE_ENV",
     "DEPLOY_REMOTE_SERVICE",
+    // Distributed Replay Worker Coordinator (Host Only)
+    "REPLAY_WORKER_TOKEN",
+    "REPLAY_WORKER_TOKEN_SHA256",
+    "REPLAY_WORKER_TOKEN_2_SHA256",
+    "REPLAY_GLOBAL_MAX_REQ_PER_10S",
 ];
 
 const CONTRIBUTOR_ALLOWED_KEYS: &[&str] = &[
@@ -186,13 +191,6 @@ const CONTRIBUTOR_ALLOWED_KEYS: &[&str] = &[
     "ELO_PLACEMENT_GAMES",
     "ELO_K_PLACEMENT",
     "ELO_K_NORMAL",
-    // Remote SSH Production VM (Host Only)
-    "DEPLOY_HOST",
-    "DEPLOY_USER",
-    "DEPLOY_PORT",
-    "DEPLOY_SSH_KEY_PATH",
-    "DEPLOY_REMOTE_ENV",
-    "DEPLOY_REMOTE_SERVICE",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -2631,8 +2629,27 @@ mod tests {
         assert!(!diff.contains("ssh-priv"));
         assert!(!diff.contains("ofdata_secret_val"));
         assert!(is_secret_key("OPENFRONT_API_KEY"));
+        assert!(is_secret_key("REPLAY_WORKER_TOKEN"));
+        assert!(is_secret_key("REPLAY_WORKER_TOKEN_SHA256"));
         assert!(!CONTRIBUTOR_ALLOWED_KEYS.contains(&"OPENFRONT_API_KEY"));
         assert!(!CONTRIBUTOR_ALLOWED_KEYS.contains(&"OPENFRONT_USER_AGENT"));
+        for host_only in [
+            "DEPLOY_HOST",
+            "DEPLOY_USER",
+            "DEPLOY_PORT",
+            "DEPLOY_SSH_KEY_PATH",
+            "DEPLOY_REMOTE_ENV",
+            "DEPLOY_REMOTE_SERVICE",
+            "REPLAY_WORKER_TOKEN",
+            "REPLAY_WORKER_TOKEN_SHA256",
+            "REPLAY_WORKER_TOKEN_2_SHA256",
+            "REPLAY_GLOBAL_MAX_REQ_PER_10S",
+        ] {
+            assert!(
+                !CONTRIBUTOR_ALLOWED_KEYS.contains(&host_only),
+                "host-only key {host_only} must never be exposed to contributors"
+            );
+        }
         assert!(
             !redact_log_output("OPENFRONT_API_KEY=ofdata_secret_val").contains("ofdata_secret_val")
         );

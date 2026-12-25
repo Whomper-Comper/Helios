@@ -474,6 +474,26 @@
         </div>
 
         <div class="table-container sleek-card" style="margin-top:18px">
+          <div class="replay-table-head"><h3>Active Workers</h3><span class="panel-meta" id="rp-workers-meta">—</span></div>
+          <table>
+            <thead>
+              <tr>
+                <th class="th-left">Worker</th>
+                <th class="th-center col-divider" style="width:105px">Mode</th>
+                <th class="th-center col-divider" style="width:100px">Status</th>
+                <th class="th-right col-divider" style="width:80px">Threads</th>
+                <th class="th-right col-divider" style="width:85px">In-Flight</th>
+                <th class="th-right col-divider" style="width:95px">Rate</th>
+                <th class="th-right col-divider" style="width:130px">Verified / Desync</th>
+                <th class="th-left col-divider">Current Commit / Map</th>
+                <th class="th-right col-divider" style="width:110px">Last Seen</th>
+              </tr>
+            </thead>
+            <tbody id="replay-workers-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="table-container sleek-card" style="margin-top:18px">
           <div class="replay-table-head"><h3>Engine Commits</h3><span class="panel-meta" id="rp-commits-meta">—</span></div>
           <table>
             <thead>
@@ -1494,7 +1514,7 @@
   <script src="/js/ambient-shader.js?v=5.0"></script>
   <script src="/js/geminify-bg.js?v=5.3"></script>
   <script src="/js/theme-runtime.js?v=5.0"></script>
-  <script src="/js/ui.js?v=5.2"></script>
+  <script src="/js/ui.js?v=5.3"></script>
   <script src="/js/admin.js?v=5.0"></script>
 </body>
 </html>

@@ -10,12 +10,12 @@ skip_modded_rules = true
 min_clan_players = 11
 
 # Outer Rating Equation
-initial_rating = 1500.0
+initial_rating = 1000.0
 initial_rd = 350.0
 min_rating = 100.0
 placement_games = 20
-k_placement = 32.0
-k_normal = 20.0
+k_placement = 64.0
+k_normal = 40.0
 alpha_full = 0.40
 alpha_lite = 0.25
 sigma_floor = 0.25
@@ -23,11 +23,11 @@ small_lobby_scale_denom = 5.0
 early_death_dampen_secs = 180.0
 
 # Difficulty Base Benchmarks
-benchmark_easy = 1250.0
-benchmark_medium = 1400.0
-benchmark_hard = 1550.0
-benchmark_impossible = 1700.0
-benchmark_default = 1500.0
+benchmark_easy = 750.0
+benchmark_medium = 900.0
+benchmark_hard = 1050.0
+benchmark_impossible = 1200.0
+benchmark_default = 1000.0
 
 # Daily Winrate-Adaptive Lobby Difficulty
 daily_lookback_days = 14
@@ -99,4 +99,4 @@ subladder_min_humans = 5
 subladder_min_games = 5
 subladder_duel_exponent = 2.0
 subladder_virtual_draws = 3.0
-subladder_center = 1500.0
+subladder_center = 1000.0

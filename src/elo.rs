@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::openfront::PlayerMatchStats;
 
 pub const DEFAULT_ELO_VERSION: &str = "hvn-elo-v2";
-pub const INITIAL_RATING: f64 = 1500.0;
+pub const INITIAL_RATING: f64 = 1000.0;
 pub const INITIAL_RD: f64 = 350.0;
 pub const MIN_RATING: f64 = 100.0;
 
@@ -88,8 +88,8 @@ impl Default for EloConfig {
             initial_rd: INITIAL_RD,
             min_rating: MIN_RATING,
             placement_games: 15,
-            k_placement: 36.0,
-            k_normal: 20.0,
+            k_placement: 72.0,
+            k_normal: 40.0,
 
             min_clan_players: DEFAULT_MIN_CLAN_PLAYERS,
             clan_active_days: DEFAULT_CLAN_ACTIVE_DAYS,
@@ -810,11 +810,11 @@ pub fn evaluate_match_with_config(
 /// Benchmark rating representing the AI Nations side for each OpenFront difficulty.
 pub fn difficulty_benchmark(difficulty: &str) -> f64 {
     match difficulty.trim().to_ascii_lowercase().as_str() {
-        "easy" => 1250.0,
-        "medium" => 1400.0,
-        "hard" => 1550.0,
-        "impossible" => 1700.0,
-        _ => 1500.0,
+        "easy" => 750.0,
+        "medium" => 900.0,
+        "hard" => 1050.0,
+        "impossible" => 1200.0,
+        _ => 1000.0,
     }
 }
 
@@ -875,11 +875,11 @@ pub fn format_rating_swing(eval: &MatchEvaluation) -> String {
 
 /// Display tier derived from current rating (matches frontend S / A / B / C badges).
 pub fn rating_tier(rating: f64) -> &'static str {
-    if rating >= 1900.0 {
+    if rating >= 1400.0 {
         "S"
-    } else if rating >= 1650.0 {
+    } else if rating >= 1150.0 {
         "A"
-    } else if rating >= 1450.0 {
+    } else if rating >= 950.0 {
         "B"
     } else {
         "C"
@@ -1162,8 +1162,8 @@ mod tests {
         assert!(zero_weights.validate().is_err());
 
         let bad_floor = EloConfig {
-            min_rating: 2000.0,
-            initial_rating: 1500.0,
+            min_rating: 1200.0,
+            initial_rating: 1000.0,
             ..EloConfig::default()
         };
         assert!(bad_floor.validate().is_err());
@@ -1174,10 +1174,10 @@ mod tests {
         assert_eq!(format_streak(3), "W3");
         assert_eq!(format_streak(-2), "L2");
         assert_eq!(format_streak(0), "-");
-        assert_eq!(rating_tier(1950.0), "S");
-        assert_eq!(rating_tier(1700.0), "A");
-        assert_eq!(rating_tier(1500.0), "B");
-        assert_eq!(rating_tier(1300.0), "C");
+        assert_eq!(rating_tier(1450.0), "S");
+        assert_eq!(rating_tier(1200.0), "A");
+        assert_eq!(rating_tier(1000.0), "B");
+        assert_eq!(rating_tier(800.0), "C");
         assert!((duel_weight(5) - (5.0_f64.sqrt() / 4.0)).abs() < 1e-9);
     }
 }

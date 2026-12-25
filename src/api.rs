@@ -21,6 +21,7 @@ use crate::config::{self, SiteConfig};
 use crate::db::{self, MatchesFilter, PlayersFilter};
 use crate::elo;
 use crate::elo_v2;
+use crate::worker_api::{self, WorkerAuth};
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(10);
 const INSIGHTS_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -99,11 +100,22 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub cache: Arc<ResponseCache>,
     pub admin: Arc<AdminAuth>,
+    pub worker_auth: Arc<WorkerAuth>,
 }
 
 impl AppState {
-    pub fn new(pool: SqlitePool, cache: Arc<ResponseCache>, admin: Arc<AdminAuth>) -> Self {
-        Self { pool, cache, admin }
+    pub fn new(
+        pool: SqlitePool,
+        cache: Arc<ResponseCache>,
+        admin: Arc<AdminAuth>,
+        worker_auth: Arc<WorkerAuth>,
+    ) -> Self {
+        Self {
+            pool,
+            cache,
+            admin,
+            worker_auth,
+        }
     }
 }
 
@@ -148,6 +160,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/admin/audit", get(admin_audit_list))
         .merge(asset_upload_route)
+        .merge(worker_api::router())
         .with_state(state)
 }
 

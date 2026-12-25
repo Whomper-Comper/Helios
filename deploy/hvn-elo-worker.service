@@ -11,6 +11,11 @@ WorkingDirectory=/opt/hvn-elo/worker
 Environment=PATH=/opt/node24/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=HOME=/var/lib/hvn-elo
 Environment=NPM_CONFIG_CACHE=/var/lib/hvn-elo/.npm
+Environment=REPLAY_SERVER_URL=http://127.0.0.1:8081
+Environment=WORKER_LABEL=vm-primary
+Environment=WORKER_MODE=live-edge
+Environment=WORKER_IS_LOCAL_VM=true
+EnvironmentFile=-/etc/hvn-elo/active-backend.env
 EnvironmentFile=-/etc/hvn-elo/env
 EnvironmentFile=-/opt/hvn-elo/.env
 Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc

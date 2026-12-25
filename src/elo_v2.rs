@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::openfront::PlayerMatchStats;
 
 pub const DEFAULT_ELO_VERSION: &str = "hvn-elo-v2";
-pub const INITIAL_RATING: f64 = 1500.0;
+pub const INITIAL_RATING: f64 = 1000.0;
 pub const INITIAL_RD: f64 = 350.0;
 pub const MIN_RATING: f64 = 100.0;
 
@@ -151,19 +151,19 @@ impl Default for WeightsConfig {
             initial_rd: INITIAL_RD,
             min_rating: MIN_RATING,
             placement_games: 20,
-            k_placement: 32.0,
-            k_normal: 20.0,
+            k_placement: 64.0,
+            k_normal: 40.0,
             alpha_full: 0.40,
             alpha_lite: 0.25,
             sigma_floor: 0.25,
             small_lobby_scale_denom: 5.0,
             early_death_dampen_secs: 180.0,
 
-            benchmark_easy: 1250.0,
-            benchmark_medium: 1400.0,
-            benchmark_hard: 1550.0,
-            benchmark_impossible: 1700.0,
-            benchmark_default: 1500.0,
+            benchmark_easy: 750.0,
+            benchmark_medium: 900.0,
+            benchmark_hard: 1050.0,
+            benchmark_impossible: 1200.0,
+            benchmark_default: 1000.0,
 
             daily_lookback_days: 14,
             daily_min_difficulty_games: 20,
@@ -227,7 +227,7 @@ impl Default for WeightsConfig {
             subladder_min_games: 5,
             subladder_duel_exponent: 2.0,
             subladder_virtual_draws: 3.0,
-            subladder_center: 1500.0,
+            subladder_center: 1000.0,
         }
     }
 }
@@ -1573,11 +1573,11 @@ pub fn aggregate_nation(members: &[(f64, f64, i64, i64)]) -> NationAggregate {
 
 /// Map numeric Elo rating to UI tier badge (`S`, `A`, `B`, `C`).
 pub fn rating_tier(rating: f64) -> &'static str {
-    if rating >= 1700.0 {
+    if rating >= 1200.0 {
         "S"
-    } else if rating >= 1575.0 {
+    } else if rating >= 1075.0 {
         "A"
-    } else if rating >= 1450.0 {
+    } else if rating >= 950.0 {
         "B"
     } else {
         "C"

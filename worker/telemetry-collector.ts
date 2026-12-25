@@ -6,13 +6,14 @@
 export interface CollectorPlayerMeta {
   clientId: string;
   publicId: string;
-  playerId: number;
+  playerId?: number;
   team: string;
 }
 
 export interface PlayerFeatureOutput {
   game_id: string;
-  player_id: number;
+  public_id: string;
+  player_id?: number;
   is_afk: number;
   survival_secs: number;
   early_death_legit: number;
@@ -111,8 +112,10 @@ const STRUCTURE_FEED_WEIGHTS: Record<string, number> = {
   factory: 1.2,
   silo: 1.5,
   missile_silo: 1.5,
+  'missile silo': 1.5,
   sam: 1.0,
-  sam_launcher: 1.0
+  sam_launcher: 1.0,
+  'sam launcher': 1.0
 };
 
 /** Exact OpenFront maxTroops formula (Section 1.4.E.1). */
@@ -355,7 +358,15 @@ export class TelemetryCollector {
     }
   }
 
-  /** Allied trade ship payout (TradeShipExecution.ts). */
+  /** Direct external train revenue recorded by engine Stats.trainExternalTrade (50% credit). */
+  recordAlliedRailGoldDirect(clientId: string, tick: number, goldEarned: number): void {
+    if (!this.inEffectiveWindow(tick) || goldEarned <= 0) return;
+    const acc = this.players.get(clientId);
+    if (!acc || this.isPositiveFrozen(acc)) return;
+    acc.alliedRailGold += 0.50 * goldEarned;
+  }
+
+  /** Allied trade ship payout (TradeShipExecution.ts / Stats.boatArriveTrade). */
   recordAlliedTradePayout(tick: number, portOwnerClientId: string, recipientClientId: string, goldDelivered: number): void {
     if (!this.inEffectiveWindow(tick) || goldDelivered <= 0) return;
     if (portOwnerClientId === recipientClientId) return;
@@ -364,7 +375,7 @@ export class TelemetryCollector {
     portOwner.alliedTradeGold += goldDelivered;
   }
 
-  /** Combat damage against AI Nations (AttackExecution.ts). */
+  /** Combat damage against AI Nations (AttackExecution.ts / Stats.attack). */
   recordNationCombat(opts: {
     tick: number;
     humanClientId: string;
@@ -391,6 +402,21 @@ export class TelemetryCollector {
     }
     if (opts.isDefending && opts.ownTroopsLostDefending > 0) {
       acc.ownTroopsLostDefending += opts.ownTroopsLostDefending;
+    }
+  }
+
+  /** Subtract cancelled attack troops from nation combat totals/ledger (Stats.attackCancel). */
+  recordNationCombatCancel(humanClientId: string, nationId: string, troopsCancelled: number): void {
+    if (troopsCancelled <= 0) return;
+    const acc = this.players.get(humanClientId);
+    if (!acc) return;
+    acc.nationTroopsKilled = Math.max(0, acc.nationTroopsKilled - troopsCancelled);
+    const ledger = this.nationDamageLedger.get(nationId);
+    if (ledger) {
+      const prev = ledger.get(humanClientId) ?? 0;
+      const next = Math.max(0, prev - troopsCancelled);
+      if (next > 0) ledger.set(humanClientId, next);
+      else ledger.delete(humanClientId);
     }
   }
 
@@ -499,9 +525,9 @@ export class TelemetryCollector {
     acc.netEnemyNukeDmg += enemyDmg - friendlyFireDmg;
   }
 
-  recordTeammateNukeIntercepted(clientId: string): void {
+  recordTeammateNukeIntercepted(clientId: string, count = 1): void {
     const acc = this.players.get(clientId);
-    if (acc && !this.isPositiveFrozen(acc)) acc.samsTeammate += 1;
+    if (acc && !this.isPositiveFrozen(acc) && count > 0) acc.samsTeammate += count;
   }
 
   recordStructureCapturedByNation(ownerClientId: string, structureType: string): void {
@@ -524,18 +550,8 @@ export class TelemetryCollector {
     acc.earlyDeathLegit = defendingOrOutnumbered;
   }
 
-  /**
-   * 10-tick (1s) unbordered cap & growth-curve regen-waste sampler (Section 1.4.E.1).
-   */
-  sampleTick10(tick: number, snapshots: Array<{
-    clientId: string;
-    troops: number;
-    tiles: number;
-    cityLevelSum: number;
-    bordersAliveNation: boolean;
-    hasActiveNavalStrike: boolean;
-  }>): void {
-    // Resolve matured clutch saves
+  /** Resolve matured clutch saves cheaply (can run even when sampleTick10 is outside cap window). */
+  resolveMaturedClutches(tick: number): void {
     for (let i = this.pendingClutches.length - 1; i >= 0; i--) {
       const c = this.pendingClutches[i];
       if (tick >= c.expiresAtTick) {
@@ -547,19 +563,41 @@ export class TelemetryCollector {
         this.pendingClutches.splice(i, 1);
       }
     }
+  }
+
+  /**
+   * 10-tick (1s) unbordered cap & growth-curve regen-waste sampler (Section 1.4.E.1).
+   */
+  sampleTick10(tick: number, snapshots: Array<{
+    clientId: string;
+    troops: number;
+    tiles: number;
+    cityLevelSum: number;
+    bordersAliveNation: boolean;
+    hasActiveNavalStrike: boolean;
+  }>): void {
+    this.resolveMaturedClutches(tick);
 
     if (tick < this.spawnPhaseEnd + 300 || !this.inEffectiveWindow(tick)) {
       return;
     }
 
-    // Check if all enemy-bordering human allies are >= 95% cap (global exemption)
-    const frontlineSnapshots = snapshots.filter(s => s.bordersAliveNation);
-    const allFrontlineCapped = frontlineSnapshots.length > 0 && frontlineSnapshots.every(s => {
+    // Single-pass check if all enemy-bordering human allies are >= 95% cap (global exemption)
+    let frontlineCount = 0;
+    let allFrontlineCapped = true;
+    for (let i = 0; i < snapshots.length; i++) {
+      const s = snapshots[i];
+      if (!s.bordersAliveNation) continue;
+      frontlineCount += 1;
       const maxT = computeMaxTroops(s.tiles, s.cityLevelSum);
-      return maxT > 0 && s.troops / maxT >= 0.95;
-    });
+      if (!(maxT > 0 && s.troops / maxT >= 0.95)) {
+        allFrontlineCapped = false;
+      }
+    }
+    const globalFrontlineExempt = frontlineCount > 0 && allFrontlineCapped;
 
-    for (const s of snapshots) {
+    for (let i = 0; i < snapshots.length; i++) {
+      const s = snapshots[i];
       const acc = this.players.get(s.clientId);
       if (!acc || !acc.alive || acc.disconnected) continue;
       acc.activeTicks += 10;
@@ -570,7 +608,7 @@ export class TelemetryCollector {
 
       const isNavalExempt = s.hasActiveNavalStrike || (tick - acc.lastBoatTick <= 300);
       const isRelayExempt = tick - acc.lastRecvTick <= 200;
-      if (s.bordersAliveNation || isNavalExempt || isRelayExempt || allFrontlineCapped) {
+      if (s.bordersAliveNation || isNavalExempt || isRelayExempt || globalFrontlineExempt) {
         acc.unborderedCapStreakTicks = 0;
         continue;
       }
@@ -631,9 +669,9 @@ export class TelemetryCollector {
         }
       }
 
-      out.push({
+      const row: PlayerFeatureOutput = {
         game_id: this.gameId,
-        player_id: acc.meta.playerId,
+        public_id: acc.meta.publicId,
         is_afk: isAfk,
         survival_secs: Math.max(0, survivalSecs),
         early_death_legit: acc.earlyDeathLegit ? 1 : 0,
@@ -666,7 +704,11 @@ export class TelemetryCollector {
         unbordered_regen_waste: Math.round(acc.unborderedRegenWaste),
         killed_at: acc.killedAt,
         betrayals: acc.betrayals
-      });
+      };
+      if (typeof acc.meta.playerId === 'number') {
+        row.player_id = acc.meta.playerId;
+      }
+      out.push(row);
     }
     return out;
   }

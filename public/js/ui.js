@@ -2101,7 +2101,9 @@
     setText('rp-failed', fmtNum(failed));
     setText('rp-features', fmtNum(Number(data.playerFeaturesRows || 0)));
     setText('rp-modes', `${fmtNum(Number(data.fullModeMatches || 0))} / ${fmtNum(Number(data.liteModeMatches || 0))}`);
-    setText('replay-meta', `${fmtNum(verified)} of ${fmtNum(total)} matches verified · Updated ${formatRelativeTime(data.serverTime)}`);
+    const leasedCount = Number(data.leasedCount || 0);
+    const leasedSuffix = leasedCount > 0 ? ` · ${fmtNum(leasedCount)} in-flight` : '';
+    setText('replay-meta', `${fmtNum(verified)} of ${fmtNum(total)} matches verified${leasedSuffix} · Updated ${formatRelativeTime(data.serverTime)}`);
 
     const bar = document.getElementById('replay-progressbar');
     if (bar) bar.setAttribute('aria-valuenow', String(Math.round(pct)));
@@ -2118,8 +2120,12 @@
     const rateNote = document.getElementById('rp-rate-note');
     if (rateNote) {
       const nowMs = Date.parse(data.serverTime || '') || Date.now();
+      const aggRate = Number(data.aggregateMatchesPerMin || 0);
       let extra = '';
-      if (replayPrevSample && nowMs > replayPrevSample.ms) {
+      if (aggRate > 0) {
+        const etaMins = pending > 0 ? Math.round(pending / aggRate) : 0;
+        extra = ` · Cluster rate: ${aggRate.toFixed(1)} matches/min${etaMins > 0 ? ` · Est. remaining: ~${etaMins}m` : ''}`;
+      } else if (replayPrevSample && nowMs > replayPrevSample.ms) {
         const dv = verified - replayPrevSample.verified;
         const dm = (nowMs - replayPrevSample.ms) / 60000;
         if (dv > 0 && dm > 0.05) {
@@ -2130,6 +2136,44 @@
       }
       replayPrevSample = { ms: nowMs, verified };
       rateNote.textContent = `Green = Verified · Gold = Desync · Red = Failed · Lavender = Unsupported${extra}`;
+    }
+
+    const workers = Array.isArray(data.activeWorkers) ? data.activeWorkers : [];
+    const activeWorkerCount = workers.filter(wk => String(wk.status || '').toLowerCase() === 'active').length;
+    setText('rp-workers-meta', `${activeWorkerCount} active · ${workers.length} registered`);
+    const wBody = document.getElementById('replay-workers-tbody');
+    if (wBody) {
+      if (!workers.length) {
+        wBody.innerHTML = '<tr><td colspan="9" class="td-center" style="color:var(--text-muted)">No connected replay workers reported yet.</td></tr>';
+      } else {
+        wBody.innerHTML = workers.map(wk => {
+          const rawStatus = String(wk.status || 'offline').toLowerCase();
+          const safeStatus = rawStatus.replace(/[^a-z0-9_]/g, '') || 'offline';
+          const label = wk.label || 'worker';
+          const platform = wk.platform ? String(wk.platform) : '';
+          const workerHtml = platform
+            ? `<strong>${escapeHtml(label)}</strong><div style="font-size:11px;color:var(--text-muted)">${escapeHtml(platform)}</div>`
+            : `<strong>${escapeHtml(label)}</strong>`;
+          const mode = wk.mode || '—';
+          const rate = Number(wk.matchesPerMin || 0);
+          const commitShort = wk.currentCommit ? String(wk.currentCommit).slice(0, 10) : '';
+          const mapName = wk.currentMap ? String(wk.currentMap) : '';
+          const commitMapHtml = (commitShort || mapName)
+            ? `${commitShort ? `<code>${escapeHtml(commitShort)}</code>` : ''}${commitShort && mapName ? ' · ' : ''}${mapName ? escapeHtml(mapName) : ''}`
+            : '—';
+          return `<tr>
+            <td class="td-left">${workerHtml}</td>
+            <td class="td-center col-divider">${escapeHtml(mode)}</td>
+            <td class="td-center col-divider"><span class="badge badge-status-${escapeHtml(safeStatus)}">${escapeHtml(rawStatus)}</span></td>
+            <td class="td-right col-divider">${fmtNum(wk.concurrency)}</td>
+            <td class="td-right col-divider">${fmtNum(wk.activeLeases)}</td>
+            <td class="td-right col-divider">${rate > 0 ? `${rate.toFixed(1)}/min` : '—'}</td>
+            <td class="td-right col-divider">${fmtNum(wk.verifiedCount)} / ${fmtNum(wk.desyncCount)}</td>
+            <td class="td-left col-divider">${commitMapHtml}</td>
+            <td class="td-right col-divider">${wk.lastHeartbeatAt ? escapeHtml(formatRelativeTime(wk.lastHeartbeatAt)) : '—'}</td>
+          </tr>`;
+        }).join('');
+      }
     }
 
     const commits = Array.isArray(data.commits) ? data.commits : [];

@@ -30,8 +30,8 @@
     { key: 'initialRd', env: 'ELO_INITIAL_RD', label: 'Initial RD', min: 50, max: 600, step: 10 },
     { key: 'minRating', env: 'ELO_MIN_RATING', label: 'Rating Floor', min: 0, max: 1200, step: 25 },
     { key: 'placementGames', env: 'ELO_PLACEMENT_GAMES', label: 'Placement Games', min: 0, max: 100, step: 1 },
-    { key: 'kPlacement', env: 'ELO_K_PLACEMENT', label: 'Placement K', min: 0, max: 100, step: 1 },
-    { key: 'kNormal', env: 'ELO_K_NORMAL', label: 'Normal K', min: 0, max: 80, step: 1 },
+    { key: 'kPlacement', env: 'ELO_K_PLACEMENT', label: 'Placement K', min: 0, max: 140, step: 1 },
+    { key: 'kNormal', env: 'ELO_K_NORMAL', label: 'Normal K', min: 0, max: 100, step: 1 },
   ];
   const ALL_NUM = [...WEIGHT_FIELDS, ...FILTER_FIELDS, ...PENALTY_FIELDS, ...RATING_FIELDS];
   const REMOTE_ENV_KEYS = [
@@ -411,7 +411,7 @@
       if (p === 'current') draftElo = clone(state.baselineElo);
       else if (p === 'default') draftElo = d;
       else if (p === 'combat') draftElo = Object.assign(d, { weightCombat: 0.45, weightConquests: 0.30, weightTerritory: 0.10, weightEconomy: 0.08, weightAssets: 0.07 });
-      else if (p === 'fast') draftElo = Object.assign(d, { placementGames: 8, kPlacement: 48, kNormal: 28, duelExponent: 2.2 });
+      else if (p === 'fast') draftElo = Object.assign(d, { placementGames: 8, kPlacement: 96, kNormal: 56, duelExponent: 2.2 });
       else if (p === 'strict') draftElo = Object.assign(d, { minTeamSize: 8, minDurationSecs: 300, earlyDeathThresholdPct: 0.35, earlyDeathMultiplier: 0.78 });
       syncEloInputs();
       toast(`Loaded ${p} preset.`, 'info');

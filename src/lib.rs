@@ -8,6 +8,7 @@ pub mod elo_v2;
 pub mod ingest;
 pub mod openfront;
 pub mod tuner;
+pub mod worker_api;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::admin::AdminAuth;
 use crate::api::{AppState, ResponseCache};
+use crate::worker_api::WorkerAuth;
 
 const CONTENT_SECURITY_POLICY: &str = concat!(
     "default-src 'self'; ",
@@ -46,9 +48,20 @@ pub fn build_app_with_admin(
     cache: Arc<ResponseCache>,
     admin: Arc<AdminAuth>,
 ) -> Router {
+    let worker_auth = Arc::new(WorkerAuth::from_env());
+    build_app_with_auth(public_dir, pool, cache, admin, worker_auth)
+}
+
+pub fn build_app_with_auth(
+    public_dir: PathBuf,
+    pool: SqlitePool,
+    cache: Arc<ResponseCache>,
+    admin: Arc<AdminAuth>,
+    worker_auth: Arc<WorkerAuth>,
+) -> Router {
     let index_file = public_dir.join("index.html");
     let static_service = ServeDir::new(public_dir).fallback(ServeFile::new(index_file));
-    let state = AppState::new(pool, cache, admin);
+    let state = AppState::new(pool, cache, admin, worker_auth);
 
     api::router(state)
         .fallback_service(static_service)

@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateOpenFrontAuth } from './auth.mjs';
+import { validateOpenFrontAuth, SlidingRateLimiter } from './auth.mjs';
 import { TelemetryCollector, computeMaxTroops, computeTroopRegen } from './telemetry-collector.ts';
 
 test('validateOpenFrontAuth rejects missing or malformed credentials', () => {
@@ -100,4 +103,75 @@ test('TelemetryCollector enforces global netting, 50/50 rail split, spawnkills, 
   assert.equal(byId[1].unbordered_cap_ticks, 0);
   assert.equal(byId[1].unbordered_regen_waste, 0);
   assert.ok(byId[3].unbordered_regen_waste > 0);
+  assert.equal(byId[1].public_id, 'pA');
+});
+
+test('SlidingRateLimiter supports dynamic budget scaling and cooldown callback', () => {
+  let reportedCooldown = 0;
+  const limiter = new SlidingRateLimiter(50, {
+    onRateLimited: ms => {
+      reportedCooldown = ms;
+    }
+  });
+  assert.equal(limiter.getMaxReq(), 50);
+  limiter.setMaxReq(18);
+  assert.equal(limiter.getMaxReq(), 18);
+  limiter.triggerCooldown(1500);
+  assert.equal(reportedCooldown, 1500);
+});
+
+test('TelemetryCollector emits public_id without requiring DB playerId and handles attack cancel', () => {
+  const collector = new TelemetryCollector({
+    gameId: 'gRemote1',
+    randomSpawn: true,
+    numTurns: 3000,
+    players: [
+      { clientId: 'c1', publicId: 'pubRemote1', team: 'Humans' },
+      { clientId: 'c2', publicId: 'pubRemote2', team: 'Humans' }
+    ]
+  });
+  collector.recordIntent('c1', 250);
+  collector.recordIntent('c2', 250);
+  collector.recordNationCombat({
+    tick: 400,
+    humanClientId: 'c1',
+    nationId: 'n1',
+    nationTroopsKilled: 100_000,
+    isDefending: false,
+    ownTroopsLostDefending: 0
+  });
+  collector.recordNationCombatCancel('c1', 'n1', 25_000);
+  collector.recordAlliedRailGoldDirect('c1', 450, 20_000);
+  collector.recordAlliedTradePayout(460, 'c1', 'c2', 12_000);
+  collector.recordNukeDamage('c1', 3, 1);
+  collector.recordTeammateNukeIntercepted('c2', 2);
+
+  const rows = collector.finalize(300);
+  const byPub = Object.fromEntries(rows.map(r => [r.public_id, r]));
+  assert.equal(byPub.pubRemote1.player_id, undefined);
+  assert.equal(byPub.pubRemote1.nation_troops_killed, 75_000);
+  assert.equal(byPub.pubRemote1.allied_rail_gold, 10_000);
+  assert.equal(byPub.pubRemote1.allied_trade_gold, 12_000);
+  assert.equal(byPub.pubRemote1.net_enemy_nuke_dmg, 2);
+  assert.equal(byPub.pubRemote2.sams_teammate, 2);
+});
+
+test('SpilloverJournal round-trips and clears pending results cleanly', async () => {
+  const { SpilloverJournal } = await import('./sim-dispatcher.mjs');
+  const tmpFile = path.join(os.tmpdir(), `hvn-spillover-test-${process.pid}.ndjson`);
+  try {
+    const j = new SpilloverJournal(tmpFile);
+    j.append([{ gameId: 'g1', status: 'verified' }, { gameId: 'g2', status: 'desync' }]);
+    assert.equal(j.readAll().length, 2);
+    j.replaceAll([{ gameId: 'g2', status: 'desync' }]);
+    assert.deepEqual(j.readAll(), [{ gameId: 'g2', status: 'desync' }]);
+    j.replaceAll([]);
+    assert.equal(fs.existsSync(tmpFile), false);
+  } finally {
+    try {
+      fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore
+    }
+  }
 });

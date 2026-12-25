@@ -238,6 +238,8 @@ rm -f "${NGINX_SITE}.prev" "${NGINX_UPSTREAM}.prev"
 
 echo "$NEXT_SLOT" > "$ACTIVE_SLOT_FILE"
 chown "$APP_USER:$APP_USER" "$ACTIVE_SLOT_FILE"
+printf 'REPLAY_SERVER_URL=http://127.0.0.1:%d\n' "$NEXT_PORT" > "$STATE_DIR/active-backend.env"
+chmod 0644 "$STATE_DIR/active-backend.env"
 
 # Gracefully drain and stop the old slot / legacy unit after Nginx has switched.
 echo "==> Draining previous instance for ${DRAIN_SECS}s..."

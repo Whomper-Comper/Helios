@@ -5,8 +5,8 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
-use serde::Serialize;
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
@@ -153,6 +153,86 @@ fn day_minus(day: &str, days: i64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|_| day.to_string())
+}
+
+async fn load_batch_match_features(
+    tx: &mut Transaction<'_, Sqlite>,
+    game_ids: &[&str],
+    id_to_ext: &HashMap<i64, String>,
+) -> Result<HashMap<String, Vec<PlayerFeatureRow>>, sqlx::Error> {
+    let mut out: HashMap<String, Vec<PlayerFeatureRow>> = HashMap::new();
+    if game_ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in game_ids.chunks(200) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT pf.game_id, pf.player_id,
+                    pf.is_afk, pf.survival_secs, pf.early_death_legit,
+                    pf.troops_gen, pf.troops_sent_net, pf.troops_sent_qual, pf.troops_recv,
+                    pf.gold_gen, pf.gold_sent_net, pf.gold_sent_qual, pf.gold_recv,
+                    pf.allied_rail_gold, pf.allied_trade_gold,
+                    pf.nation_kills_milli, pf.nation_spawnkills_milli, pf.bot_kills,
+                    pf.nation_troops_killed, pf.tank_score, pf.enemy_assets, pf.naval_denial,
+                    pf.warships_built, pf.warship_effectiveness,
+                    pf.net_enemy_nuke_dmg, pf.sams_teammate, pf.units_built,
+                    pf.structures_fed_milli, pf.peak_tiles, pf.active_ticks,
+                    pf.unbordered_cap_ticks, pf.unbordered_regen_waste,
+                    pf.killed_at, pf.betrayals
+             FROM player_features pf
+             WHERE pf.game_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for gid in chunk {
+            sep.push_bind(*gid);
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(&mut **tx).await?;
+        for r in rows {
+            let game_id: String = r.get("game_id");
+            let player_id: i64 = r.get("player_id");
+            let external_id = id_to_ext
+                .get(&player_id)
+                .cloned()
+                .unwrap_or_else(|| player_id.to_string());
+            out.entry(game_id).or_default().push(PlayerFeatureRow {
+                external_id,
+                player_id,
+                is_afk: r.get::<i64, _>("is_afk") != 0,
+                survival_secs: r.get("survival_secs"),
+                early_death_legit: r.get::<i64, _>("early_death_legit") != 0,
+                troops_gen: r.get("troops_gen"),
+                troops_sent_net: r.get("troops_sent_net"),
+                troops_sent_qual: r.get("troops_sent_qual"),
+                troops_recv: r.get("troops_recv"),
+                gold_gen: r.get("gold_gen"),
+                gold_sent_net: r.get("gold_sent_net"),
+                gold_sent_qual: r.get("gold_sent_qual"),
+                gold_recv: r.get("gold_recv"),
+                allied_rail_gold: r.get("allied_rail_gold"),
+                allied_trade_gold: r.get("allied_trade_gold"),
+                nation_kills_milli: r.get("nation_kills_milli"),
+                nation_spawnkills_milli: r.get("nation_spawnkills_milli"),
+                bot_kills: r.get("bot_kills"),
+                nation_troops_killed: r.get("nation_troops_killed"),
+                tank_score: r.get("tank_score"),
+                enemy_assets: r.get("enemy_assets"),
+                naval_denial: r.get("naval_denial"),
+                warships_built: r.get("warships_built"),
+                warship_effectiveness: r.get("warship_effectiveness"),
+                net_enemy_nuke_dmg: r.get("net_enemy_nuke_dmg"),
+                sams_teammate: r.get("sams_teammate"),
+                units_built: r.get("units_built"),
+                structures_fed_milli: r.get("structures_fed_milli"),
+                peak_tiles: r.get("peak_tiles"),
+                active_ticks: r.get("active_ticks"),
+                unbordered_cap_ticks: r.get("unbordered_cap_ticks"),
+                unbordered_regen_waste: r.get("unbordered_regen_waste"),
+                killed_at: r.get("killed_at"),
+                betrayals: r.get("betrayals"),
+            });
+        }
+    }
+    Ok(out)
 }
 
 async fn load_match_features(
@@ -499,6 +579,27 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
         .map(|r| (r.get("id"), r.get("openfront_numeric_id")))
         .collect();
 
+    // Snapshot existing player_id <-> external_id mapping BEFORE wiping `players` so:
+    // 1. `player_features` rows resolve accurately to each player's immutable `external_id`.
+    // 2. Existing `players.id` values remain stable across `--replay`, keeping `player_features.player_id` valid.
+    let existing_player_rows = sqlx::query("SELECT id, external_id FROM players")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut old_id_to_ext: HashMap<i64, String> =
+        HashMap::with_capacity(existing_player_rows.len());
+    let mut ext_to_stable_id: HashMap<String, i64> =
+        HashMap::with_capacity(existing_player_rows.len());
+    let mut max_existing_player_id: i64 = 0;
+    for r in existing_player_rows {
+        let pid: i64 = r.get("id");
+        let ext: String = r.get("external_id");
+        if pid > max_existing_player_id {
+            max_existing_player_id = pid;
+        }
+        old_id_to_ext.insert(pid, ext.clone());
+        ext_to_stable_id.insert(ext, pid);
+    }
+
     sqlx::query("DELETE FROM rating_history")
         .execute(&mut *tx)
         .await?;
@@ -518,8 +619,9 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
     let mut players_by_ext: HashMap<String, ReplayV2Player> = HashMap::new();
     let mut ai_nations_by_key: HashMap<String, ReplayAiNation> = HashMap::new();
     let mut next_nation_id: i64 = 1;
-    let mut next_player_id: i64 = 1;
+    let mut next_player_id: i64 = max_existing_player_id + 1;
     let mut next_ai_nation_id: i64 = 1;
+    let mut daily_offset_cache: HashMap<(String, String, &'static str), f64> = HashMap::new();
 
     let mut total_matches = 0usize;
     let mut rated_matches = 0usize;
@@ -553,6 +655,14 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
             );
         }
 
+        let verified_ext_ids: Vec<&str> = raw_by_id
+            .values()
+            .filter(|(_, _, status)| status == "verified")
+            .map(|(ext_id, _, _)| ext_id.as_str())
+            .collect();
+        let mut features_by_game =
+            load_batch_match_features(&mut tx, &verified_ext_ids, &old_id_to_ext).await?;
+
         let mut new_nations: Vec<(i64, String)> = Vec::new();
         let mut new_players: Vec<PendingNewPlayer> = Vec::new();
         let mut participant_rows: Vec<PendingParticipantRow> = Vec::new();
@@ -579,7 +689,7 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
             };
 
             let full_features = if telemetry_status == "verified" {
-                load_match_features(&mut tx, &ext_id).await?
+                features_by_game.remove(&ext_id).unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -611,14 +721,21 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
             let active_humans = contributions.iter().filter(|c| !c.is_afk).count();
             let match_day = utc_day_str(&parsed.started_at);
             let size_bucket = elo_v2::lobby_size_bucket(active_humans);
-            let lobby_offset = get_or_freeze_daily_offset(
-                &mut tx,
-                &match_day,
-                &parsed.difficulty,
-                size_bucket,
-                cfg,
-            )
-            .await?;
+            let offset_key = (match_day.clone(), parsed.difficulty.clone(), size_bucket);
+            let lobby_offset = if let Some(&cached) = daily_offset_cache.get(&offset_key) {
+                cached
+            } else {
+                let computed = get_or_freeze_daily_offset(
+                    &mut tx,
+                    &match_day,
+                    &parsed.difficulty,
+                    size_bucket,
+                    cfg,
+                )
+                .await?;
+                daily_offset_cache.insert(offset_key, computed);
+                computed
+            };
 
             let mut current_ratings: HashMap<String, V2PlayerRatingState> =
                 HashMap::with_capacity(contributions.len());
@@ -772,8 +889,13 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
                     existing.updated_at = parsed.ended_at.clone();
                     existing.id
                 } else {
-                    let pid = next_player_id;
-                    next_player_id += 1;
+                    let pid = if let Some(&stable) = ext_to_stable_id.get(&p.external_id) {
+                        stable
+                    } else {
+                        let id = next_player_id;
+                        next_player_id += 1;
+                        id
+                    };
                     let mut st = V2PlayerRatingState::with_config(&p.external_id, cfg);
                     st.rating = upd.rating_after;
                     st.rd = upd.rd_after;
@@ -938,29 +1060,44 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
 
     let mut nation_members: HashMap<i64, Vec<(f64, f64, i64, i64)>> = HashMap::new();
     let mut nation_updated: HashMap<i64, String> = HashMap::new();
+    let final_players: Vec<_> = players_by_ext.iter().collect();
+    for batch in final_players.chunks(70) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO players (id, external_id, handle, clan_tag, nation_id, region, rating, rd, last_delta, wins, losses, streak, games_played, updated_at) ",
+        );
+        qb.push_values(batch, |mut b, (ext_id, rp)| {
+            b.push_bind(rp.id)
+                .push_bind(*ext_id)
+                .push_bind(&rp.handle)
+                .push_bind(&rp.clan_tag)
+                .push_bind(rp.nation_id)
+                .push_bind("GLOBAL")
+                .push_bind(rp.state.rating)
+                .push_bind(rp.state.rd)
+                .push_bind(rp.last_delta)
+                .push_bind(rp.state.wins)
+                .push_bind(rp.state.losses)
+                .push_bind(rp.state.streak)
+                .push_bind(rp.state.games_played)
+                .push_bind(&rp.updated_at);
+        });
+        qb.push(
+            " ON CONFLICT(id) DO UPDATE SET
+                handle = excluded.handle,
+                clan_tag = excluded.clan_tag,
+                nation_id = excluded.nation_id,
+                rating = excluded.rating,
+                rd = excluded.rd,
+                last_delta = excluded.last_delta,
+                wins = excluded.wins,
+                losses = excluded.losses,
+                streak = excluded.streak,
+                games_played = excluded.games_played,
+                updated_at = excluded.updated_at",
+        );
+        qb.build().execute(&mut *tx).await?;
+    }
     for rp in players_by_ext.values() {
-        sqlx::query(
-            "UPDATE players
-             SET handle = ?1, clan_tag = ?2, nation_id = ?3,
-                 rating = ?4, rd = ?5, last_delta = ?6, wins = ?7, losses = ?8,
-                 streak = ?9, games_played = ?10, updated_at = ?11
-             WHERE id = ?12",
-        )
-        .bind(&rp.handle)
-        .bind(&rp.clan_tag)
-        .bind(rp.nation_id)
-        .bind(rp.state.rating)
-        .bind(rp.state.rd)
-        .bind(rp.last_delta)
-        .bind(rp.state.wins)
-        .bind(rp.state.losses)
-        .bind(rp.state.streak)
-        .bind(rp.state.games_played)
-        .bind(&rp.updated_at)
-        .bind(rp.id)
-        .execute(&mut *tx)
-        .await?;
-
         if let Some(nid) = rp.nation_id {
             nation_members.entry(nid).or_default().push((
                 rp.state.rating,
@@ -1063,6 +1200,21 @@ pub async fn replay_all_matches_with_config(
         .map(|r| (r.get("id"), r.get("openfront_numeric_id")))
         .collect();
 
+    // Preserve existing `players.id` values across legacy tuner replays too so `player_features.player_id` stays valid.
+    let existing_player_rows = sqlx::query("SELECT id, external_id FROM players")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut ext_to_stable_id: HashMap<String, i64> =
+        HashMap::with_capacity(existing_player_rows.len());
+    let mut max_existing_player_id: i64 = 0;
+    for r in existing_player_rows {
+        let pid: i64 = r.get("id");
+        if pid > max_existing_player_id {
+            max_existing_player_id = pid;
+        }
+        ext_to_stable_id.insert(r.get("external_id"), pid);
+    }
+
     sqlx::query("DELETE FROM rating_history")
         .execute(&mut *tx)
         .await?;
@@ -1075,7 +1227,7 @@ pub async fn replay_all_matches_with_config(
     let mut nations_by_tag: HashMap<String, i64> = HashMap::new();
     let mut players_by_ext: HashMap<String, ReplayPlayer> = HashMap::new();
     let mut next_nation_id: i64 = 1;
-    let mut next_player_id: i64 = 1;
+    let mut next_player_id: i64 = max_existing_player_id + 1;
 
     let mut total_matches = 0usize;
     let mut rated_matches = 0usize;
@@ -1195,8 +1347,13 @@ pub async fn replay_all_matches_with_config(
                     existing.updated_at = parsed.ended_at.clone();
                     existing.id
                 } else {
-                    let pid = next_player_id;
-                    next_player_id += 1;
+                    let pid = if let Some(&stable) = ext_to_stable_id.get(&p.external_id) {
+                        stable
+                    } else {
+                        let id = next_player_id;
+                        next_player_id += 1;
+                        id
+                    };
                     let mut st = PlayerRatingState::with_config(&p.external_id, cfg);
                     st.rating = upd.rating_after;
                     st.rd = upd.rd_after;
@@ -1330,29 +1487,44 @@ pub async fn replay_all_matches_with_config(
     // Finalize all player standings in SQLite.
     let mut nation_members: HashMap<i64, Vec<(f64, f64, i64, i64)>> = HashMap::new();
     let mut nation_updated: HashMap<i64, String> = HashMap::new();
+    let final_players: Vec<_> = players_by_ext.iter().collect();
+    for batch in final_players.chunks(70) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO players (id, external_id, handle, clan_tag, nation_id, region, rating, rd, last_delta, wins, losses, streak, games_played, updated_at) ",
+        );
+        qb.push_values(batch, |mut b, (ext_id, rp)| {
+            b.push_bind(rp.id)
+                .push_bind(*ext_id)
+                .push_bind(&rp.handle)
+                .push_bind(&rp.clan_tag)
+                .push_bind(rp.nation_id)
+                .push_bind("GLOBAL")
+                .push_bind(rp.state.rating)
+                .push_bind(rp.state.rd)
+                .push_bind(rp.last_delta)
+                .push_bind(rp.state.wins)
+                .push_bind(rp.state.losses)
+                .push_bind(rp.state.streak)
+                .push_bind(rp.state.games_played)
+                .push_bind(&rp.updated_at);
+        });
+        qb.push(
+            " ON CONFLICT(id) DO UPDATE SET
+                handle = excluded.handle,
+                clan_tag = excluded.clan_tag,
+                nation_id = excluded.nation_id,
+                rating = excluded.rating,
+                rd = excluded.rd,
+                last_delta = excluded.last_delta,
+                wins = excluded.wins,
+                losses = excluded.losses,
+                streak = excluded.streak,
+                games_played = excluded.games_played,
+                updated_at = excluded.updated_at",
+        );
+        qb.build().execute(&mut *tx).await?;
+    }
     for rp in players_by_ext.values() {
-        sqlx::query(
-            "UPDATE players
-             SET handle = ?1, clan_tag = ?2, nation_id = ?3,
-                 rating = ?4, rd = ?5, last_delta = ?6, wins = ?7, losses = ?8,
-                 streak = ?9, games_played = ?10, updated_at = ?11
-             WHERE id = ?12",
-        )
-        .bind(&rp.handle)
-        .bind(&rp.clan_tag)
-        .bind(rp.nation_id)
-        .bind(rp.state.rating)
-        .bind(rp.state.rd)
-        .bind(rp.last_delta)
-        .bind(rp.state.wins)
-        .bind(rp.state.losses)
-        .bind(rp.state.streak)
-        .bind(rp.state.games_played)
-        .bind(&rp.updated_at)
-        .bind(rp.id)
-        .execute(&mut *tx)
-        .await?;
-
         if let Some(nid) = rp.nation_id {
             nation_members.entry(nid).or_default().push((
                 rp.state.rating,
@@ -2735,7 +2907,18 @@ pub async fn purge_deleted_players(
         }
     }
 
-    // 4. Delete player rows (FK cascade removes `match_participants` & `rating_history`).
+    // 4. Delete player_features & player rows (FK cascade removes `match_participants`, `rating_history`, `role_ladders`).
+    for chunk in player_ids.chunks(400) {
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("DELETE FROM player_features WHERE player_id IN (");
+        let mut sep = qb.separated(", ");
+        for pid in chunk {
+            sep.push_bind(*pid);
+        }
+        sep.push_unseparated(")");
+        qb.build().execute(&mut *tx).await?;
+    }
+
     let mut players_deleted = 0usize;
     for chunk in player_ids.chunks(400) {
         let mut qb = QueryBuilder::<Sqlite>::new("DELETE FROM players WHERE id IN (");
@@ -2844,6 +3027,25 @@ pub struct ReplayRecentMatchRow {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReplayWorkerSummary {
+    pub label: String,
+    pub platform: String,
+    pub mode: String,
+    pub concurrency: i64,
+    pub current_commit: Option<String>,
+    pub current_map: Option<String>,
+    pub status: String,
+    pub active_leases: i64,
+    pub verified_count: i64,
+    pub desync_count: i64,
+    pub failed_count: i64,
+    pub matches_per_min: f64,
+    pub openfront_req_budget: i64,
+    pub last_heartbeat_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReplayEngineStatus {
     pub server_time: String,
     pub total_matches: i64,
@@ -2852,11 +3054,14 @@ pub struct ReplayEngineStatus {
     pub desync: i64,
     pub unsupported: i64,
     pub failed: i64,
+    pub leased_count: i64,
     pub full_mode_matches: i64,
     pub lite_mode_matches: i64,
     pub player_features_rows: i64,
     pub telemetry_coverage_pct: f64,
     pub desync_rate_pct: f64,
+    pub aggregate_matches_per_min: f64,
+    pub active_workers: Vec<ReplayWorkerSummary>,
     pub commits: Vec<ReplayEngineCommitRow>,
     pub recent_processed: Vec<ReplayRecentMatchRow>,
 }
@@ -2864,6 +3069,10 @@ pub struct ReplayEngineStatus {
 pub async fn get_replay_engine_status(
     pool: &SqlitePool,
 ) -> Result<ReplayEngineStatus, sqlx::Error> {
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let active_cutoff = (Utc::now() - ChronoDuration::seconds(180))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
     let counts = sqlx::query(
         "SELECT
             (SELECT COUNT(*) FROM matches) AS total_matches,
@@ -2872,10 +3081,12 @@ pub async fn get_replay_engine_status(
             (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'desync') AS desync_cnt,
             (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'unsupported') AS unsupported_cnt,
             (SELECT COUNT(*) FROM matches WHERE telemetry_status = 'failed') AS failed_cnt,
+            (SELECT COUNT(*) FROM replay_leases WHERE lease_expires_at > ?1) AS leased_cnt,
             (SELECT COUNT(*) FROM matches WHERE elo_mode = 'full') AS full_cnt,
             (SELECT COUNT(*) FROM matches WHERE elo_mode != 'full') AS lite_cnt,
             (SELECT COUNT(*) FROM player_features) AS features_cnt",
     )
+    .bind(&now_iso)
     .fetch_one(pool)
     .await?;
 
@@ -2885,6 +3096,7 @@ pub async fn get_replay_engine_status(
     let desync: i64 = counts.get("desync_cnt");
     let unsupported: i64 = counts.get("unsupported_cnt");
     let failed: i64 = counts.get("failed_cnt");
+    let leased_count: i64 = counts.get("leased_cnt");
     let processed = verified + desync + failed;
 
     let telemetry_coverage_pct = if total_matches > 0 {
@@ -2897,6 +3109,61 @@ pub async fn get_replay_engine_status(
     } else {
         0.0
     };
+
+    let worker_rows = sqlx::query(
+        "SELECT
+            rw.label, rw.platform, rw.mode, rw.concurrency,
+            rw.current_commit, rw.current_map, rw.status,
+            (SELECT COUNT(*) FROM replay_leases rl WHERE rl.worker_id = rw.worker_id AND rl.lease_expires_at > ?1) AS live_leases,
+            rw.verified_count, rw.desync_count, rw.failed_count,
+            rw.matches_per_min, rw.openfront_req_budget, rw.last_heartbeat_at
+         FROM replay_workers rw
+         WHERE rw.last_heartbeat_at >= ?2 OR rw.status = 'active'
+         ORDER BY CASE WHEN rw.last_heartbeat_at >= ?2 AND rw.status = 'active' THEN 0 ELSE 1 END,
+                  rw.matches_per_min DESC, rw.last_heartbeat_at DESC
+         LIMIT 32",
+    )
+    .bind(&now_iso)
+    .bind(&active_cutoff)
+    .fetch_all(pool)
+    .await?;
+
+    let mut aggregate_matches_per_min = 0.0_f64;
+    let active_workers: Vec<ReplayWorkerSummary> = worker_rows
+        .into_iter()
+        .map(|r| {
+            let last_hb: String = r.get("last_heartbeat_at");
+            let raw_status: String = r.get("status");
+            let is_live = raw_status == "active" && last_hb >= active_cutoff;
+            let status = if is_live {
+                "active".to_string()
+            } else if raw_status == "paused" && last_hb >= active_cutoff {
+                "paused".to_string()
+            } else {
+                "offline".to_string()
+            };
+            let rate: f64 = r.get("matches_per_min");
+            if is_live && rate.is_finite() && rate > 0.0 {
+                aggregate_matches_per_min += rate;
+            }
+            ReplayWorkerSummary {
+                label: r.get("label"),
+                platform: r.get("platform"),
+                mode: r.get("mode"),
+                concurrency: r.get("concurrency"),
+                current_commit: r.get("current_commit"),
+                current_map: r.get("current_map"),
+                status,
+                active_leases: r.get("live_leases"),
+                verified_count: r.get("verified_count"),
+                desync_count: r.get("desync_count"),
+                failed_count: r.get("failed_count"),
+                matches_per_min: elo_v2::round2(rate.max(0.0)),
+                openfront_req_budget: r.get("openfront_req_budget"),
+                last_heartbeat_at: last_hb,
+            }
+        })
+        .collect();
 
     let commit_rows = sqlx::query(
         "SELECT
@@ -2957,21 +3224,1159 @@ pub async fn get_replay_engine_status(
         .collect();
 
     Ok(ReplayEngineStatus {
-        server_time: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        server_time: now_iso,
         total_matches,
         pending,
         verified,
         desync,
         unsupported,
         failed,
+        leased_count,
         full_mode_matches: counts.get("full_cnt"),
         lite_mode_matches: counts.get("lite_cnt"),
         player_features_rows: counts.get("features_cnt"),
         telemetry_coverage_pct,
         desync_rate_pct,
+        aggregate_matches_per_min: elo_v2::round2(aggregate_matches_per_min),
+        active_workers,
         commits,
         recent_processed,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Distributed Multi-Server Replay Coordinator (Lease Queue & Heartbeats)
+// ---------------------------------------------------------------------------
+
+const LEASE_TTL_SECS: i64 = 600;
+const WORKER_ACTIVE_WINDOW_SECS: i64 = 150;
+const MIN_SHARED_WORKER_BUDGET: i64 = 4;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerClaimRequest {
+    pub worker_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default = "default_one_i64")]
+    pub concurrency: i64,
+    #[serde(default = "default_true_bool")]
+    pub shared_api_key: bool,
+    #[serde(default)]
+    pub max_req_per_10s: Option<i64>,
+    #[serde(default)]
+    pub preferred_commit: Option<String>,
+    #[serde(default)]
+    pub preferred_map: Option<String>,
+    #[serde(default)]
+    pub ready_commits: Vec<String>,
+    #[serde(default)]
+    pub skip_commits: Vec<String>,
+    #[serde(default)]
+    pub batch_size: Option<i64>,
+    #[serde(default)]
+    pub matches_per_min: Option<f64>,
+}
+
+fn default_one_i64() -> i64 {
+    1
+}
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedMatchItem {
+    pub game_id: String,
+    pub map: String,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerClaimResponse {
+    pub lease_expires_at: String,
+    pub commit: Option<String>,
+    pub next_commit_hint: Option<String>,
+    pub matches: Vec<ClaimedMatchItem>,
+    pub openfront_req_per_10s: i64,
+    pub cooldown_ms: i64,
+    pub pending_total: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerHeartbeatRequest {
+    pub worker_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub concurrency: Option<i64>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub current_commit: Option<String>,
+    #[serde(default)]
+    pub current_map: Option<String>,
+    #[serde(default)]
+    pub active_game_ids: Vec<String>,
+    #[serde(default)]
+    pub matches_per_min: Option<f64>,
+    #[serde(default)]
+    pub rate_limit_cooldown_ms: Option<i64>,
+    #[serde(default)]
+    pub shared_api_key: Option<bool>,
+    #[serde(default)]
+    pub max_req_per_10s: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerHeartbeatResponse {
+    pub ok: bool,
+    pub lease_expires_at: String,
+    pub extended_leases: i64,
+    pub openfront_req_per_10s: i64,
+    pub cooldown_ms: i64,
+    pub pending_total: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SubmittedPlayerFeature {
+    pub public_id: String,
+    #[serde(default)]
+    pub is_afk: i64,
+    #[serde(default)]
+    pub survival_secs: i64,
+    #[serde(default)]
+    pub early_death_legit: i64,
+    #[serde(default)]
+    pub troops_gen: i64,
+    #[serde(default)]
+    pub troops_sent_net: i64,
+    #[serde(default)]
+    pub troops_sent_qual: i64,
+    #[serde(default)]
+    pub troops_recv: i64,
+    #[serde(default)]
+    pub gold_gen: i64,
+    #[serde(default)]
+    pub gold_sent_net: i64,
+    #[serde(default)]
+    pub gold_sent_qual: i64,
+    #[serde(default)]
+    pub gold_recv: i64,
+    #[serde(default)]
+    pub allied_rail_gold: i64,
+    #[serde(default)]
+    pub allied_trade_gold: i64,
+    #[serde(default)]
+    pub nation_kills_milli: i64,
+    #[serde(default)]
+    pub nation_spawnkills_milli: i64,
+    #[serde(default)]
+    pub bot_kills: i64,
+    #[serde(default)]
+    pub nation_troops_killed: i64,
+    #[serde(default)]
+    pub tank_score: i64,
+    #[serde(default)]
+    pub enemy_assets: i64,
+    #[serde(default)]
+    pub naval_denial: i64,
+    #[serde(default)]
+    pub warships_built: i64,
+    #[serde(default)]
+    pub warship_effectiveness: i64,
+    #[serde(default)]
+    pub net_enemy_nuke_dmg: i64,
+    #[serde(default)]
+    pub sams_teammate: i64,
+    #[serde(default)]
+    pub units_built: i64,
+    #[serde(default)]
+    pub structures_fed_milli: i64,
+    #[serde(default)]
+    pub peak_tiles: i64,
+    #[serde(default)]
+    pub active_ticks: i64,
+    #[serde(default)]
+    pub unbordered_cap_ticks: i64,
+    #[serde(default)]
+    pub unbordered_regen_waste: i64,
+    #[serde(default)]
+    pub killed_at: Option<i64>,
+    #[serde(default)]
+    pub betrayals: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmittedMatchResult {
+    pub game_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub spawn_phase_end: Option<i64>,
+    #[serde(default)]
+    pub garbage_time_tick: Option<i64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub features: Vec<SubmittedPlayerFeature>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerSubmitRequest {
+    pub worker_id: String,
+    #[serde(default)]
+    pub matches_per_min: Option<f64>,
+    pub results: Vec<SubmittedMatchResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerSubmitResponse {
+    pub accepted: usize,
+    pub skipped: usize,
+    pub feature_rows: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerReleaseRequest {
+    pub worker_id: String,
+    #[serde(default)]
+    pub game_ids: Vec<String>,
+    #[serde(default)]
+    pub mark_offline: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerReleaseResponse {
+    pub released: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerCommitStatusRequest {
+    pub worker_id: String,
+    pub git_commit: String,
+    pub status: String,
+    #[serde(default)]
+    pub is_local_vm: bool,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub permanent: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerRequeueRequest {
+    #[serde(default)]
+    pub statuses: Vec<String>,
+    #[serde(default)]
+    pub git_commit: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerRequeueResponse {
+    pub requeued: i64,
+}
+
+fn sanitize_label(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+        .take(40)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+struct WorkerBudgetParams<'a> {
+    worker_id: &'a str,
+    shared_api_key: bool,
+    concurrency: i64,
+    local_cap: Option<i64>,
+    global_max_req_per_10s: i64,
+    active_cutoff: &'a str,
+    now: DateTime<Utc>,
+}
+
+async fn compute_worker_budget_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    params: &WorkerBudgetParams<'_>,
+) -> Result<(i64, i64), sqlx::Error> {
+    let cap = params.local_cap.unwrap_or(180).clamp(1, 180);
+    if !params.shared_api_key {
+        return Ok((cap, 0));
+    }
+
+    let rows = sqlx::query(
+        "SELECT worker_id, concurrency, rate_limit_until
+         FROM replay_workers
+         WHERE shared_api_key = 1 AND status = 'active' AND last_heartbeat_at >= ?1",
+    )
+    .bind(params.active_cutoff)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut total_weight: i64 = 0;
+    let mut self_seen = false;
+    let mut max_cooldown_ms: i64 = 0;
+    for r in rows {
+        let wid: String = r.get("worker_id");
+        let conc: i64 = r.get::<i64, _>("concurrency").max(1);
+        total_weight += conc;
+        if wid == params.worker_id {
+            self_seen = true;
+        }
+        if let Some(until_str) = r.get::<Option<String>, _>("rate_limit_until")
+            && let Ok(dt) = DateTime::parse_from_rfc3339(&until_str)
+        {
+            let diff_ms = (dt.with_timezone(&Utc) - params.now).num_milliseconds();
+            if diff_ms > max_cooldown_ms {
+                max_cooldown_ms = diff_ms;
+            }
+        }
+    }
+    if !self_seen {
+        total_weight += params.concurrency.max(1);
+    }
+    let share = ((params.global_max_req_per_10s.max(MIN_SHARED_WORKER_BUDGET) as f64)
+        * (params.concurrency.max(1) as f64 / total_weight.max(1) as f64))
+        .floor() as i64;
+    let budget = share.max(MIN_SHARED_WORKER_BUDGET).min(cap);
+    Ok((budget, max_cooldown_ms.max(0)))
+}
+
+pub async fn claim_replay_batch(
+    pool: &SqlitePool,
+    req: &WorkerClaimRequest,
+    global_max_req_per_10s: i64,
+) -> Result<WorkerClaimResponse, sqlx::Error> {
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let expires_iso = (now + ChronoDuration::seconds(LEASE_TTL_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let active_cutoff = (now - ChronoDuration::seconds(WORKER_ACTIVE_WINDOW_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let worker_id = sanitize_label(&req.worker_id, "worker");
+    let label = sanitize_label(&req.label, &worker_id);
+    let platform = sanitize_label(&req.platform, "unknown");
+    let transport = sanitize_label(&req.transport, "http");
+    let mode = if req.mode.eq_ignore_ascii_case("live-edge") {
+        "live-edge"
+    } else {
+        "backfill"
+    };
+    let concurrency = req.concurrency.clamp(1, 64);
+
+    let mut tx = pool.begin().await?;
+
+    // 1. Reclaim expired leases and mark stale workers offline.
+    sqlx::query("DELETE FROM replay_leases WHERE lease_expires_at <= ?1")
+        .bind(&now_iso)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE replay_workers
+         SET status = 'offline', active_leases = 0
+         WHERE status = 'active' AND last_heartbeat_at < ?1 AND worker_id != ?2",
+    )
+    .bind(&active_cutoff)
+    .bind(&worker_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // 2. Summarize unclaimed pending matches per commit (excluding permanently NEEDS_ADAPTER commits).
+    let commit_rows = sqlx::query(
+        "SELECT
+            m.git_commit AS git_commit,
+            COUNT(*) AS unclaimed_cnt,
+            MAX(m.started_at) AS latest_started_at,
+            (SELECT COUNT(DISTINCT rl2.worker_id)
+             FROM replay_leases rl2
+             WHERE rl2.git_commit = m.git_commit AND rl2.worker_id != ?1) AS other_workers
+         FROM matches m
+         LEFT JOIN replay_leases rl ON rl.game_id = m.external_id
+         LEFT JOIN engine_commits ec ON ec.git_commit = m.git_commit
+         WHERE m.telemetry_status = 'pending'
+           AND m.git_commit IS NOT NULL AND m.git_commit != ''
+           AND rl.game_id IS NULL
+           AND COALESCE(ec.status, 'PENDING') != 'NEEDS_ADAPTER'
+         GROUP BY m.git_commit
+         ORDER BY latest_started_at DESC, unclaimed_cnt DESC",
+    )
+    .bind(&worker_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let skip_set: HashSet<&str> = req.skip_commits.iter().map(String::as_str).collect();
+    let ready_set: HashSet<&str> = req.ready_commits.iter().map(String::as_str).collect();
+
+    struct CommitCandidate {
+        commit: String,
+        unclaimed: i64,
+        latest_started_at: String,
+        other_workers: i64,
+    }
+    let candidates: Vec<CommitCandidate> = commit_rows
+        .into_iter()
+        .map(|r| CommitCandidate {
+            commit: r.get("git_commit"),
+            unclaimed: r.get("unclaimed_cnt"),
+            latest_started_at: r.get("latest_started_at"),
+            other_workers: r.get("other_workers"),
+        })
+        .filter(|c| !skip_set.contains(c.commit.as_str()))
+        .collect();
+
+    let pending_total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM matches WHERE telemetry_status = 'pending'")
+            .fetch_one(&mut *tx)
+            .await?;
+
+    // Choose optimal commit for this worker.
+    let chosen: Option<&CommitCandidate> = if mode == "live-edge" {
+        // Always prioritize newest live commit first so today's matches verify within ~60s.
+        candidates.first()
+    } else if let Some(pref) = req.preferred_commit.as_deref()
+        && let Some(found) = candidates.iter().find(|c| c.commit == pref)
+    {
+        Some(found)
+    } else if let Some(found) = candidates
+        .iter()
+        .filter(|c| ready_set.contains(c.commit.as_str()))
+        .max_by(|a, b| a.latest_started_at.cmp(&b.latest_started_at))
+    {
+        Some(found)
+    } else {
+        // Prefer newest commit that isn't a small tail (<150) already being finished by another worker.
+        candidates
+            .iter()
+            .find(|c| c.other_workers == 0 || c.unclaimed >= 150)
+            .or_else(|| candidates.first())
+    };
+
+    let (budget, cooldown_ms) = compute_worker_budget_tx(
+        &mut tx,
+        &WorkerBudgetParams {
+            worker_id: &worker_id,
+            shared_api_key: req.shared_api_key,
+            concurrency,
+            local_cap: req.max_req_per_10s,
+            global_max_req_per_10s,
+            active_cutoff: &active_cutoff,
+            now,
+        },
+    )
+    .await?;
+
+    let mut claimed = Vec::new();
+    let mut chosen_commit: Option<String> = None;
+    let mut chosen_map: Option<String> = None;
+    let mut next_commit_hint: Option<String> = None;
+
+    if let Some(cand) = chosen {
+        chosen_commit = Some(cand.commit.clone());
+        let requested_batch = req
+            .batch_size
+            .unwrap_or_else(|| (concurrency * 8).clamp(8, 120))
+            .clamp(2, 200);
+        // Dynamic tail shrinking so slow workers don't hoard the tail of a commit.
+        let total_workers_on_commit = cand.other_workers + 1;
+        let effective_batch = if cand.unclaimed <= requested_batch * total_workers_on_commit {
+            ((cand.unclaimed + total_workers_on_commit - 1) / total_workers_on_commit)
+                .clamp(2, requested_batch)
+        } else {
+            requested_batch
+        };
+
+        let pref_map = req.preferred_map.as_deref().unwrap_or("");
+        let match_rows = sqlx::query(
+            "SELECT m.external_id, m.map, m.started_at
+             FROM matches m
+             LEFT JOIN replay_leases rl ON rl.game_id = m.external_id
+             WHERE m.telemetry_status = 'pending'
+               AND m.git_commit = ?1
+               AND rl.game_id IS NULL
+             ORDER BY CASE WHEN ?2 != '' AND m.map = ?2 THEN 0 ELSE 1 END,
+                      m.map ASC,
+                      m.started_at ASC
+             LIMIT ?3",
+        )
+        .bind(&cand.commit)
+        .bind(pref_map)
+        .bind(effective_batch)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for r in match_rows {
+            let game_id: String = r.get("external_id");
+            let map: String = r.get("map");
+            let started_at: String = r.get("started_at");
+            if chosen_map.is_none() {
+                chosen_map = Some(map.clone());
+            }
+            claimed.push(ClaimedMatchItem {
+                game_id,
+                map,
+                started_at,
+            });
+        }
+
+        for chunk in claimed.chunks(100) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "INSERT OR REPLACE INTO replay_leases (game_id, worker_id, git_commit, map, claimed_at, lease_expires_at) ",
+            );
+            qb.push_values(chunk, |mut b, item| {
+                b.push_bind(&item.game_id)
+                    .push_bind(&worker_id)
+                    .push_bind(&cand.commit)
+                    .push_bind(&item.map)
+                    .push_bind(&now_iso)
+                    .push_bind(&expires_iso);
+            });
+            qb.build().execute(&mut *tx).await?;
+        }
+
+        // Pre-warm hint when the chosen commit is nearing completion.
+        let remaining_after = cand.unclaimed - claimed.len() as i64;
+        if remaining_after < effective_batch * 2 {
+            next_commit_hint = candidates
+                .iter()
+                .find(|c| c.commit != cand.commit && (c.other_workers == 0 || c.unclaimed >= 150))
+                .or_else(|| candidates.iter().find(|c| c.commit != cand.commit))
+                .map(|c| c.commit.clone());
+        }
+    }
+
+    let live_leases: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM replay_leases WHERE worker_id = ?1")
+            .bind(&worker_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let rate = req
+        .matches_per_min
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+
+    sqlx::query(
+        "INSERT INTO replay_workers (
+            worker_id, label, platform, transport, mode, concurrency, shared_api_key,
+            current_commit, current_map, status, active_leases,
+            matches_per_min, openfront_req_budget, last_heartbeat_at, started_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10, ?11, ?12, ?13, ?13)
+         ON CONFLICT(worker_id) DO UPDATE SET
+            label = excluded.label,
+            platform = excluded.platform,
+            transport = excluded.transport,
+            mode = excluded.mode,
+            concurrency = excluded.concurrency,
+            shared_api_key = excluded.shared_api_key,
+            current_commit = COALESCE(excluded.current_commit, replay_workers.current_commit),
+            current_map = COALESCE(excluded.current_map, replay_workers.current_map),
+            status = 'active',
+            active_leases = excluded.active_leases,
+            matches_per_min = CASE WHEN excluded.matches_per_min > 0 THEN excluded.matches_per_min ELSE replay_workers.matches_per_min END,
+            openfront_req_budget = excluded.openfront_req_budget,
+            last_heartbeat_at = excluded.last_heartbeat_at",
+    )
+    .bind(&worker_id)
+    .bind(&label)
+    .bind(&platform)
+    .bind(&transport)
+    .bind(mode)
+    .bind(concurrency)
+    .bind(if req.shared_api_key { 1_i64 } else { 0_i64 })
+    .bind(&chosen_commit)
+    .bind(&chosen_map)
+    .bind(live_leases)
+    .bind(rate)
+    .bind(budget)
+    .bind(&now_iso)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(WorkerClaimResponse {
+        lease_expires_at: expires_iso,
+        commit: chosen_commit,
+        next_commit_hint,
+        matches: claimed,
+        openfront_req_per_10s: budget,
+        cooldown_ms,
+        pending_total,
+    })
+}
+
+pub async fn heartbeat_replay_worker(
+    pool: &SqlitePool,
+    req: &WorkerHeartbeatRequest,
+    global_max_req_per_10s: i64,
+) -> Result<WorkerHeartbeatResponse, sqlx::Error> {
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let expires_iso = (now + ChronoDuration::seconds(LEASE_TTL_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let active_cutoff = (now - ChronoDuration::seconds(WORKER_ACTIVE_WINDOW_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let worker_id = sanitize_label(&req.worker_id, "worker");
+
+    let mut tx = pool.begin().await?;
+
+    let mut extended: i64 = 0;
+    if !req.active_game_ids.is_empty() {
+        for chunk in req.active_game_ids.chunks(200) {
+            let mut qb =
+                QueryBuilder::<Sqlite>::new("UPDATE replay_leases SET lease_expires_at = ");
+            qb.push_bind(&expires_iso)
+                .push(" WHERE worker_id = ")
+                .push_bind(&worker_id)
+                .push(" AND game_id IN (");
+            let mut sep = qb.separated(", ");
+            for gid in chunk {
+                sep.push_bind(gid);
+            }
+            sep.push_unseparated(")");
+            let res = qb.build().execute(&mut *tx).await?;
+            extended += res.rows_affected() as i64;
+        }
+    } else {
+        let res =
+            sqlx::query("UPDATE replay_leases SET lease_expires_at = ?1 WHERE worker_id = ?2")
+                .bind(&expires_iso)
+                .bind(&worker_id)
+                .execute(&mut *tx)
+                .await?;
+        extended = res.rows_affected() as i64;
+    }
+
+    let rate_limit_until = req.rate_limit_cooldown_ms.filter(|ms| *ms > 0).map(|ms| {
+        (now + ChronoDuration::milliseconds(ms.min(120_000)))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
+
+    let existing = sqlx::query(
+        "SELECT concurrency, shared_api_key, status FROM replay_workers WHERE worker_id = ?1",
+    )
+    .bind(&worker_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let concurrency = req
+        .concurrency
+        .or_else(|| existing.as_ref().map(|r| r.get::<i64, _>("concurrency")))
+        .unwrap_or(1)
+        .clamp(1, 64);
+    let shared_api_key = req
+        .shared_api_key
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|r| r.get::<i64, _>("shared_api_key") != 0)
+        })
+        .unwrap_or(true);
+    let status = match req.status.as_deref() {
+        Some("paused") => "paused",
+        Some("offline") | Some("stopped") => "offline",
+        _ => "active",
+    };
+
+    let (budget, cooldown_ms) = compute_worker_budget_tx(
+        &mut tx,
+        &WorkerBudgetParams {
+            worker_id: &worker_id,
+            shared_api_key,
+            concurrency,
+            local_cap: req.max_req_per_10s,
+            global_max_req_per_10s,
+            active_cutoff: &active_cutoff,
+            now,
+        },
+    )
+    .await?;
+
+    let live_leases: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM replay_leases WHERE worker_id = ?1")
+            .bind(&worker_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let label = req
+        .label
+        .as_deref()
+        .map(|l| sanitize_label(l, &worker_id))
+        .unwrap_or_else(|| worker_id.clone());
+
+    sqlx::query(
+        "INSERT INTO replay_workers (
+            worker_id, label, concurrency, shared_api_key, current_commit, current_map,
+            status, active_leases, matches_per_min, openfront_req_budget, rate_limit_until,
+            last_heartbeat_at, started_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+         ON CONFLICT(worker_id) DO UPDATE SET
+            label = COALESCE(NULLIF(?2, ''), replay_workers.label),
+            concurrency = ?3,
+            shared_api_key = ?4,
+            current_commit = COALESCE(?5, replay_workers.current_commit),
+            current_map = COALESCE(?6, replay_workers.current_map),
+            status = ?7,
+            active_leases = ?8,
+            matches_per_min = COALESCE(?13, replay_workers.matches_per_min),
+            openfront_req_budget = ?10,
+            rate_limit_until = COALESCE(?11, replay_workers.rate_limit_until),
+            last_heartbeat_at = ?12",
+    )
+    .bind(&worker_id)
+    .bind(&label)
+    .bind(concurrency)
+    .bind(if shared_api_key { 1_i64 } else { 0_i64 })
+    .bind(&req.current_commit)
+    .bind(&req.current_map)
+    .bind(status)
+    .bind(live_leases)
+    .bind(req.matches_per_min.unwrap_or(0.0).max(0.0))
+    .bind(budget)
+    .bind(&rate_limit_until)
+    .bind(&now_iso)
+    .bind(req.matches_per_min.filter(|v| v.is_finite() && *v >= 0.0))
+    .execute(&mut *tx)
+    .await?;
+
+    let pending_total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM matches WHERE telemetry_status = 'pending'")
+            .fetch_one(&mut *tx)
+            .await?;
+
+    tx.commit().await?;
+    Ok(WorkerHeartbeatResponse {
+        ok: true,
+        lease_expires_at: expires_iso,
+        extended_leases: extended,
+        openfront_req_per_10s: budget,
+        cooldown_ms,
+        pending_total,
+    })
+}
+
+pub async fn submit_replay_results(
+    pool: &SqlitePool,
+    req: &WorkerSubmitRequest,
+) -> Result<WorkerSubmitResponse, sqlx::Error> {
+    if req.results.is_empty() {
+        return Ok(WorkerSubmitResponse {
+            accepted: 0,
+            skipped: 0,
+            feature_rows: 0,
+        });
+    }
+
+    let worker_id = sanitize_label(&req.worker_id, "worker");
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut tx = pool.begin().await?;
+
+    // Collect distinct public_ids across the batch and resolve player_id in a single targeted query.
+    let mut distinct_pubs: HashSet<&str> = HashSet::new();
+    for item in &req.results {
+        if item.status == "verified" {
+            for f in &item.features {
+                let p = f.public_id.trim();
+                if !p.is_empty() {
+                    distinct_pubs.insert(p);
+                }
+            }
+        }
+    }
+
+    let mut pub_to_player_id: HashMap<String, i64> = HashMap::with_capacity(distinct_pubs.len());
+    let pub_vec: Vec<&str> = distinct_pubs.into_iter().collect();
+    for chunk in pub_vec.chunks(400) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT id, external_id FROM players WHERE external_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for p in chunk {
+            sep.push_bind(*p);
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        for r in rows {
+            pub_to_player_id.insert(r.get("external_id"), r.get("id"));
+        }
+    }
+
+    let mut accepted = 0usize;
+    let mut skipped = 0usize;
+    let mut feature_rows = 0usize;
+    let mut verified_inc = 0_i64;
+    let mut desync_inc = 0_i64;
+    let mut failed_inc = 0_i64;
+    let mut unsupported_inc = 0_i64;
+    let mut finished_game_ids: Vec<&str> = Vec::with_capacity(req.results.len());
+
+    for item in &req.results {
+        let status = match item.status.as_str() {
+            "verified" => "verified",
+            "desync" => "desync",
+            "unsupported" => "unsupported",
+            _ => "failed",
+        };
+        let err_short = item
+            .error
+            .as_deref()
+            .map(|s| s.trim().chars().take(240).collect::<String>());
+
+        let res = sqlx::query(
+            "UPDATE matches
+             SET telemetry_status = ?1,
+                 spawn_phase_end = COALESCE(?2, spawn_phase_end),
+                 garbage_time_tick = COALESCE(?3, garbage_time_tick),
+                 telemetry_error = ?4,
+                 telemetry_attempts = telemetry_attempts + 1,
+                 schema_ver = 2
+             WHERE external_id = ?5
+               AND telemetry_status IN ('pending', 'failed')",
+        )
+        .bind(status)
+        .bind(item.spawn_phase_end)
+        .bind(item.garbage_time_tick)
+        .bind(&err_short)
+        .bind(&item.game_id)
+        .execute(&mut *tx)
+        .await?;
+
+        finished_game_ids.push(item.game_id.as_str());
+
+        if res.rows_affected() == 0 {
+            skipped += 1;
+            continue;
+        }
+        accepted += 1;
+        match status {
+            "verified" => verified_inc += 1,
+            "desync" => desync_inc += 1,
+            "unsupported" => unsupported_inc += 1,
+            _ => failed_inc += 1,
+        }
+
+        if status == "verified" && !item.features.is_empty() {
+            let resolved: Vec<(i64, &SubmittedPlayerFeature)> = item
+                .features
+                .iter()
+                .filter_map(|f| {
+                    pub_to_player_id
+                        .get(f.public_id.trim())
+                        .copied()
+                        .map(|pid| (pid, f))
+                })
+                .collect();
+
+            for batch in resolved.chunks(25) {
+                let mut qb = QueryBuilder::<Sqlite>::new(
+                    "INSERT OR REPLACE INTO player_features (
+                        game_id, player_id, is_afk, survival_secs, early_death_legit,
+                        troops_gen, troops_sent_net, troops_sent_qual, troops_recv,
+                        gold_gen, gold_sent_net, gold_sent_qual, gold_recv,
+                        allied_rail_gold, allied_trade_gold,
+                        nation_kills_milli, nation_spawnkills_milli, bot_kills,
+                        nation_troops_killed, tank_score, enemy_assets, naval_denial,
+                        warships_built, warship_effectiveness,
+                        net_enemy_nuke_dmg, sams_teammate, units_built, structures_fed_milli,
+                        peak_tiles, active_ticks, unbordered_cap_ticks, unbordered_regen_waste,
+                        killed_at, betrayals
+                    ) ",
+                );
+                qb.push_values(batch, |mut b, (pid, f)| {
+                    b.push_bind(&item.game_id)
+                        .push_bind(*pid)
+                        .push_bind(f.is_afk)
+                        .push_bind(f.survival_secs)
+                        .push_bind(f.early_death_legit)
+                        .push_bind(f.troops_gen)
+                        .push_bind(f.troops_sent_net)
+                        .push_bind(f.troops_sent_qual)
+                        .push_bind(f.troops_recv)
+                        .push_bind(f.gold_gen)
+                        .push_bind(f.gold_sent_net)
+                        .push_bind(f.gold_sent_qual)
+                        .push_bind(f.gold_recv)
+                        .push_bind(f.allied_rail_gold)
+                        .push_bind(f.allied_trade_gold)
+                        .push_bind(f.nation_kills_milli)
+                        .push_bind(f.nation_spawnkills_milli)
+                        .push_bind(f.bot_kills)
+                        .push_bind(f.nation_troops_killed)
+                        .push_bind(f.tank_score)
+                        .push_bind(f.enemy_assets)
+                        .push_bind(f.naval_denial)
+                        .push_bind(f.warships_built)
+                        .push_bind(f.warship_effectiveness)
+                        .push_bind(f.net_enemy_nuke_dmg)
+                        .push_bind(f.sams_teammate)
+                        .push_bind(f.units_built)
+                        .push_bind(f.structures_fed_milli)
+                        .push_bind(f.peak_tiles)
+                        .push_bind(f.active_ticks)
+                        .push_bind(f.unbordered_cap_ticks)
+                        .push_bind(f.unbordered_regen_waste)
+                        .push_bind(f.killed_at)
+                        .push_bind(f.betrayals);
+                });
+                qb.build().execute(&mut *tx).await?;
+                feature_rows += batch.len();
+            }
+        }
+    }
+
+    for chunk in finished_game_ids.chunks(200) {
+        let mut qb = QueryBuilder::<Sqlite>::new("DELETE FROM replay_leases WHERE game_id IN (");
+        let mut sep = qb.separated(", ");
+        for gid in chunk {
+            sep.push_bind(*gid);
+        }
+        sep.push_unseparated(")");
+        qb.build().execute(&mut *tx).await?;
+    }
+
+    let live_leases: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM replay_leases WHERE worker_id = ?1")
+            .bind(&worker_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    sqlx::query(
+        "UPDATE replay_workers
+         SET verified_count = verified_count + ?1,
+             desync_count = desync_count + ?2,
+             failed_count = failed_count + ?3,
+             unsupported_count = unsupported_count + ?4,
+             active_leases = ?5,
+             matches_per_min = COALESCE(?6, matches_per_min),
+             last_heartbeat_at = ?7
+         WHERE worker_id = ?8",
+    )
+    .bind(verified_inc)
+    .bind(desync_inc)
+    .bind(failed_inc)
+    .bind(unsupported_inc)
+    .bind(live_leases)
+    .bind(req.matches_per_min.filter(|v| v.is_finite() && *v >= 0.0))
+    .bind(&now_iso)
+    .bind(&worker_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(WorkerSubmitResponse {
+        accepted,
+        skipped,
+        feature_rows,
+    })
+}
+
+pub async fn release_replay_leases(
+    pool: &SqlitePool,
+    req: &WorkerReleaseRequest,
+) -> Result<WorkerReleaseResponse, sqlx::Error> {
+    let worker_id = sanitize_label(&req.worker_id, "worker");
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut tx = pool.begin().await?;
+
+    let released = if req.game_ids.is_empty() {
+        sqlx::query("DELETE FROM replay_leases WHERE worker_id = ?1")
+            .bind(&worker_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() as i64
+    } else {
+        let mut total = 0_i64;
+        for chunk in req.game_ids.chunks(200) {
+            let mut qb =
+                QueryBuilder::<Sqlite>::new("DELETE FROM replay_leases WHERE worker_id = ");
+            qb.push_bind(&worker_id).push(" AND game_id IN (");
+            let mut sep = qb.separated(", ");
+            for gid in chunk {
+                sep.push_bind(gid);
+            }
+            sep.push_unseparated(")");
+            total += qb.build().execute(&mut *tx).await?.rows_affected() as i64;
+        }
+        total
+    };
+
+    let live_leases: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM replay_leases WHERE worker_id = ?1")
+            .bind(&worker_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let new_status = if req.mark_offline {
+        "offline"
+    } else {
+        "paused"
+    };
+    sqlx::query(
+        "UPDATE replay_workers
+         SET status = ?1, active_leases = ?2, last_heartbeat_at = ?3
+         WHERE worker_id = ?4",
+    )
+    .bind(new_status)
+    .bind(live_leases)
+    .bind(&now_iso)
+    .bind(&worker_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(WorkerReleaseResponse { released })
+}
+
+pub async fn report_engine_commit_status(
+    pool: &SqlitePool,
+    req: &WorkerCommitStatusRequest,
+) -> Result<(), sqlx::Error> {
+    let commit = req.git_commit.trim();
+    if commit.is_empty() {
+        return Ok(());
+    }
+    let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let status = match req.status.as_str() {
+        "READY" => "READY",
+        "BUILDING" => "BUILDING",
+        "NEEDS_ADAPTER" => "NEEDS_ADAPTER",
+        "PRUNED" => "PRUNED",
+        _ => "PENDING",
+    };
+    let wt_path = if req.is_local_vm {
+        req.worktree_path.as_deref()
+    } else {
+        None
+    };
+    let err_short = req
+        .error
+        .as_deref()
+        .map(|s| s.trim().chars().take(240).collect::<String>());
+    let fail_inc = if status == "NEEDS_ADAPTER" || req.error.is_some() {
+        1_i64
+    } else {
+        0_i64
+    };
+
+    sqlx::query(
+        "INSERT INTO engine_commits (git_commit, status, worktree_path, built_at, last_used, failure_count, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)
+         ON CONFLICT(git_commit) DO UPDATE SET
+            status = CASE
+                WHEN excluded.status = 'READY' THEN 'READY'
+                WHEN engine_commits.status = 'READY' AND excluded.status != 'PRUNED' THEN engine_commits.status
+                WHEN excluded.status = 'NEEDS_ADAPTER' AND ?7 = 1 THEN 'NEEDS_ADAPTER'
+                ELSE excluded.status
+            END,
+            worktree_path = COALESCE(excluded.worktree_path, engine_commits.worktree_path),
+            built_at = CASE WHEN excluded.status = 'READY' THEN COALESCE(engine_commits.built_at, excluded.built_at) ELSE engine_commits.built_at END,
+            last_used = excluded.last_used,
+            failure_count = CASE WHEN excluded.status = 'READY' THEN 0 ELSE engine_commits.failure_count + excluded.failure_count END,
+            last_error = CASE WHEN excluded.status = 'READY' THEN NULL ELSE COALESCE(excluded.last_error, engine_commits.last_error) END",
+    )
+    .bind(commit)
+    .bind(status)
+    .bind(wt_path)
+    .bind(&now_iso)
+    .bind(fail_inc)
+    .bind(&err_short)
+    .bind(if req.permanent { 1_i64 } else { 0_i64 })
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn requeue_replay_matches(
+    pool: &SqlitePool,
+    req: &WorkerRequeueRequest,
+) -> Result<WorkerRequeueResponse, sqlx::Error> {
+    let allowed: Vec<&str> = req
+        .statuses
+        .iter()
+        .filter_map(|s| match s.as_str() {
+            "desync" => Some("desync"),
+            "failed" => Some("failed"),
+            "unsupported" => Some("unsupported"),
+            _ => None,
+        })
+        .collect();
+    if allowed.is_empty() {
+        return Ok(WorkerRequeueResponse { requeued: 0 });
+    }
+
+    let mut tx = pool.begin().await?;
+    let mut qb =
+        QueryBuilder::<Sqlite>::new("SELECT external_id FROM matches WHERE telemetry_status IN (");
+    let mut sep = qb.separated(", ");
+    for s in &allowed {
+        sep.push_bind(*s);
+    }
+    sep.push_unseparated(")");
+    if let Some(commit) = req
+        .git_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        qb.push(" AND git_commit = ").push_bind(commit);
+    }
+    if let Some(limit) = req.limit.filter(|l| *l > 0) {
+        qb.push(" ORDER BY started_at DESC LIMIT ").push_bind(limit);
+    }
+
+    let rows = qb.build().fetch_all(&mut *tx).await?;
+    let ids: Vec<String> = rows.into_iter().map(|r| r.get("external_id")).collect();
+    let mut requeued = 0_i64;
+    for chunk in ids.chunks(300) {
+        let mut del = QueryBuilder::<Sqlite>::new("DELETE FROM replay_leases WHERE game_id IN (");
+        let mut dsep = del.separated(", ");
+        for id in chunk {
+            dsep.push_bind(id);
+        }
+        dsep.push_unseparated(")");
+        del.build().execute(&mut *tx).await?;
+
+        let mut upd = QueryBuilder::<Sqlite>::new(
+            "UPDATE matches SET telemetry_status = 'pending', telemetry_error = NULL WHERE external_id IN (",
+        );
+        let mut usep = upd.separated(", ");
+        for id in chunk {
+            usep.push_bind(id);
+        }
+        usep.push_unseparated(")");
+        requeued += upd.build().execute(&mut *tx).await?.rows_affected() as i64;
+    }
+
+    tx.commit().await?;
+    Ok(WorkerRequeueResponse { requeued })
 }
 
 pub async fn health_stats(pool: &SqlitePool) -> HealthStats {
@@ -6051,5 +7456,290 @@ mod tests {
         let summary = replay_all_matches(&pool).await.unwrap();
         assert_eq!(summary.ai_nations, 2);
         assert_eq!(summary.rated_matches, 1);
+    }
+
+    #[tokio::test]
+    async fn replay_preserves_stable_player_ids_promotes_full_mode_and_purge_cleans_features() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        // Ingest Match 2 (newer) BEFORE Match 1 (older) so chronological replay order differs from insert order!
+        let m2 = r#"{
+            "gitCommit": "commitA",
+            "info": {
+                "gameID": "gNewer",
+                "num_turns": 3000,
+                "config": { "gameMap": "World", "difficulty": "Hard", "maxPlayers": 10 },
+                "players": [
+                    { "clientID": "c1", "username": "PlayerB", "team": "Humans", "publicID": "pubB", "stats": { "attacks": ["500000","100000","0"], "conquests": ["0","2","2"], "tiles": ["40000"], "finalTiles": "35000", "peakTroops": "400000", "gold": ["200000","50000","100000","0","0","0"], "units": { "city": ["3","0","0"] } } },
+                    { "clientID": "c2", "username": "PlayerC", "team": "Humans", "publicID": "pubC", "stats": { "attacks": ["250000","100000","0"], "conquests": ["0","0","1"], "tiles": ["20000"], "finalTiles": "15000", "peakTroops": "200000", "gold": ["100000","25000","50000","0","0","0"], "units": { "city": ["1","0","0"] } } }
+                ],
+                "start": 1793600000000,
+                "end": 1793600300000,
+                "duration": 300,
+                "winner": ["team", "Humans"]
+            }
+        }"#;
+        let m1 = r#"{
+            "gitCommit": "commitA",
+            "info": {
+                "gameID": "gOlder",
+                "num_turns": 3000,
+                "config": { "gameMap": "France", "difficulty": "Hard", "maxPlayers": 10 },
+                "players": [
+                    { "clientID": "c1", "username": "PlayerA", "team": "Humans", "publicID": "pubA", "stats": { "attacks": ["600000","100000","0"], "conquests": ["0","2","3"], "tiles": ["50000"], "finalTiles": "40000", "peakTroops": "500000", "gold": ["250000","50000","120000","0","0","0"], "units": { "city": ["4","0","0"] } } },
+                    { "clientID": "c2", "username": "PlayerB", "team": "Humans", "publicID": "pubB", "stats": { "attacks": ["300000","100000","0"], "conquests": ["0","1","1"], "tiles": ["25000"], "finalTiles": "20000", "peakTroops": "250000", "gold": ["120000","30000","60000","0","0","0"], "units": { "city": ["2","0","0"] } } }
+                ],
+                "start": 1793500000000,
+                "end": 1793500300000,
+                "duration": 300,
+                "winner": ["team", "Humans"]
+            }
+        }"#;
+        ingest_match(&pool, &openfront::parse_game_detail(m2, None).unwrap())
+            .await
+            .unwrap();
+        ingest_match(&pool, &openfront::parse_game_detail(m1, None).unwrap())
+            .await
+            .unwrap();
+
+        let id_before_a: i64 =
+            sqlx::query_scalar("SELECT id FROM players WHERE external_id = 'pubA'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let id_before_b: i64 =
+            sqlx::query_scalar("SELECT id FROM players WHERE external_id = 'pubB'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        // Submit verified telemetry for gOlder via coordinator API function.
+        let submit = submit_replay_results(
+            &pool,
+            &WorkerSubmitRequest {
+                worker_id: "w1".to_string(),
+                matches_per_min: Some(12.5),
+                results: vec![SubmittedMatchResult {
+                    game_id: "gOlder".to_string(),
+                    status: "verified".to_string(),
+                    spawn_phase_end: Some(350),
+                    garbage_time_tick: Some(2550),
+                    error: None,
+                    features: vec![
+                        SubmittedPlayerFeature {
+                            public_id: "pubA".to_string(),
+                            is_afk: 0,
+                            survival_secs: 300,
+                            early_death_legit: 0,
+                            troops_gen: 500_000,
+                            troops_sent_net: 100_000,
+                            troops_sent_qual: 120_000,
+                            troops_recv: 0,
+                            gold_gen: 250_000,
+                            gold_sent_net: 50_000,
+                            gold_sent_qual: 60_000,
+                            gold_recv: 0,
+                            allied_rail_gold: 15_000,
+                            allied_trade_gold: 10_000,
+                            nation_kills_milli: 2000,
+                            nation_spawnkills_milli: 0,
+                            bot_kills: 3,
+                            nation_troops_killed: 600_000,
+                            tank_score: 50_000,
+                            enemy_assets: 5,
+                            naval_denial: 2,
+                            warships_built: 2,
+                            warship_effectiveness: 6,
+                            net_enemy_nuke_dmg: 2,
+                            sams_teammate: 1,
+                            units_built: 10,
+                            structures_fed_milli: 0,
+                            peak_tiles: 50_000,
+                            active_ticks: 2000,
+                            unbordered_cap_ticks: 0,
+                            unbordered_regen_waste: 0,
+                            killed_at: None,
+                            betrayals: 0,
+                        },
+                        SubmittedPlayerFeature {
+                            public_id: "pubB".to_string(),
+                            is_afk: 0,
+                            survival_secs: 300,
+                            early_death_legit: 0,
+                            troops_gen: 250_000,
+                            troops_sent_net: 0,
+                            troops_sent_qual: 0,
+                            troops_recv: 100_000,
+                            gold_gen: 120_000,
+                            gold_sent_net: 0,
+                            gold_sent_qual: 0,
+                            gold_recv: 50_000,
+                            allied_rail_gold: 0,
+                            allied_trade_gold: 0,
+                            nation_kills_milli: 1000,
+                            nation_spawnkills_milli: 0,
+                            bot_kills: 1,
+                            nation_troops_killed: 300_000,
+                            tank_score: 0,
+                            enemy_assets: 1,
+                            naval_denial: 0,
+                            warships_built: 0,
+                            warship_effectiveness: 0,
+                            net_enemy_nuke_dmg: 0,
+                            sams_teammate: 0,
+                            units_built: 4,
+                            structures_fed_milli: 0,
+                            peak_tiles: 25_000,
+                            active_ticks: 2000,
+                            unbordered_cap_ticks: 0,
+                            unbordered_regen_waste: 0,
+                            killed_at: None,
+                            betrayals: 0,
+                        },
+                    ],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(submit.accepted, 1);
+        assert_eq!(submit.feature_rows, 2);
+
+        // Run `--replay` TWICE — player IDs must remain identical and gOlder must promote to 'full'!
+        for _ in 0..2 {
+            let summary = replay_all_matches(&pool).await.unwrap();
+            assert_eq!(summary.rated_matches, 2);
+            let id_after_a: i64 =
+                sqlx::query_scalar("SELECT id FROM players WHERE external_id = 'pubA'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let id_after_b: i64 =
+                sqlx::query_scalar("SELECT id FROM players WHERE external_id = 'pubB'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(id_after_a, id_before_a);
+            assert_eq!(id_after_b, id_before_b);
+            let mode: String =
+                sqlx::query_scalar("SELECT elo_mode FROM matches WHERE external_id = 'gOlder'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(mode, "full");
+        }
+
+        // Purging pubA must also remove its rows from `player_features`.
+        let purge = purge_deleted_players(&pool, &["pubA".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(purge.players_deleted, 1);
+        let remaining_a_feats: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM player_features WHERE player_id = ?1")
+                .bind(id_before_a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining_a_feats, 0);
+        let remaining_b_feats: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM player_features WHERE player_id = ?1")
+                .bind(id_before_b)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining_b_feats, 1);
+    }
+
+    #[tokio::test]
+    async fn distributed_worker_leases_split_disjoint_batches_and_budget() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        for (idx, map) in ["World", "World", "France", "France", "Turkiye", "Turkiye"]
+            .iter()
+            .enumerate()
+        {
+            let raw = format!(
+                r#"{{"gitCommit":"cHash1","info":{{"gameID":"gDist{idx}","num_turns":2000,"config":{{"gameMap":"{map}","difficulty":"Hard","maxPlayers":8}},"players":[{{"clientID":"c1","username":"U1","team":"Humans","publicID":"p1","stats":{{"attacks":["1000","0","0"],"tiles":["1000"],"gold":["1000"],"units":{{"city":["1","0","0"]}}}}}},{{"clientID":"c2","username":"U2","team":"Humans","publicID":"p2","stats":{{"attacks":["1000","0","0"],"tiles":["1000"],"gold":["1000"],"units":{{"city":["1","0","0"]}}}}}}],"start":{},"end":{},"duration":200,"winner":["team","Humans"]}}}}"#,
+                1793500000000_i64 + (idx as i64) * 10_000,
+                1793500200000_i64 + (idx as i64) * 10_000,
+            );
+            ingest_match(&pool, &openfront::parse_game_detail(&raw, None).unwrap())
+                .await
+                .unwrap();
+        }
+
+        let claim1 = claim_replay_batch(
+            &pool,
+            &WorkerClaimRequest {
+                worker_id: "vm-1".to_string(),
+                label: "vm-primary".to_string(),
+                platform: "linux-arm64".to_string(),
+                transport: "http".to_string(),
+                mode: "backfill".to_string(),
+                concurrency: 2,
+                shared_api_key: true,
+                max_req_per_10s: Some(70),
+                preferred_commit: None,
+                preferred_map: Some("World".to_string()),
+                ready_commits: vec![],
+                skip_commits: vec![],
+                batch_size: Some(3),
+                matches_per_min: Some(4.0),
+            },
+            120,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claim1.commit.as_deref(), Some("cHash1"));
+        assert_eq!(claim1.matches.len(), 3);
+        assert_eq!(claim1.matches[0].map, "World");
+        assert_eq!(claim1.matches[1].map, "World");
+
+        let claim2 = claim_replay_batch(
+            &pool,
+            &WorkerClaimRequest {
+                worker_id: "pc-1".to_string(),
+                label: "local-pc".to_string(),
+                platform: "win32-x64".to_string(),
+                transport: "ssh-tunnel".to_string(),
+                mode: "backfill".to_string(),
+                concurrency: 6,
+                shared_api_key: true,
+                max_req_per_10s: Some(120),
+                preferred_commit: None,
+                preferred_map: None,
+                ready_commits: vec![],
+                skip_commits: vec![],
+                batch_size: Some(10),
+                matches_per_min: Some(25.0),
+            },
+            120,
+        )
+        .await
+        .unwrap();
+        let ids1: HashSet<&str> = claim1.matches.iter().map(|m| m.game_id.as_str()).collect();
+        let ids2: HashSet<&str> = claim2.matches.iter().map(|m| m.game_id.as_str()).collect();
+        assert!(
+            ids1.is_disjoint(&ids2),
+            "workers must receive disjoint game leases"
+        );
+        assert!(!ids2.is_empty());
+        // Budget split: pc-1 has weight 6 out of (2 + 6 = 8) => floor(120 * 6/8) = 90 <= 120
+        assert_eq!(claim2.openfront_req_per_10s, 90);
+
+        // Release pc-1 leases and verify status reflects live workers.
+        let rel = release_replay_leases(
+            &pool,
+            &WorkerReleaseRequest {
+                worker_id: "pc-1".to_string(),
+                game_ids: vec![],
+                mark_offline: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rel.released, ids2.len() as i64);
+
+        let st = get_replay_engine_status(&pool).await.unwrap();
+        assert_eq!(st.leased_count, 3);
+        assert!(!st.active_workers.is_empty());
     }
 }

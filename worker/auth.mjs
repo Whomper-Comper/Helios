@@ -1,7 +1,8 @@
-// Mandatory OpenFront API Key enforcement & sliding-window rate limiter for hvn-elo-worker.
+// Mandatory OpenFront API Key enforcement & dynamic sliding-window rate limiter for hvn-elo-worker.
 // Never falls back to unauthenticated requests (Section 0.1).
 
 const WINDOW_MS = 10_000;
+const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
 export function validateOpenFrontAuth(apiKey = process.env.OPENFRONT_API_KEY, userAgent = process.env.OPENFRONT_USER_AGENT) {
   const key = String(apiKey ?? '').trim();
@@ -28,24 +29,56 @@ export function requireOpenFrontAuth() {
 }
 
 export class SlidingRateLimiter {
-  constructor(maxReqPer10s) {
+  constructor(maxReqPer10s, { onRateLimited = null } = {}) {
     this.maxReq = Math.max(1, Number(maxReqPer10s) || 10);
     this.timestamps = [];
     this.cooldownUntil = 0;
+    this.onRateLimited = typeof onRateLimited === 'function' ? onRateLimited : null;
+  }
+
+  setMaxReq(nextMaxReq) {
+    const n = Number(nextMaxReq);
+    if (Number.isFinite(n) && n >= 1) {
+      this.maxReq = Math.floor(n);
+    }
+  }
+
+  getMaxReq() {
+    return this.maxReq;
   }
 
   triggerCooldown(ms) {
-    const until = Date.now() + Math.max(250, ms);
+    const safeMs = Math.max(250, Number(ms) || 0);
+    const until = Date.now() + safeMs;
+    if (until > this.cooldownUntil) {
+      this.cooldownUntil = until;
+    }
+    if (this.onRateLimited) {
+      try {
+        this.onRateLimited(safeMs);
+      } catch {
+        // ignore callback error
+      }
+    }
+  }
+
+  applyClusterCooldown(ms) {
+    const safeMs = Number(ms) || 0;
+    if (safeMs <= 0) return;
+    const until = Date.now() + safeMs;
     if (until > this.cooldownUntil) {
       this.cooldownUntil = until;
     }
   }
 
-  async acquire() {
+  async acquire(signal) {
     while (true) {
+      if (signal?.aborted) {
+        throw new Error('aborted');
+      }
       const now = Date.now();
       if (this.cooldownUntil > now) {
-        await sleep(this.cooldownUntil - now);
+        await sleep(Math.min(this.cooldownUntil - now, 2_000), signal);
         continue;
       }
       while (this.timestamps.length > 0 && now - this.timestamps[0] >= WINDOW_MS) {
@@ -56,23 +89,44 @@ export class SlidingRateLimiter {
         return;
       }
       const waitMs = Math.max(25, this.timestamps[0] + WINDOW_MS - now);
-      await sleep(waitMs);
+      await sleep(Math.min(waitMs, 2_000), signal);
     }
   }
 }
 
-export async function fetchAuthenticated(url, auth, limiter, { maxAttempts = 5 } = {}) {
+export async function fetchAuthenticated(
+  url,
+  auth,
+  limiter,
+  { maxAttempts = 5, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, signal } = {}
+) {
   let attempt = 0;
   while (true) {
-    await limiter.acquire();
+    await limiter.acquire(signal);
     attempt += 1;
-    const res = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${auth.apiKey}`,
-        'User-Agent': auth.userAgent,
-        Accept: 'application/json'
+
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+    let res;
+    try {
+      res = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${auth.apiKey}`,
+          'User-Agent': auth.userAgent,
+          Accept: 'application/json'
+        },
+        signal: combinedSignal
+      });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (attempt >= maxAttempts) {
+        throw new Error(`Fetch failed for ${url} after ${attempt} attempts: ${err.message}`);
       }
-    });
+      const waitMs = Math.min(30_000, 1000 * (2 ** (attempt - 1))) + Math.floor(Math.random() * 400);
+      await sleep(waitMs, signal);
+      continue;
+    }
 
     if (res.ok) {
       return res;
@@ -91,7 +145,7 @@ export async function fetchAuthenticated(url, auth, limiter, { maxAttempts = 5 }
       if (res.status === 429) {
         limiter.triggerCooldown(waitMs);
       }
-      await sleep(waitMs);
+      await sleep(waitMs, signal);
       continue;
     }
 
@@ -99,6 +153,20 @@ export async function fetchAuthenticated(url, auth, limiter, { maxAttempts = 5 }
   }
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('aborted'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
