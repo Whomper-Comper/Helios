@@ -175,3 +175,50 @@ test('SpilloverJournal round-trips and clears pending results cleanly', async ()
     }
   }
 });
+
+test('restoreEditedTerrain rolls back in-place waterNukes terrain mutations in O(editCount)', async () => {
+  const { restoreEditedTerrain } = await import('./sim-worker.ts');
+  const terrain = new Uint8Array([0x85, 0x8a, 0x00, 0xc3, 0x9f]);
+  const pristine = terrain.slice();
+
+  // Simulate GameMapImpl water-nuke edits on tile 0 and tile 3
+  const editTiles = new Uint32Array([0, 3, 0, 0]);
+  const editOriginal = new Uint8Array([0x85, 0xc3, 0, 0]);
+  terrain[0] = 0x00;
+  terrain[3] = 0x20;
+
+  const mockMap = {
+    terrain,
+    editTiles,
+    editOriginal,
+    editCount: 2,
+    editedMask: new Uint8Array([0b00001001])
+  };
+
+  assert.equal(restoreEditedTerrain(mockMap), true);
+  assert.deepEqual([...terrain], [...pristine]);
+  assert.equal(mockMap.editCount, 0);
+  assert.equal(mockMap.editedMask, null);
+});
+
+test('takeNextReadyForSlot prioritizes exact (worktreePath, map) affinity before worktree and FIFO', async () => {
+  const { takeNextReadyForSlot } = await import('./sim-dispatcher.mjs');
+  const queue = [
+    { worktreePath: '/wt/a', item: { gameId: 'g1', map: 'Asia' } },
+    { worktreePath: '/wt/b', item: { gameId: 'g2', map: 'World' } },
+    { worktreePath: '/wt/b', item: { gameId: 'g3', map: 'Europe' } }
+  ];
+
+  // 1. Exact (worktreePath, map) match picks g3
+  const first = takeNextReadyForSlot(queue, '/wt/b', 'Europe');
+  assert.equal(first.item.gameId, 'g3');
+
+  // 2. Same worktreePath fallback picks g2
+  const second = takeNextReadyForSlot(queue, '/wt/b', 'Europe');
+  assert.equal(second.item.gameId, 'g2');
+
+  // 3. FIFO fallback picks g1
+  const third = takeNextReadyForSlot(queue, '/wt/b', 'Europe');
+  assert.equal(third.item.gameId, 'g1');
+  assert.equal(takeNextReadyForSlot(queue, '/wt/b', 'Europe'), null);
+});

@@ -1,16 +1,19 @@
 #!/usr/bin/env node
-// Automated OpenFrontIO bare-repo mirror & commit worktree pool manager (Section 5.1).
+// Automated OpenFrontIO bare-repo mirror, sparse worktree builder & compact bundle cache (v2.2).
 // Cross-platform (Linux/Windows/macOS):
 // - Blobless partial bare mirror (--filter=blob:none) for fast, low-disk clones
-// - Per-tree-SHA map cache (git rev-parse <commit>:resources/maps) with junction/symlink sharing
-// - Per-worktree npm ci --prefer-offline --ignore-scripts (preserving valid workspace symlinks)
-// - Single-file esbuild engine pre-bundler (.hvn-engine-bundle.mjs) with tsx fallback
-// - Stale PID lockfile recovery & LRU worktree auto-pruning
+// - Per-tree-SHA map cache (git rev-parse <commit>:resources/maps) extracted directly via git archive
+//   (with sparse-checkout cpSync fallback) and shared via directory junctions/symlinks
+// - Sparse git worktree checkout (/package*.json, /tsconfig*.json, /packages/) skipping client/server/tests/maps
+// - Per-build npm ci --prefer-offline --ignore-scripts + single-file esbuild pre-bundler (.hvn-engine-bundle.mjs)
+// - Compact self-contained bundle cache (engine-pool/bundles/<shortHash>/, <2 MB/commit) freeing ~150 MB
+//   temporary worktrees + node_modules immediately after bundling so all 25+ commits stay READY forever
+// - Stale PID lockfile recovery & multi-commit pre-warm CLI
 // AGPL-3.0; integrates OpenFront engine (© OpenFront and Contributors).
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -19,6 +22,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const ENGINE_POOL_DIR = path.resolve(process.env.ENGINE_POOL_DIR || path.join(REPO_ROOT, 'engine-pool'));
 const BARE_REPO_DIR = path.join(ENGINE_POOL_DIR, 'repo.git');
 const WORKTREES_DIR = path.join(ENGINE_POOL_DIR, 'worktrees');
+const BUNDLES_DIR = path.join(ENGINE_POOL_DIR, 'bundles');
 const MAPS_CACHE_DIR = path.join(ENGINE_POOL_DIR, 'maps-cache');
 const COMMIT_MAP_PATH = path.join(ENGINE_POOL_DIR, 'commit-map.json');
 const OPENFRONT_GIT_URL = process.env.OPENFRONT_GIT_URL || 'https://github.com/openfrontio/OpenFrontIO.git';
@@ -27,7 +31,7 @@ const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL || '';
 const IS_WIN = process.platform === 'win32';
 const NPM_BIN = IS_WIN ? 'npm.cmd' : 'npm';
 const BUNDLE_FILENAME = '.hvn-engine-bundle.mjs';
-const BUNDLE_VERSION = 1;
+const BUNDLE_VERSION = 2;
 
 const REQUIRED_ENGINE_FILES = [
   'packages/engine-api/src/game/GameTypes.ts',
@@ -53,11 +57,17 @@ function runGit(args, cwd = REPO_ROOT) {
 }
 
 function runNpm(args, cwd) {
-  execFileSync(NPM_BIN, args, {
-    cwd,
-    stdio: 'inherit',
-    shell: IS_WIN
-  });
+  if (IS_WIN) {
+    execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', ...args], {
+      cwd,
+      stdio: 'inherit'
+    });
+  } else {
+    execFileSync(NPM_BIN, args, {
+      cwd,
+      stdio: 'inherit'
+    });
+  }
 }
 
 function hasCommitLocally(commitHash) {
@@ -85,6 +95,21 @@ export function saveCommitMap(map) {
   fs.renameSync(tmp, COMMIT_MAP_PATH);
 }
 
+export function isCompactBundleReady(dirPath) {
+  if (!dirPath || !fs.existsSync(dirPath)) return false;
+  const bundleFile = path.join(dirPath, BUNDLE_FILENAME);
+  const mapsDir = path.join(dirPath, 'resources', 'maps');
+  try {
+    return fs.existsSync(bundleFile) && fs.statSync(bundleFile).size > 1024 && fs.existsSync(mapsDir);
+  } catch {
+    return false;
+  }
+}
+
+export function isReadyEnginePath(dirPath) {
+  return isCompactBundleReady(dirPath) || verifyWorktreeDependencies(dirPath);
+}
+
 export function getReadyCommitsOnDisk() {
   const map = loadCommitMap();
   const ready = [];
@@ -93,8 +118,7 @@ export function getReadyCommitsOnDisk() {
       entry &&
       entry.status === 'READY' &&
       entry.worktreePath &&
-      fs.existsSync(entry.worktreePath) &&
-      verifyWorktreeDependencies(entry.worktreePath)
+      isReadyEnginePath(entry.worktreePath)
     ) {
       ready.push(commit);
     }
@@ -138,6 +162,7 @@ export function syncCommitStatusToDb(commitHash, entry, { skipDbSync = false } =
 export function bootstrapOrFetchMirror({ forceFetch = false } = {}) {
   fs.mkdirSync(ENGINE_POOL_DIR, { recursive: true });
   fs.mkdirSync(WORKTREES_DIR, { recursive: true });
+  fs.mkdirSync(BUNDLES_DIR, { recursive: true });
   fs.mkdirSync(MAPS_CACHE_DIR, { recursive: true });
 
   if (!fs.existsSync(BARE_REPO_DIR)) {
@@ -214,45 +239,94 @@ function isSymlinkOrJunction(p) {
   }
 }
 
-function linkMapsCache(worktreePath, commitHash) {
-  const mapsDir = path.join(worktreePath, 'resources', 'maps');
-  if (!fs.existsSync(mapsDir) || isSymlinkOrJunction(mapsDir)) return;
-
-  let treeSha = '';
+function extractMapsFromBareRepo(commitHash, destDir) {
+  const tarArchive = path.join(ENGINE_POOL_DIR, `.maps-${commitHash.slice(0, 12)}-${process.pid}.tar`);
   try {
-    treeSha = runGit(['--git-dir', BARE_REPO_DIR, 'rev-parse', `${commitHash}:resources/maps`]);
+    execFileSync(
+      'git',
+      ['--git-dir', BARE_REPO_DIR, 'archive', '--format=tar', '-o', tarArchive, `${commitHash}:resources/maps`],
+      { stdio: ['ignore', 'ignore', 'pipe'] }
+    );
+    fs.mkdirSync(destDir, { recursive: true });
+    const untar = spawnSync('tar', ['-xf', tarArchive, '-C', destDir], { stdio: 'ignore' });
+    return untar.status === 0;
   } catch {
-    return;
-  }
-  if (!treeSha) return;
-
-  const cachedRevDir = path.join(MAPS_CACHE_DIR, treeSha);
-  const readyMarker = path.join(cachedRevDir, '.ready');
-  if (!fs.existsSync(readyMarker)) {
-    const tmpDir = `${cachedRevDir}.${process.pid}.tmp`;
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    fs.cpSync(mapsDir, tmpDir, { recursive: true });
-    fs.writeFileSync(path.join(tmpDir, '.ready'), `${commitHash}\n`, 'utf8');
+    return false;
+  } finally {
     try {
-      fs.renameSync(tmpDir, cachedRevDir);
+      fs.rmSync(tarArchive, { force: true });
     } catch {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  }
-
-  if (fs.existsSync(readyMarker)) {
-    try {
-      fs.rmSync(mapsDir, { recursive: true, force: true });
-      linkDir(cachedRevDir, mapsDir);
-    } catch (err) {
-      // Fallback: copy back if symlink/junction somehow fails
-      console.warn(`[engine-updater] map cache link failed (${err.message}); copying maps back`);
-      fs.cpSync(cachedRevDir, mapsDir, { recursive: true });
+      // ignore
     }
   }
 }
 
+function ensureMapsCacheForCommit(commitHash, fallbackWorktreePath = '') {
+  let treeSha = '';
+  try {
+    treeSha = runGit(['--git-dir', BARE_REPO_DIR, 'rev-parse', `${commitHash}:resources/maps`]);
+  } catch {
+    return null;
+  }
+  if (!treeSha) return null;
+
+  const cachedRevDir = path.join(MAPS_CACHE_DIR, treeSha);
+  const readyMarker = path.join(cachedRevDir, '.ready');
+  if (fs.existsSync(readyMarker)) {
+    return cachedRevDir;
+  }
+
+  const tmpDir = `${cachedRevDir}.${process.pid}.tmp`;
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+
+  let populated = extractMapsFromBareRepo(commitHash, tmpDir);
+  if (!populated && fallbackWorktreePath) {
+    const wtMaps = path.join(fallbackWorktreePath, 'resources', 'maps');
+    if (!fs.existsSync(wtMaps)) {
+      try {
+        runGit(['-C', fallbackWorktreePath, 'sparse-checkout', 'add', '/resources/maps']);
+      } catch {
+        // ignore
+      }
+    }
+    if (fs.existsSync(wtMaps) && !isSymlinkOrJunction(wtMaps)) {
+      fs.cpSync(wtMaps, tmpDir, { recursive: true });
+      populated = true;
+    }
+  }
+
+  if (!populated) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    return null;
+  }
+
+  fs.writeFileSync(path.join(tmpDir, '.ready'), `${commitHash}\n`, 'utf8');
+  try {
+    fs.renameSync(tmpDir, cachedRevDir);
+  } catch {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+  return fs.existsSync(readyMarker) ? cachedRevDir : null;
+}
+
+function linkMapsDirIntoTarget(targetRootDir, cachedRevDir) {
+  if (!cachedRevDir || !fs.existsSync(cachedRevDir)) return;
+  const resourcesDir = path.join(targetRootDir, 'resources');
+  const mapsDir = path.join(resourcesDir, 'maps');
+  fs.mkdirSync(resourcesDir, { recursive: true });
+  if (fs.existsSync(mapsDir) || isSymlinkOrJunction(mapsDir)) {
+    fs.rmSync(mapsDir, { recursive: true, force: true });
+  }
+  try {
+    linkDir(cachedRevDir, mapsDir);
+  } catch (err) {
+    console.warn(`[engine-updater] map cache link failed (${err.message}); copying maps into ${mapsDir}`);
+    fs.cpSync(cachedRevDir, mapsDir, { recursive: true });
+  }
+}
+
 export function verifyWorktreeDependencies(worktreePath) {
+  if (!worktreePath) return false;
   const wtNodeModules = path.join(worktreePath, 'node_modules');
   if (!fs.existsSync(wtNodeModules) || isSymlinkOrJunction(wtNodeModules)) {
     return false;
@@ -285,7 +359,6 @@ export function verifyWorktreeDependencies(worktreePath) {
 
 function installDependencies(worktreePath) {
   const wtNodeModules = path.join(worktreePath, 'node_modules');
-  // Remove broken symlinked/junctioned node_modules left by older deps-cache versions
   if (isSymlinkOrJunction(wtNodeModules)) {
     fs.rmSync(wtNodeModules, { recursive: true, force: true });
   }
@@ -344,8 +417,9 @@ async function resolveEsbuild() {
   }
 }
 
-export async function prebundleEngineWorktree(worktreePath) {
-  const outPath = path.join(worktreePath, BUNDLE_FILENAME);
+export async function prebundleEngineWorktree(worktreePath, outDir = worktreePath) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const outPath = path.join(outDir, BUNDLE_FILENAME);
   const metaPath = `${outPath}.meta.json`;
   if (fs.existsSync(outPath) && fs.existsSync(metaPath)) {
     try {
@@ -377,20 +451,23 @@ export { decompressGameRecord, toWireGameStartInfo } from './packages/shared/src
 `;
   const entryPath = path.join(worktreePath, '.hvn-engine-entry.ts');
   const tsconfigPath = path.join(worktreePath, 'tsconfig.json');
+  const tmpOutPath = `${outPath}.${process.pid}.tmp.mjs`;
   try {
     fs.writeFileSync(entryPath, entrySource, 'utf8');
     await esbuild.build({
       entryPoints: [entryPath],
-      outfile: outPath,
+      outfile: tmpOutPath,
       bundle: true,
       format: 'esm',
       platform: 'node',
       target: 'node24',
       sourcemap: false,
       minify: false,
+      treeShaking: true,
       tsconfig: fs.existsSync(tsconfigPath) ? tsconfigPath : undefined,
       logLevel: 'silent'
     });
+    fs.renameSync(tmpOutPath, outPath);
     fs.writeFileSync(
       metaPath,
       JSON.stringify({ version: BUNDLE_VERSION, builtAt: new Date().toISOString() }) + '\n',
@@ -400,6 +477,7 @@ export { decompressGameRecord, toWireGameStartInfo } from './packages/shared/src
   } catch (err) {
     console.warn(`[engine-updater] esbuild pre-bundle skipped for ${path.basename(worktreePath)}: ${err.message}`);
     try {
+      fs.rmSync(tmpOutPath, { force: true });
       fs.rmSync(outPath, { force: true });
     } catch {
       // ignore
@@ -414,14 +492,52 @@ export { decompressGameRecord, toWireGameStartInfo } from './packages/shared/src
   }
 }
 
+function createSparseWorktree(worktreePath, fullCommit) {
+  if (fs.existsSync(worktreePath)) return;
+  try {
+    runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'add', '--no-checkout', '--detach', worktreePath, fullCommit]);
+    runGit(['-C', worktreePath, 'sparse-checkout', 'init', '--cone']);
+    runGit(['-C', worktreePath, 'sparse-checkout', 'set', 'packages', 'resources/lang']);
+    runGit(['-C', worktreePath, 'checkout', '-f', fullCommit]);
+  } catch (err) {
+    // Fallback to standard full worktree add on older Git versions
+    console.warn(`[engine-updater] sparse-checkout fallback (${err.message}); using standard git worktree add`);
+    removeWorktreeCleanly(worktreePath);
+    runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'add', '--detach', worktreePath, fullCommit]);
+  }
+}
+
+function removeWorktreeCleanly(worktreePath) {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return;
+  try {
+    runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'remove', '--force', worktreePath]);
+  } catch {
+    // fallback below
+  }
+  if (fs.existsSync(worktreePath)) {
+    try {
+      fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+    } catch {
+      // ignore transient Windows file handle lock; next prune cleans up
+    }
+  }
+  try {
+    runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'prune']);
+  } catch {
+    // ignore
+  }
+}
+
 function classifyBuildError(worktreePath, errMsg) {
-  const missingFiles = REQUIRED_ENGINE_FILES.filter(rel => !fs.existsSync(path.join(worktreePath, rel)));
-  if (missingFiles.length > 0) {
-    return {
-      status: 'NEEDS_ADAPTER',
-      permanent: true,
-      reason: `missing expected engine files: ${missingFiles.slice(0, 3).join(', ')}`
-    };
+  if (worktreePath && fs.existsSync(worktreePath)) {
+    const missingFiles = REQUIRED_ENGINE_FILES.filter(rel => !fs.existsSync(path.join(worktreePath, rel)));
+    if (missingFiles.length > 0) {
+      return {
+        status: 'NEEDS_ADAPTER',
+        permanent: true,
+        reason: `missing expected engine files: ${missingFiles.slice(0, 3).join(', ')}`
+      };
+    }
   }
   const lower = String(errMsg || '').toLowerCase();
   if (
@@ -479,7 +595,7 @@ async function sendAdapterAlert(commitHash, errMsg) {
 }
 
 export async function ensureCommitWorktree(gitCommit, opts = {}) {
-  const { skipDbSync = false, maxWorktrees = 0, prebundle = true } = opts;
+  const { skipDbSync = false, maxWorktrees = 0, prebundle = true, compactBundle = true } = opts;
   const fullCommit = String(gitCommit || '').trim();
   if (!fullCommit) {
     throw new Error('gitCommit is required');
@@ -487,21 +603,42 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
   const shortHash = fullCommit.slice(0, 12);
   const commitMap = loadCommitMap();
   const existing = commitMap[fullCommit];
-  if (
-    existing &&
-    existing.status === 'READY' &&
-    existing.worktreePath &&
-    fs.existsSync(existing.worktreePath) &&
-    verifyWorktreeDependencies(existing.worktreePath)
-  ) {
-    if (prebundle && !fs.existsSync(path.join(existing.worktreePath, BUNDLE_FILENAME))) {
-      const bundlePath = await prebundleEngineWorktree(existing.worktreePath);
-      if (bundlePath) existing.bundlePath = bundlePath;
+
+  // Fast path 1: already a compact self-contained bundle or a valid full worktree
+  if (existing && existing.status === 'READY' && existing.worktreePath) {
+    if (isCompactBundleReady(existing.worktreePath)) {
+      existing.lastUsed = new Date().toISOString();
+      saveCommitMap(commitMap);
+      syncCommitStatusToDb(fullCommit, existing, { skipDbSync });
+      return existing;
     }
-    existing.lastUsed = new Date().toISOString();
+    if (fs.existsSync(existing.worktreePath) && verifyWorktreeDependencies(existing.worktreePath)) {
+      if (prebundle && !fs.existsSync(path.join(existing.worktreePath, BUNDLE_FILENAME))) {
+        const bundlePath = await prebundleEngineWorktree(existing.worktreePath);
+        if (bundlePath) existing.bundlePath = bundlePath;
+      }
+      existing.lastUsed = new Date().toISOString();
+      saveCommitMap(commitMap);
+      syncCommitStatusToDb(fullCommit, existing, { skipDbSync });
+      return existing;
+    }
+  }
+
+  // Fast path 2: compact bundle directory already exists on disk from an earlier build
+  const compactDir = path.join(BUNDLES_DIR, shortHash);
+  if (compactBundle && prebundle && isCompactBundleReady(compactDir)) {
+    const entry = {
+      status: 'READY',
+      worktreePath: compactDir,
+      bundlePath: path.join(compactDir, BUNDLE_FILENAME),
+      compact: true,
+      builtAt: existing?.builtAt || new Date().toISOString(),
+      lastUsed: new Date().toISOString()
+    };
+    commitMap[fullCommit] = entry;
     saveCommitMap(commitMap);
-    syncCommitStatusToDb(fullCommit, existing, { skipDbSync });
-    return existing;
+    syncCommitStatusToDb(fullCommit, entry, { skipDbSync });
+    return entry;
   }
 
   bootstrapOrFetchMirror({ forceFetch: false });
@@ -532,30 +669,66 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
     return loadCommitMap()[fullCommit] || null;
   }
 
-  const worktreePath = path.join(WORKTREES_DIR, shortHash);
+  const useTempBuildWt = Boolean(compactBundle && prebundle);
+  const buildWorktreePath = useTempBuildWt
+    ? path.join(WORKTREES_DIR, `${shortHash}-build`)
+    : path.join(WORKTREES_DIR, shortHash);
+
   try {
-    if (!fs.existsSync(worktreePath)) {
-      runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'add', '--detach', worktreePath, fullCommit]);
+    if (useTempBuildWt && fs.existsSync(buildWorktreePath)) {
+      removeWorktreeCleanly(buildWorktreePath);
     }
-    const missing = REQUIRED_ENGINE_FILES.filter(rel => !fs.existsSync(path.join(worktreePath, rel)));
+    createSparseWorktree(buildWorktreePath, fullCommit);
+
+    const missing = REQUIRED_ENGINE_FILES.filter(rel => !fs.existsSync(path.join(buildWorktreePath, rel)));
     if (missing.length > 0) {
       throw new Error(`missing expected engine files: ${missing.slice(0, 3).join(', ')}`);
     }
 
-    linkMapsCache(worktreePath, fullCommit);
-    installDependencies(worktreePath);
-    try {
-      fs.rmSync(path.join(worktreePath, BUNDLE_FILENAME), { force: true });
-      fs.rmSync(path.join(worktreePath, `${BUNDLE_FILENAME}.meta.json`), { force: true });
-    } catch {
-      // ignore
+    const cachedMapsDir = ensureMapsCacheForCommit(fullCommit, buildWorktreePath);
+    if (!cachedMapsDir) {
+      throw new Error(`failed to populate maps-cache for commit ${shortHash}`);
     }
-    const bundlePath = prebundle ? await prebundleEngineWorktree(worktreePath) : null;
+
+    installDependencies(buildWorktreePath);
+
+    let finalEngineDir = buildWorktreePath;
+    let bundlePath = null;
+    let isCompact = false;
+
+    if (prebundle) {
+      if (compactBundle) {
+        fs.mkdirSync(compactDir, { recursive: true });
+        bundlePath = await prebundleEngineWorktree(buildWorktreePath, compactDir);
+        if (bundlePath) {
+          linkMapsDirIntoTarget(compactDir, cachedMapsDir);
+          const srcTsconfig = path.join(buildWorktreePath, 'tsconfig.json');
+          if (fs.existsSync(srcTsconfig)) {
+            fs.copyFileSync(srcTsconfig, path.join(compactDir, 'tsconfig.json'));
+          }
+          if (isCompactBundleReady(compactDir)) {
+            finalEngineDir = compactDir;
+            isCompact = true;
+            // Free the temporary ~150 MB git worktree + node_modules immediately!
+            removeWorktreeCleanly(buildWorktreePath);
+          }
+        }
+      }
+
+      if (!isCompact) {
+        linkMapsDirIntoTarget(buildWorktreePath, cachedMapsDir);
+        bundlePath = await prebundleEngineWorktree(buildWorktreePath, buildWorktreePath);
+        finalEngineDir = buildWorktreePath;
+      }
+    } else {
+      linkMapsDirIntoTarget(buildWorktreePath, cachedMapsDir);
+    }
 
     const entry = {
       status: 'READY',
-      worktreePath,
+      worktreePath: finalEngineDir,
       bundlePath: bundlePath || null,
+      compact: isCompact,
       builtAt: new Date().toISOString(),
       lastUsed: new Date().toISOString()
     };
@@ -569,19 +742,22 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
     }
     return entry;
   } catch (err) {
-    const classified = classifyBuildError(worktreePath, err.message);
+    const classified = classifyBuildError(buildWorktreePath, err.message);
+    if (useTempBuildWt) {
+      removeWorktreeCleanly(buildWorktreePath);
+    }
     if (!classified.permanent) {
       return {
         status: 'TRANSIENT_ERROR',
         permanent: false,
-        worktreePath,
+        worktreePath: buildWorktreePath,
         error: classified.reason
       };
     }
     const entry = {
       status: 'NEEDS_ADAPTER',
       permanent: true,
-      worktreePath,
+      worktreePath: null,
       error: classified.reason,
       builtAt: new Date().toISOString(),
       lastUsed: new Date().toISOString()
@@ -597,26 +773,51 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
   }
 }
 
+export async function prewarmCommitsSequential(commits, opts = {}) {
+  const results = [];
+  for (const commit of commits || []) {
+    if (!commit) continue;
+    try {
+      results.push(await ensureCommitWorktree(commit, opts));
+    } catch (err) {
+      results.push({ commit, status: 'ERROR', error: err.message });
+    }
+  }
+  return results;
+}
+
+/**
+ * Prunes ONLY heavy full git worktrees (never tiny <2 MB compact bundles in `engine-pool/bundles/`).
+ */
 export function pruneExcessWorktrees(maxKeep, protectedCommits = new Set(), { skipDbSync = false } = {}) {
   if (!Number.isInteger(maxKeep) || maxKeep <= 0 || !fs.existsSync(BARE_REPO_DIR)) return 0;
   const commitMap = loadCommitMap();
-  const live = Object.entries(commitMap)
-    .filter(([commit, e]) => e && e.status === 'READY' && e.worktreePath && fs.existsSync(e.worktreePath) && !protectedCommits.has(commit))
+  const liveHeavy = Object.entries(commitMap)
+    .filter(
+      ([commit, e]) =>
+        e &&
+        e.status === 'READY' &&
+        !e.compact &&
+        e.worktreePath &&
+        !e.worktreePath.startsWith(BUNDLES_DIR) &&
+        fs.existsSync(e.worktreePath) &&
+        !protectedCommits.has(commit)
+    )
     .sort((a, b) => Date.parse(a[1].lastUsed || a[1].builtAt || '0') - Date.parse(b[1].lastUsed || b[1].builtAt || '0'));
 
-  const totalReady = live.length + [...protectedCommits].filter(c => commitMap[c]?.status === 'READY').length;
-  let toRemove = totalReady - maxKeep;
+  const protectedHeavy = [...protectedCommits].filter(c => {
+    const e = commitMap[c];
+    return e?.status === 'READY' && !e.compact && e.worktreePath && !e.worktreePath.startsWith(BUNDLES_DIR);
+  }).length;
+  const totalHeavy = liveHeavy.length + protectedHeavy;
+  let toRemove = totalHeavy - maxKeep;
   if (toRemove <= 0) return 0;
 
   let pruned = 0;
-  for (const [commit, entry] of live) {
+  for (const [commit, entry] of liveHeavy) {
     if (toRemove <= 0) break;
-    console.log(`[engine-updater] LRU-pruning worktree ${entry.worktreePath} (${commit.slice(0, 12)})...`);
-    try {
-      runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'remove', '--force', entry.worktreePath]);
-    } catch {
-      fs.rmSync(entry.worktreePath, { recursive: true, force: true });
-    }
+    console.log(`[engine-updater] LRU-pruning full worktree ${entry.worktreePath} (${commit.slice(0, 12)})...`);
+    removeWorktreeCleanly(entry.worktreePath);
     entry.status = 'PRUNED';
     syncCommitStatusToDb(commit, entry, { skipDbSync });
     pruned += 1;
@@ -624,11 +825,6 @@ export function pruneExcessWorktrees(maxKeep, protectedCommits = new Set(), { sk
   }
   if (pruned > 0) {
     saveCommitMap(commitMap);
-    try {
-      runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'prune']);
-    } catch {
-      // ignore
-    }
   }
   return pruned;
 }
@@ -641,13 +837,16 @@ export function pruneStaleWorktrees({ skipDbSync = false } = {}) {
 
   for (const [commit, entry] of Object.entries(commitMap)) {
     const lastMs = Date.parse(entry.lastUsed || entry.builtAt || '');
-    if (!Number.isNaN(lastMs) && lastMs < cutoffMs && entry.worktreePath && fs.existsSync(entry.worktreePath)) {
+    if (
+      !Number.isNaN(lastMs) &&
+      lastMs < cutoffMs &&
+      entry.worktreePath &&
+      !entry.compact &&
+      !entry.worktreePath.startsWith(BUNDLES_DIR) &&
+      fs.existsSync(entry.worktreePath)
+    ) {
       console.log(`[engine-updater] Pruning stale worktree ${entry.worktreePath} (${commit})...`);
-      try {
-        runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'remove', '--force', entry.worktreePath]);
-      } catch {
-        fs.rmSync(entry.worktreePath, { recursive: true, force: true });
-      }
+      removeWorktreeCleanly(entry.worktreePath);
       entry.status = 'PRUNED';
       changed = true;
       syncCommitStatusToDb(commit, entry, { skipDbSync });
@@ -664,11 +863,11 @@ export function pruneStaleWorktrees({ skipDbSync = false } = {}) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const commitArg = process.argv.slice(2).find(a => !a.startsWith('--'));
+  const commitArgs = process.argv.slice(2).filter(a => !a.startsWith('--'));
   const skipDbSync = process.argv.includes('--no-db-sync');
   bootstrapOrFetchMirror({ forceFetch: true });
-  if (commitArg) {
-    await ensureCommitWorktree(commitArg, { skipDbSync });
+  if (commitArgs.length > 0) {
+    await prewarmCommitsSequential(commitArgs, { skipDbSync });
   }
   pruneStaleWorktrees({ skipDbSync });
 }

@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tracing::warn;
 
-use crate::api::AppState;
+use crate::api::{AppState, REPLAY_STATUS_CACHE_KEY};
 use crate::db::{
     self, WorkerClaimRequest, WorkerCommitStatusRequest, WorkerHeartbeatRequest,
     WorkerReleaseRequest, WorkerRequeueRequest, WorkerSubmitRequest,
@@ -326,7 +326,7 @@ async fn worker_submit(
     }
     match db::submit_replay_results(&state.pool, &req).await {
         Ok(resp) => {
-            state.cache.invalidate_all().await;
+            state.cache.invalidate_key(REPLAY_STATUS_CACHE_KEY).await;
             (StatusCode::OK, Json(resp)).into_response()
         }
         Err(err) => {
@@ -369,7 +369,7 @@ async fn worker_commit_status(
     }
     match db::report_engine_commit_status(&state.pool, &req).await {
         Ok(()) => {
-            state.cache.invalidate_all().await;
+            state.cache.invalidate_key(REPLAY_STATUS_CACHE_KEY).await;
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
         Err(err) => {
@@ -392,7 +392,7 @@ async fn worker_requeue(
     }
     match db::requeue_replay_matches(&state.pool, &req).await {
         Ok(resp) => {
-            state.cache.invalidate_all().await;
+            state.cache.invalidate_key(REPLAY_STATUS_CACHE_KEY).await;
             (StatusCode::OK, Json(resp)).into_response()
         }
         Err(err) => {

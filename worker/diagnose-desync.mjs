@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// Phase 0 Diagnostic & Benchmark CLI for HvN Elo v2 Replay Worker.
+// Diagnostic & Local A/B Benchmark CLI for HvN Elo v2 Replay Worker (v2.2).
 // - Loads .env OpenFront credentials (never prints secrets)
-// - Ensures worktree for a target commit (default: 00a2aecfab738eb1268f364dc4221cad49e0e084)
-// - Runs sample production matches (verified + known desync IDs) through sim-worker.ts
-// - Tests cold vs cached mapFiles, logs exact first desync tick/hash/turn details, and reports ms/match + RSS.
+// - Supports both live OpenFront API game IDs (--games) and offline .json.zst samples (--local-dir)
+// - Uses native Node 24+ TypeScript execution (execArgv=[]) and logs ms/match, ticks/sec, and RSS.
 
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { Worker } from 'node:worker_threads';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -31,52 +31,40 @@ function loadDotEnv(filePath) {
 
 loadDotEnv(path.join(REPO_ROOT, '.env'));
 
-const { requireOpenFrontAuth, SlidingRateLimiter, fetchAuthenticated } = await import('./auth.mjs');
 const { ensureCommitWorktree } = await import('./engine-updater.mjs');
-
-const AUTH = requireOpenFrontAuth();
-const API_BASE = (process.env.OPENFRONT_API_BASE || 'https://api.openfront.io').replace(/\/+$/, '');
-const limiter = new SlidingRateLimiter(20);
 
 const DEFAULT_COMMIT = '00a2aecfab738eb1268f364dc4221cad49e0e084';
 const DEFAULT_GAMES = [
-  'fkAiHPgLSX', // known verified on 00a2aecf
-  'fDktQXj4Wg', // known desync on 00a2aecf
-  'fd6JQkb9nh', // known desync on 00a2aecf
-  'f5FzSQ9gzQ', // known desync on 00a2aecf
-  'funDEJSgkR', // known desync on 00a2aecf
-  'fYeDdS4hyY', // known desync on 00a2aecf
-  'ftXyxh4EXe'  // known desync on 00a2aecf
+  'fkAiHPgLSX',
+  'fDktQXj4Wg',
+  'fd6JQkb9nh',
+  'f5FzSQ9gzQ',
+  'funDEJSgkR',
+  'fYeDdS4hyY',
+  'ftXyxh4EXe'
 ];
 
 function parseArgs(argv) {
   let commit = DEFAULT_COMMIT;
   let games = [];
+  let localDir = '';
+  let limit = 0;
   let inspectOnly = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--commit' && argv[i + 1]) commit = argv[++i];
     else if (a === '--games' && argv[i + 1]) games = argv[++i].split(',').map(s => s.trim()).filter(Boolean);
+    else if (a === '--local-dir' && argv[i + 1]) localDir = path.resolve(argv[++i]);
+    else if (a === '--limit' && argv[i + 1]) limit = Number(argv[++i]);
     else if (a === '--inspect-only') inspectOnly = true;
   }
-  return { commit, games: games.length ? games : DEFAULT_GAMES, inspectOnly };
-}
-
-function resolveTsxExecArgv() {
-  const candidates = [
-    process.env.TSX_LOADER_PATH,
-    path.join(__dirname, 'node_modules', 'tsx', 'dist', 'loader.mjs'),
-    '/opt/node24/lib/node_modules/tsx/dist/loader.mjs'
-  ].filter(Boolean);
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return ['--import', pathToFileURL(p).href];
-  }
-  return ['--import', 'tsx'];
+  return { commit, games: games.length ? games : DEFAULT_GAMES, localDir, limit, inspectOnly };
 }
 
 function runWorkerOnce(worker, task) {
   return new Promise((resolve, reject) => {
     const onMsg = msg => {
+      if (msg && msg.type === 'progress') return;
       cleanup();
       resolve(msg);
     };
@@ -95,57 +83,82 @@ function runWorkerOnce(worker, task) {
 }
 
 async function main() {
-  const { commit, games, inspectOnly } = parseArgs(process.argv.slice(2));
-  console.log(`[diagnose] Ensuring worktree for ${commit}...`);
+  const { commit, games, localDir, limit, inspectOnly } = parseArgs(process.argv.slice(2));
+  console.log(`[diagnose] Ensuring engine bundle for ${commit}...`);
   const t0 = performance.now();
   const entry = await ensureCommitWorktree(commit, { skipDbSync: true });
-  console.log(`[diagnose] Worktree ready in ${Math.round(performance.now() - t0)} ms -> status=${entry?.status} path=${entry?.worktreePath} bundle=${Boolean(entry?.bundlePath)}`);
+  console.log(
+    `[diagnose] Engine ready in ${Math.round(performance.now() - t0)} ms -> status=${entry?.status} path=${entry?.worktreePath} compact=${Boolean(entry?.compact)}`
+  );
   if (!entry || entry.status !== 'READY') {
-    console.error('[diagnose] Worktree not ready:', entry);
+    console.error('[diagnose] Engine not ready:', entry);
     process.exit(1);
   }
   if (inspectOnly) return;
 
-  const execArgv = resolveTsxExecArgv();
-  const tsconfigPath = path.join(entry.worktreePath, 'tsconfig.json');
-  const env = fs.existsSync(tsconfigPath)
-    ? { ...process.env, TSX_TSCONFIG_PATH: tsconfigPath }
-    : process.env;
-  const worker = new Worker(path.join(__dirname, 'sim-worker.ts'), { execArgv, env });
+  const worker = new Worker(path.join(__dirname, 'sim-worker.ts'), {
+    execArgv: [],
+    resourceLimits: { maxOldGenerationSizeMb: 768, maxYoungGenerationSizeMb: 64 }
+  });
 
-  const stats = { verified: 0, desync: 0, unsupported: 0, error: 0, totalMs: 0 };
+  const stats = { verified: 0, desync: 0, unsupported: 0, error: 0, totalMs: 0, totalTurns: 0 };
   try {
-    for (const gameId of games) {
+    let payloads = [];
+    if (localDir) {
+      let files = fs
+        .readdirSync(localDir)
+        .filter(f => f.endsWith('.json.zst') || f.endsWith('.json'))
+        .sort();
+      if (limit > 0) files = files.slice(0, limit);
+      payloads = files.map(f => ({
+        gameId: f.replace(/\.json(\.zst)?$/, ''),
+        load: async () => {
+          const buf = fs.readFileSync(path.join(localDir, f));
+          return f.endsWith('.zst') ? zlib.zstdDecompressSync(buf) : buf;
+        }
+      }));
+    } else {
+      const { requireOpenFrontAuth, SlidingRateLimiter, fetchAuthenticated } = await import('./auth.mjs');
+      const auth = requireOpenFrontAuth();
+      const apiBase = (process.env.OPENFRONT_API_BASE || 'https://api.openfront.io').replace(/\/+$/, '');
+      const limiter = new SlidingRateLimiter(20);
+      const list = limit > 0 ? games.slice(0, limit) : games;
+      payloads = list.map(gameId => ({
+        gameId,
+        load: async () => {
+          const res = await fetchAuthenticated(`${apiBase}/public/game/${encodeURIComponent(gameId)}`, auth, limiter);
+          return Buffer.from(await res.arrayBuffer());
+        }
+      }));
+    }
+
+    for (const item of payloads) {
       const fetchStart = performance.now();
-      const res = await fetchAuthenticated(`${API_BASE}/public/game/${encodeURIComponent(gameId)}`, AUTH, limiter);
-      const rawBuf = Buffer.from(await res.arrayBuffer());
+      const rawBuf = await item.load();
       const fetchMs = Math.round(performance.now() - fetchStart);
 
-      // Build dummy playerIdMap from payload itself so sim-worker runs cleanly
       const parsed = JSON.parse(rawBuf.toString('utf8'));
       const info = parsed.info || parsed;
-      const playerIdMap = {};
-      let pid = 1;
-      for (const p of info.players || []) {
-        const pub = String(p.publicID || p.persistentID || '').trim();
-        if (pub && pub.toUpperCase() !== 'REDACTED') playerIdMap[pub] = pid++;
-      }
-
       const ab = rawBuf.buffer.slice(rawBuf.byteOffset, rawBuf.byteOffset + rawBuf.byteLength);
+
       const simStart = performance.now();
       const msg = await runWorkerOnce(worker, {
-        gameId,
+        gameId: item.gameId,
         worktreePath: entry.worktreePath,
-        replayBuffer: ab,
-        playerIdMap
+        replayBuffer: ab
       });
       const simMs = Math.round(performance.now() - simStart);
       stats.totalMs += simMs;
+      const turns = Number(info.num_turns || parsed.turns?.length || 0);
+      stats.totalTurns += turns;
 
       const rssMb = Math.round(process.memoryUsage().rss / 1048576);
+      const tps = simMs > 0 ? Math.round((turns * 1000) / simMs) : 0;
       if (!msg.ok) {
         stats.error += 1;
-        console.log(`[diagnose] ${gameId} | map=${info.config?.gameMap} turns=${info.num_turns} commit=${parsed.gitCommit} | ERROR (${simMs}ms, fetch=${fetchMs}ms, rss=${rssMb}MB): ${msg.error}`);
+        console.log(
+          `[diagnose] ${item.gameId} | map=${info.config?.gameMap} turns=${turns} | ERROR (${simMs}ms, load=${fetchMs}ms, rss=${rssMb}MB): ${msg.error}`
+        );
       } else {
         const r = msg.result;
         if (r.status === 'verified') stats.verified += 1;
@@ -154,13 +167,19 @@ async function main() {
         const extra = r.status === 'desync'
           ? `tick=${r.tick} exp=${r.expectedHash} act=${r.actualHash}`
           : r.status === 'verified'
-            ? `features=${r.features?.length ?? 0} spawnEnd=${r.spawnPhaseEnd} garbageTick=${r.garbageTimeTick}`
+            ? `features=${r.features?.length ?? 0} spawnEnd=${r.spawnPhaseEnd} garbageTick=${r.garbageTimeTick} (${tps} ticks/s)`
             : `reason=${r.reason}`;
-        console.log(`[diagnose] ${gameId} | map=${info.config?.gameMap} (${info.config?.gameMapSize}) turns=${info.num_turns} commit=${parsed.gitCommit?.slice(0, 12)} | ${r.status.toUpperCase()} (${simMs}ms, fetch=${fetchMs}ms, rss=${rssMb}MB) | ${extra}`);
+        console.log(
+          `[diagnose] ${item.gameId} | map=${info.config?.gameMap} (${info.config?.gameMapSize}) turns=${turns} | ${r.status.toUpperCase()} (${simMs}ms, load=${fetchMs}ms, rss=${rssMb}MB) | ${extra}`
+        );
       }
     }
-    const avgMs = games.length ? Math.round(stats.totalMs / games.length) : 0;
-    console.log(`[diagnose] SUMMARY: verified=${stats.verified} desync=${stats.desync} unsupported=${stats.unsupported} error=${stats.error} | avgSimMs=${avgMs}ms`);
+    const count = payloads.length;
+    const avgMs = count ? Math.round(stats.totalMs / count) : 0;
+    const avgTps = stats.totalMs > 0 ? Math.round((stats.totalTurns * 1000) / stats.totalMs) : 0;
+    console.log(
+      `[diagnose] SUMMARY: verified=${stats.verified} desync=${stats.desync} unsupported=${stats.unsupported} error=${stats.error} | avgSimMs=${avgMs}ms | avgTicksPerSec=${avgTps}`
+    );
   } finally {
     await worker.terminate();
   }

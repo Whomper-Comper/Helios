@@ -21,7 +21,7 @@ EnvironmentFile=-/opt/hvn-elo/.env
 Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
 Environment=HVN_DATA_DIR=/var/lib/hvn-elo
 Environment=ENGINE_POOL_DIR=/var/lib/hvn-elo/engine-pool
-Environment=WORKER_CONCURRENCY=1
+Environment=WORKER_CONCURRENCY=2
 Environment=WORKER_MAX_REQ_PER_10S=70
 Nice=15
 MemoryMax=4G

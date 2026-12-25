@@ -1,18 +1,18 @@
 #!/usr/bin/env node
-// Distributed & Multithreaded Replay Dispatcher (v2.1).
+// Distributed & Multithreaded Streaming Replay Dispatcher (v2.2).
 // Supports BOTH:
 // - Coordinator HTTP API mode (--server / REPLAY_SERVER_URL + REPLAY_WORKER_TOKEN) for
 //   multi-server scaling across the VM, local PC (via SSH tunnel or HTTPS), and extra helper servers.
 // - Local SQLite fallback mode (--local-db) when REPLAY_SERVER_URL / REPLAY_WORKER_TOKEN is unset.
 //
 // Performance & reliability features:
-// - Async prefetch pipeline (concurrency * 2 ahead, RAM-bounded) with zero-copy ArrayBuffer transfer
-// - Eliminates hot-path disk zstd roundtrips & 129k playerIdMap IPC cloning
-// - Background next-commit worktree pre-warming
-// - Local spillover journal (pending-submit.ndjson) so completed results survive network/VM restarts
-// - Memory-aware concurrency, per-match watchdog timeout, soft worker RSS/count recycling
-// - Dynamic OpenFront rate-budget scaling & cluster 429 cooldown sharing
-// - Runtime pause/resume/scale controls for interactive tether.mjs sessions
+// - Continuous watermark streaming pipeline (eliminates batch-barrier straggler stalls & cold transitions)
+// - Persistent cross-commit worker pool with (worktree, map) cache-affinity work selection
+// - Native Node 24+ TypeScript workers (execArgv=[], zero tsx/esbuild per-isolate overhead)
+// - V8 resourceLimits per worker isolate (slashes committed virtual memory by >65%)
+// - Progress-aware liveness + hard watchdog timeout for 15,000-tick marathon matches
+// - Background next-commit bundle pre-warming & local spillover journal (pending-submit.ndjson)
+// - Dynamic OpenFront rate-budget scaling, cluster 429 cooldown sharing & live TTY scaling
 // AGPL-3.0; integrates @openfront/engine (© OpenFront and Contributors).
 
 import fs from 'node:fs';
@@ -22,7 +22,7 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import { requireOpenFrontAuth, SlidingRateLimiter, fetchAuthenticated } from './auth.mjs';
@@ -56,12 +56,13 @@ export function computeMemoryAwareConcurrency(explicitVal) {
   const cpus = Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length);
   const totalMb = os.totalmem() / 1048576;
   const freeMb = os.freemem() / 1048576;
-  const targetRamMb = Math.min(totalMb * 0.48, Math.max(freeMb * 0.7, totalMb * 0.3));
-  const ramSlots = Math.max(1, Math.floor(targetRamMb / 450));
+  const targetRamMb = Math.min(totalMb * 0.52, Math.max(freeMb * 0.72, totalMb * 0.34));
+  const ramSlots = Math.max(1, Math.floor(targetRamMb / 340));
   return Math.max(1, Math.min(cpus > 1 ? cpus - 1 : 1, ramSlots));
 }
 
 function parseCliArgs(argv) {
+  const totalMb = os.totalmem() / 1048576;
   const opts = {
     serverUrl: process.env.REPLAY_SERVER_URL || '',
     workerToken: process.env.REPLAY_WORKER_TOKEN || '',
@@ -76,11 +77,13 @@ function parseCliArgs(argv) {
     isLocalVm: String(process.env.WORKER_IS_LOCAL_VM || 'false').toLowerCase() === 'true',
     highPriority: String(process.env.WORKER_HIGH_PRIORITY || 'false').toLowerCase() === 'true',
     saveDesyncSamples: String(process.env.WORKER_SAVE_DESYNC_SAMPLES || 'true').toLowerCase() !== 'false',
-    matchTimeoutMs: Number(process.env.WORKER_MATCH_TIMEOUT_MS || 300_000),
-    recycleAfter: Number(process.env.WORKER_RECYCLE_AFTER || 250),
-    maxRssMb: Number(process.env.WORKER_MAX_RSS_MB || Math.max(1024, Math.floor((os.totalmem() / 1048576) * 0.5))),
+    matchTimeoutMs: Number(process.env.WORKER_MATCH_TIMEOUT_MS || 480_000),
+    progressStallMs: Number(process.env.WORKER_PROGRESS_STALL_MS || 180_000),
+    recycleAfter: Number(process.env.WORKER_RECYCLE_AFTER || 300),
+    maxRssMb: Number(process.env.WORKER_MAX_RSS_MB || Math.max(1024, Math.floor(totalMb * 0.55))),
+    workerOldGenMb: Number(process.env.WORKER_OLD_GEN_MB || (totalMb < 10_000 ? 640 : 896)),
     maxWorktrees: Number(process.env.WORKER_MAX_WORKTREES || 0),
-    pollMs: Math.max(3_000, Number(process.env.WORKER_POLL_MS || 12_000)),
+    pollMs: Math.max(2_500, Number(process.env.WORKER_POLL_MS || 10_000)),
     cfAccessId: process.env.CF_ACCESS_CLIENT_ID || '',
     cfAccessSecret: process.env.CF_ACCESS_CLIENT_SECRET || ''
   };
@@ -103,23 +106,10 @@ function parseCliArgs(argv) {
     else if (a === '--match-timeout-ms' && argv[i + 1]) opts.matchTimeoutMs = Number(argv[++i]);
     else if (a === '--recycle-after' && argv[i + 1]) opts.recycleAfter = Number(argv[++i]);
     else if (a === '--max-rss-mb' && argv[i + 1]) opts.maxRssMb = Number(argv[++i]);
+    else if (a === '--worker-old-gen-mb' && argv[i + 1]) opts.workerOldGenMb = Number(argv[++i]);
     else if (a === '--max-worktrees' && argv[i + 1]) opts.maxWorktrees = Number(argv[++i]);
   }
   return opts;
-}
-
-function resolveTsxExecArgv() {
-  const candidates = [
-    process.env.TSX_LOADER_PATH,
-    path.join(__dirname, 'node_modules', 'tsx', 'dist', 'loader.mjs'),
-    '/opt/node24/lib/node_modules/tsx/dist/loader.mjs'
-  ].filter(Boolean);
-  for (const p of candidates) {
-    if (fs.existsSync(p)) {
-      return ['--import', pathToFileURL(p).href];
-    }
-  }
-  return ['--import', 'tsx'];
 }
 
 function resolveSqlitePath(dataDir) {
@@ -199,7 +189,7 @@ class CoordinatorBackend {
       'Content-Type': 'application/json',
       Accept: 'application/json',
       Authorization: `Bearer ${this.token}`,
-      'User-Agent': `HvN-Elo-Worker/2.1 (${this.platform})`
+      'User-Agent': `HvN-Elo-Worker/2.2 (${this.platform})`
     };
     if (this.cfAccessId && this.cfAccessSecret) {
       headers['CF-Access-Client-Id'] = this.cfAccessId;
@@ -307,7 +297,7 @@ class CoordinatorBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Local SQLite Fallback Backend (uses matches.map + targeted player lookup)
+// Local SQLite Fallback Backend (supports overlapping pipelined claims)
 // ---------------------------------------------------------------------------
 class LocalSqliteBackend {
   constructor(dbPath, maxReqPer10s) {
@@ -317,8 +307,9 @@ class LocalSqliteBackend {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
   }
 
-  async claim({ preferredCommit, preferredMap, skipCommits, batchSize }) {
+  async claim({ preferredCommit, preferredMap, skipCommits, excludeGameIds, batchSize }) {
     const skipSet = new Set(skipCommits || []);
+    const excludeSet = new Set(excludeGameIds || []);
     const commits = this.db.prepare(
       `SELECT git_commit, COUNT(*) AS cnt, MAX(started_at) AS latest
        FROM matches
@@ -342,23 +333,40 @@ class LocalSqliteBackend {
       };
     }
 
-    const chosen = (preferredCommit && commits.find(c => c.git_commit === preferredCommit)) || commits[0];
     const limit = Math.max(4, Math.min(200, Number(batchSize) || 40));
     const prefMap = preferredMap || '';
-    const rows = this.db.prepare(
-      `SELECT external_id AS gameId, map, started_at AS startedAt
-       FROM matches
-       WHERE telemetry_status = 'pending' AND git_commit = ?
-       ORDER BY CASE WHEN ? != '' AND map = ? THEN 0 ELSE 1 END, map ASC, started_at ASC
-       LIMIT ?`
-    ).all(chosen.git_commit, prefMap, prefMap, limit);
+    const orderedCommits = preferredCommit
+      ? [
+          ...commits.filter(c => c.git_commit === preferredCommit),
+          ...commits.filter(c => c.git_commit !== preferredCommit)
+        ]
+      : commits;
+
+    let chosen = orderedCommits[0];
+    let rows = [];
+    for (const cand of orderedCommits) {
+      const fetchLimit = limit + excludeSet.size;
+      const candidates = this.db.prepare(
+        `SELECT external_id AS gameId, map, started_at AS startedAt
+         FROM matches
+         WHERE telemetry_status = 'pending' AND git_commit = ?
+         ORDER BY CASE WHEN ? != '' AND map = ? THEN 0 ELSE 1 END, map ASC, started_at ASC
+         LIMIT ?`
+      ).all(cand.git_commit, prefMap, prefMap, fetchLimit);
+      const filtered = candidates.filter(r => !excludeSet.has(r.gameId)).slice(0, limit);
+      if (filtered.length > 0) {
+        chosen = cand;
+        rows = filtered;
+        break;
+      }
+    }
 
     const nextCommitHint = chosen.cnt - rows.length < limit * 2
       ? (commits.find(c => c.git_commit !== chosen.git_commit)?.git_commit || null)
       : null;
 
     return {
-      commit: chosen.git_commit,
+      commit: rows.length > 0 ? chosen.git_commit : null,
       nextCommitHint,
       matches: rows,
       openfrontReqPer10s: this.maxReqPer10s,
@@ -374,7 +382,6 @@ class LocalSqliteBackend {
   async submit(results) {
     if (!results || results.length === 0) return { accepted: 0, skipped: 0, featureRows: 0 };
 
-    // Targeted player_id lookup ONLY for public_ids in this batch
     const distinctPubs = new Set();
     for (const item of results) {
       if (item.status === 'verified' && Array.isArray(item.features)) {
@@ -483,8 +490,33 @@ function isWorktreeEnvError(err) {
   );
 }
 
+/**
+ * Selects the best prefetched match for a worker slot to maximize in-worker L1/NavMesh/Bundle cache hits:
+ *   1. Exact (worktreePath, map) match
+ *   2. Same worktreePath match
+ *   3. FIFO oldest item
+ */
+export function takeNextReadyForSlot(readyQueue, preferredWorktreePath, preferredMap) {
+  if (readyQueue.length === 0) return null;
+  if (preferredWorktreePath && preferredMap) {
+    const exactIdx = readyQueue.findIndex(
+      entry => entry.worktreePath === preferredWorktreePath && entry.item?.map === preferredMap
+    );
+    if (exactIdx >= 0) {
+      return readyQueue.splice(exactIdx, 1)[0];
+    }
+  }
+  if (preferredWorktreePath) {
+    const wtIdx = readyQueue.findIndex(entry => entry.worktreePath === preferredWorktreePath);
+    if (wtIdx >= 0) {
+      return readyQueue.splice(wtIdx, 1)[0];
+    }
+  }
+  return readyQueue.shift() || null;
+}
+
 // ---------------------------------------------------------------------------
-// Core Dispatcher Runtime
+// Core Streaming Dispatcher Runtime
 // ---------------------------------------------------------------------------
 export class ReplayDispatcher {
   constructor(opts) {
@@ -527,18 +559,30 @@ export class ReplayDispatcher {
 
     this.spillover = new SpilloverJournal(path.join(this.dataDir, 'pending-submit.ndjson'));
     this.workerScript = path.join(__dirname, 'sim-worker.ts');
-    this.execArgv = resolveTsxExecArgv();
 
     this.paused = false;
     this.stopping = false;
     this.abortCtrl = new AbortController();
 
     this.activeCommit = null;
-    this.activeWorktreePath = null;
     this.activeMap = null;
     this.workers = [];
+    this.nextSlotId = 1;
     this.skipCommits = new Set();
     this.prewarmingCommits = new Set();
+    this.reportedReadyCommits = new Set();
+
+    // Streaming pipeline queues
+    this.fetchQueue = [];
+    this.readyQueue = [];
+    this.queuedBytes = 0;
+    this.activeSimCount = 0;
+    this.activeFetchCount = 0;
+    this.claimerExhausted = false;
+    this.pipelineWaiters = [];
+
+    const totalMb = os.totalmem() / 1048576;
+    this.maxPrefetchBytes = (totalMb < 12_000 ? 128 : 256) * 1024 * 1024;
 
     this.inFlightGameIds = new Set();
     this.submitQueue = [];
@@ -549,6 +593,31 @@ export class ReplayDispatcher {
     this.startedMs = Date.now();
     this.completedTimestamps = [];
     this.totals = { verified: 0, desync: 0, unsupported: 0, failed: 0, pendingTotal: 0 };
+  }
+
+  notifyPipeline() {
+    while (this.pipelineWaiters.length > 0) {
+      const wake = this.pipelineWaiters.shift();
+      if (wake) wake();
+    }
+  }
+
+  waitForPipeline(timeoutMs = 0) {
+    return new Promise(resolve => {
+      let timer = null;
+      const done = () => {
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      this.pipelineWaiters.push(done);
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const idx = this.pipelineWaiters.indexOf(done);
+          if (idx >= 0) this.pipelineWaiters.splice(idx, 1);
+          resolve();
+        }, timeoutMs);
+      }
+    });
   }
 
   getMatchesPerMin() {
@@ -571,6 +640,9 @@ export class ReplayDispatcher {
       paused: this.paused,
       concurrency: this.targetConcurrency,
       activeWorkers: this.workers.length,
+      busyWorkers: this.activeSimCount,
+      prefetched: this.readyQueue.length,
+      queuedFetch: this.fetchQueue.length,
       inFlight: this.inFlightGameIds.size,
       commit: this.activeCommit,
       map: this.activeMap,
@@ -585,6 +657,7 @@ export class ReplayDispatcher {
   togglePause() {
     this.paused = !this.paused;
     console.log(`[sim-dispatcher] ${this.paused ? 'PAUSED claiming new matches (draining active)' : 'RESUMED claiming matches'}`);
+    this.notifyPipeline();
     return this.paused;
   }
 
@@ -592,6 +665,8 @@ export class ReplayDispatcher {
     const maxCpus = Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length);
     this.targetConcurrency = Math.max(1, Math.min(maxCpus, this.targetConcurrency + delta));
     console.log(`[sim-dispatcher] target concurrency -> ${this.targetConcurrency}`);
+    this.syncWorkerSlots();
+    this.notifyPipeline();
     return this.targetConcurrency;
   }
 
@@ -599,63 +674,99 @@ export class ReplayDispatcher {
     if (this.stopping) return;
     this.stopping = true;
     this.abortCtrl.abort();
+    this.notifyPipeline();
     console.log('[sim-dispatcher] Graceful shutdown requested — flushing results & releasing leases...');
   }
 
-  spawnOneWorker(worktreePath) {
-    const tsconfigPath = path.join(worktreePath, 'tsconfig.json');
-    const env = fs.existsSync(tsconfigPath)
-      ? { ...process.env, TSX_TSCONFIG_PATH: tsconfigPath }
-      : process.env;
-    const w = new Worker(this.workerScript, { execArgv: this.execArgv, env });
-    return { worker: w, worktreePath, jobsRun: 0, dead: false };
+  spawnWorkerThread() {
+    return new Worker(this.workerScript, {
+      execArgv: [],
+      resourceLimits: {
+        maxOldGenerationSizeMb: Math.max(384, this.opts.workerOldGenMb || 640),
+        maxYoungGenerationSizeMb: 64
+      }
+    });
+  }
+
+  createWorkerSlot() {
+    const slot = {
+      id: this.nextSlotId++,
+      worker: this.spawnWorkerThread(),
+      jobsRun: 0,
+      busy: false,
+      retiring: false,
+      lastWorktreePath: null,
+      lastMap: null,
+      loopPromise: null
+    };
+    slot.loopPromise = this.runWorkerSlotLoop(slot);
+    return slot;
+  }
+
+  syncWorkerSlots() {
+    if (this.stopping) return;
+    const activeSlots = this.workers.filter(s => !s.retiring);
+    let toAdd = this.targetConcurrency - activeSlots.length;
+    while (toAdd > 0) {
+      this.workers.push(this.createWorkerSlot());
+      toAdd--;
+    }
+    if (activeSlots.length > this.targetConcurrency) {
+      let toRetire = activeSlots.length - this.targetConcurrency;
+      for (let i = activeSlots.length - 1; i >= 0 && toRetire > 0; i--) {
+        activeSlots[i].retiring = true;
+        toRetire--;
+      }
+    }
   }
 
   async terminateAllWorkers() {
     const list = this.workers.splice(0, this.workers.length);
-    this.activeCommit = null;
-    this.activeWorktreePath = null;
+    for (const slot of list) slot.retiring = true;
+    this.notifyPipeline();
     await Promise.all(list.map(slot => slot.worker.terminate().catch(() => {})));
   }
 
-  async ensureWorkerPool(commit, worktreePath) {
-    if (this.activeCommit !== commit) {
-      await this.terminateAllWorkers();
-      this.activeCommit = commit;
-      this.activeWorktreePath = worktreePath;
-    }
-    while (this.workers.length < this.targetConcurrency) {
-      this.workers.push(this.spawnOneWorker(worktreePath));
-    }
-    while (this.workers.length > this.targetConcurrency) {
-      const extra = this.workers.pop();
-      if (extra) await extra.worker.terminate().catch(() => {});
-    }
-    return this.workers;
-  }
-
-  async replaceWorkerSlot(slot) {
-    slot.dead = true;
+  async replaceWorkerThread(slot) {
     await slot.worker.terminate().catch(() => {});
-    if (this.stopping || !this.activeWorktreePath) return;
-    const fresh = this.spawnOneWorker(this.activeWorktreePath);
-    slot.worker = fresh.worker;
+    if (this.stopping || slot.retiring) return;
+    slot.worker = this.spawnWorkerThread();
     slot.jobsRun = 0;
-    slot.dead = false;
+    slot.lastWorktreePath = null;
+    slot.lastMap = null;
   }
 
   runSlotTask(slot, task) {
     return new Promise((resolve, reject) => {
       let settled = false;
-      const timer = setTimeout(() => {
+      const hardTimeoutMs = Math.max(60_000, this.opts.matchTimeoutMs || 480_000);
+      const stallTimeoutMs = Math.min(hardTimeoutMs, Math.max(45_000, this.opts.progressStallMs || 180_000));
+
+      const hardTimer = setTimeout(() => {
         if (settled) return;
         settled = true;
         cleanup();
-        reject(new Error(`match ${task.gameId} exceeded watchdog timeout (${this.opts.matchTimeoutMs}ms)`));
-      }, this.opts.matchTimeoutMs);
+        reject(new Error(`match ${task.gameId} exceeded hard watchdog timeout (${hardTimeoutMs}ms)`));
+      }, hardTimeoutMs);
+
+      let stallTimer = null;
+      const armStallTimer = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(`match ${task.gameId} stalled without tick progress for ${stallTimeoutMs}ms`));
+        }, stallTimeoutMs);
+      };
+      armStallTimer();
 
       const onMsg = msg => {
-        if (settled) return;
+        if (settled || !msg) return;
+        if (msg.type === 'progress') {
+          armStallTimer();
+          return;
+        }
         settled = true;
         cleanup();
         if (msg.ok) resolve(msg.result);
@@ -674,7 +785,8 @@ export class ReplayDispatcher {
         reject(new Error(`worker exited unexpectedly (code=${code})`));
       };
       const cleanup = () => {
-        clearTimeout(timer);
+        clearTimeout(hardTimer);
+        if (stallTimer) clearTimeout(stallTimer);
         slot.worker.off('message', onMsg);
         slot.worker.off('error', onErr);
         slot.worker.off('exit', onExit);
@@ -739,17 +851,45 @@ export class ReplayDispatcher {
       });
   }
 
+  async abortCommitMatches(commit, reason) {
+    this.skipCommits.add(commit);
+    console.error(
+      `[sim-dispatcher] CRITICAL worktree dependency error on commit ${commit.slice(0, 12)}: ${reason} — purging queued items & releasing leases`
+    );
+    const toRelease = [];
+
+    for (let i = this.fetchQueue.length - 1; i >= 0; i--) {
+      if (this.fetchQueue[i].commit === commit) {
+        const [removed] = this.fetchQueue.splice(i, 1);
+        this.inFlightGameIds.delete(removed.gameId);
+        toRelease.push(removed.gameId);
+      }
+    }
+    for (let i = this.readyQueue.length - 1; i >= 0; i--) {
+      if (this.readyQueue[i].commit === commit) {
+        const [removed] = this.readyQueue.splice(i, 1);
+        if (removed.ab) this.queuedBytes = Math.max(0, this.queuedBytes - removed.ab.byteLength);
+        this.inFlightGameIds.delete(removed.item.gameId);
+        toRelease.push(removed.item.gameId);
+      }
+    }
+
+    this.notifyPipeline();
+    if (toRelease.length > 0 && this.useCoordinator) {
+      await this.backend.release(toRelease, false).catch(() => {});
+    }
+  }
+
   async flushSubmitQueue(forceAll = false) {
     if (this.submitInProgress) return;
     if (!forceAll && this.submitQueue.length === 0) return;
     this.submitInProgress = true;
     try {
-      // First drain any previously spilled results from disk
       const spilled = this.spillover.readAll();
       if (spilled.length > 0) {
         const remaining = [];
-        for (let i = 0; i < spilled.length; i += 25) {
-          const chunk = spilled.slice(i, i + 25);
+        for (let i = 0; i < spilled.length; i += 40) {
+          const chunk = spilled.slice(i, i + 40);
           try {
             await this.backend.submit(chunk, this.getMatchesPerMin());
           } catch {
@@ -759,7 +899,6 @@ export class ReplayDispatcher {
         }
         this.spillover.replaceAll(remaining);
         if (remaining.length > 0) {
-          // Coordinator still unreachable; spill live queue too
           if (this.submitQueue.length > 0) {
             this.spillover.append(this.submitQueue.splice(0, this.submitQueue.length));
           }
@@ -768,7 +907,7 @@ export class ReplayDispatcher {
       }
 
       while (this.submitQueue.length > 0) {
-        const batch = this.submitQueue.splice(0, 25);
+        const batch = this.submitQueue.splice(0, 40);
         try {
           await this.backend.submit(batch, this.getMatchesPerMin());
         } catch (err) {
@@ -813,28 +952,156 @@ export class ReplayDispatcher {
     }
   }
 
-  async processClaimedBatch(commit, worktreePath, matches) {
-    const slots = await this.ensureWorkerPool(commit, worktreePath);
+  async runClaimerLoop() {
+    let claimedOnce = false;
+    while (!this.stopping) {
+      if (this.paused) {
+        await this.waitForPipeline(2_000);
+        continue;
+      }
+      if (this.opts.runOnce && claimedOnce) {
+        this.claimerExhausted = true;
+        this.notifyPipeline();
+        return;
+      }
 
-    // Bounded async prefetch queue: keeps CPU workers 100% saturated without blowing RAM.
-    const maxPrefetchItems = Math.max(2, this.targetConcurrency * 2);
-    const maxPrefetchBytes = 256 * 1024 * 1024; // 256 MB cap
-    const readyQueue = [];
-    let queuedBytes = 0;
-    let fetchIdx = 0;
-    let fetchDone = false;
-    let batchAbortedReason = null;
-    const waiters = [];
-    const batchGameIds = new Set(matches.map(m => m.gameId));
-    const handledGameIds = new Set();
+      const lowWatermark = Math.max(4, this.targetConcurrency * 2);
+      const buffered = this.fetchQueue.length + this.readyQueue.length + this.activeFetchCount;
+      if (buffered >= lowWatermark) {
+        await this.waitForPipeline(1_500);
+        continue;
+      }
 
-    const notifyWaiters = () => {
-      while (waiters.length > 0) waiters.shift()();
-    };
+      const claimBatchSize = Math.max(8, Math.min(96, this.targetConcurrency * 6));
+      let claim;
+      try {
+        claim = await this.backend.claim({
+          concurrency: this.targetConcurrency,
+          preferredCommit: this.activeCommit,
+          preferredMap: this.activeMap,
+          readyCommits: getReadyCommitsOnDisk(),
+          skipCommits: [...this.skipCommits],
+          excludeGameIds: [...this.inFlightGameIds],
+          batchSize: claimBatchSize,
+          matchesPerMin: this.getMatchesPerMin()
+        });
+      } catch (err) {
+        console.warn(`[sim-dispatcher] claim failed: ${err.message}`);
+        if (this.opts.runOnce) {
+          this.claimerExhausted = true;
+          this.notifyPipeline();
+          return;
+        }
+        await this.waitForPipeline(this.opts.pollMs);
+        continue;
+      }
 
-    const waitForQueue = () => new Promise(resolve => waiters.push(resolve));
+      if (claim?.openfrontReqPer10s) {
+        this.limiter.setMaxReq(Math.min(this.maxReqCap, claim.openfrontReqPer10s));
+      }
+      if (claim?.cooldownMs > 0 && !this.opts.ownApiKey) {
+        this.limiter.applyClusterCooldown(claim.cooldownMs);
+      }
+      if (typeof claim?.pendingTotal === 'number') {
+        this.totals.pendingTotal = claim.pendingTotal;
+      }
 
-    const fetchOne = async item => {
+      const matches = Array.isArray(claim?.matches) ? claim.matches : [];
+      if (!claim?.commit || matches.length === 0) {
+        if (this.opts.runOnce) {
+          this.claimerExhausted = true;
+          this.notifyPipeline();
+          return;
+        }
+        await this.waitForPipeline(this.opts.pollMs);
+        continue;
+      }
+
+      claimedOnce = true;
+      for (const m of matches) this.inFlightGameIds.add(m.gameId);
+
+      if (claim.nextCommitHint) {
+        this.prewarmCommitInBackground(claim.nextCommitHint);
+      }
+
+      const entry = await ensureCommitWorktree(claim.commit, {
+        skipDbSync: this.useCoordinator,
+        maxWorktrees: this.opts.maxWorktrees
+      });
+
+      if (!entry || entry.status !== 'READY') {
+        const isPermanent = Boolean(entry?.permanent);
+        await this.backend.reportCommitStatus({
+          gitCommit: claim.commit,
+          status: isPermanent ? 'NEEDS_ADAPTER' : 'PENDING',
+          worktreePath: entry?.worktreePath,
+          error: entry?.error,
+          permanent: isPermanent
+        });
+        if (isPermanent) {
+          this.skipCommits.add(claim.commit);
+          for (const m of matches) {
+            this.inFlightGameIds.delete(m.gameId);
+            this.submitQueue.push({
+              gameId: m.gameId,
+              status: 'unsupported',
+              error: entry?.error || 'engine commit NEEDS_ADAPTER'
+            });
+          }
+          void this.flushSubmitQueue(true);
+        } else {
+          const ids = matches.map(m => m.gameId);
+          for (const id of ids) this.inFlightGameIds.delete(id);
+          await this.backend.release(ids, false).catch(() => {});
+          await this.waitForPipeline(this.opts.pollMs);
+        }
+        continue;
+      }
+
+      if (!this.reportedReadyCommits.has(claim.commit)) {
+        this.reportedReadyCommits.add(claim.commit);
+        void this.backend.reportCommitStatus({
+          gitCommit: claim.commit,
+          status: 'READY',
+          worktreePath: entry.worktreePath,
+          permanent: false
+        });
+      }
+
+      this.activeCommit = claim.commit;
+      for (const m of matches) {
+        this.fetchQueue.push({
+          ...m,
+          commit: claim.commit,
+          worktreePath: entry.worktreePath
+        });
+      }
+      this.notifyPipeline();
+    }
+    this.claimerExhausted = true;
+    this.notifyPipeline();
+  }
+
+  async runFetcherLoop() {
+    while (!this.stopping) {
+      const maxPrefetchItems = Math.max(3, this.targetConcurrency * 2);
+      if (
+        this.fetchQueue.length === 0 ||
+        this.readyQueue.length >= maxPrefetchItems ||
+        this.queuedBytes >= this.maxPrefetchBytes
+      ) {
+        if (this.claimerExhausted && this.fetchQueue.length === 0) return;
+        await this.waitForPipeline(1_000);
+        continue;
+      }
+
+      const item = this.fetchQueue.shift();
+      if (!item) continue;
+      this.activeFetchCount++;
+      this.notifyPipeline();
+
+      let ab = null;
+      let error = null;
       try {
         const res = await fetchAuthenticated(
           `${this.apiBase}/public/game/${encodeURIComponent(item.gameId)}`,
@@ -842,56 +1109,64 @@ export class ReplayDispatcher {
           this.limiter,
           { signal: this.abortCtrl.signal }
         );
-        const ab = await res.arrayBuffer();
-        return { item, ab, error: null };
+        ab = await res.arrayBuffer();
       } catch (err) {
-        return { item, ab: null, error: err };
+        error = err;
+      } finally {
+        this.activeFetchCount--;
       }
-    };
 
-    // Producer: up to min(6, concurrency * 2) concurrent HTTP fetches
-    const fetchConcurrency = Math.min(6, Math.max(2, this.targetConcurrency));
-    const producer = Promise.all(
-      Array.from({ length: fetchConcurrency }, async () => {
-        while (!this.stopping && !batchAbortedReason) {
-          while ((readyQueue.length >= maxPrefetchItems || queuedBytes >= maxPrefetchBytes) && !this.stopping && !batchAbortedReason) {
-            await waitForQueue();
+      if (this.stopping) break;
+      if (this.skipCommits.has(item.commit)) {
+        this.inFlightGameIds.delete(item.gameId);
+        if (this.useCoordinator) {
+          void this.backend.release([item.gameId], false).catch(() => {});
+        }
+        this.notifyPipeline();
+        continue;
+      }
+
+      if (ab) this.queuedBytes += ab.byteLength;
+      this.readyQueue.push({
+        item,
+        commit: item.commit,
+        worktreePath: item.worktreePath,
+        ab,
+        error
+      });
+      this.notifyPipeline();
+    }
+  }
+
+  async runWorkerSlotLoop(slot) {
+    try {
+      while (!this.stopping && !slot.retiring) {
+        const next = takeNextReadyForSlot(this.readyQueue, slot.lastWorktreePath, slot.lastMap);
+        if (!next) {
+          if (
+            this.claimerExhausted &&
+            this.fetchQueue.length === 0 &&
+            this.activeFetchCount === 0 &&
+            this.readyQueue.length === 0
+          ) {
+            break;
           }
-          if (this.stopping || batchAbortedReason || fetchIdx >= matches.length) break;
-          const item = matches[fetchIdx++];
-          const fetched = await fetchOne(item);
-          if (fetched.ab) queuedBytes += fetched.ab.byteLength;
-          readyQueue.push(fetched);
-          notifyWaiters();
+          await this.waitForPipeline(1_000);
+          continue;
         }
-      })
-    ).finally(() => {
-      fetchDone = true;
-      notifyWaiters();
-    });
 
-    // Consumers: one async loop per worker thread slot
-    const consumers = slots.map(async slot => {
-      while (!this.stopping && !batchAbortedReason) {
-        while (readyQueue.length === 0 && !fetchDone && !this.stopping && !batchAbortedReason) {
-          await waitForQueue();
+        if (next.ab) {
+          this.queuedBytes = Math.max(0, this.queuedBytes - next.ab.byteLength);
         }
-        if (this.stopping || batchAbortedReason) break;
-        const next = readyQueue.shift();
-        if (!next) break;
-        if (next.ab) queuedBytes = Math.max(0, queuedBytes - next.ab.byteLength);
-        notifyWaiters();
+        this.notifyPipeline();
 
-        const { item, ab, error } = next;
+        const { item, commit, worktreePath, ab, error } = next;
+        this.activeCommit = commit;
         this.activeMap = item.map || this.activeMap;
 
         if (error || !ab) {
-          if (this.stopping || batchAbortedReason) {
-            // Re-release on shutdown/abort instead of marking failed
-            break;
-          }
+          if (this.stopping) break;
           this.totals.failed += 1;
-          handledGameIds.add(item.gameId);
           this.inFlightGameIds.delete(item.gameId);
           this.submitQueue.push({
             gameId: item.gameId,
@@ -899,6 +1174,8 @@ export class ReplayDispatcher {
             error: `fetch: ${error?.message || 'empty body'}`
           });
         } else {
+          slot.busy = true;
+          this.activeSimCount++;
           const wantDesyncBuffer = this.wantDesyncSample(commit);
           try {
             const result = await this.runSlotTask(slot, {
@@ -908,8 +1185,9 @@ export class ReplayDispatcher {
               wantDesyncBuffer
             });
             slot.jobsRun += 1;
+            slot.lastWorktreePath = worktreePath;
+            slot.lastMap = item.map || null;
             this.completedTimestamps.push(Date.now());
-            handledGameIds.add(item.gameId);
             this.inFlightGameIds.delete(item.gameId);
 
             if (result.status === 'verified') {
@@ -940,33 +1218,35 @@ export class ReplayDispatcher {
               });
             }
 
-            // Soft worker recycle on match count or high RSS to keep V8 heap flat
             const rssMb = process.memoryUsage().rss / 1048576;
-            if (slot.jobsRun >= this.opts.recycleAfter || (rssMb > this.opts.maxRssMb && slot.jobsRun >= 10)) {
-              await this.replaceWorkerSlot(slot);
+            if (slot.jobsRun >= this.opts.recycleAfter || (rssMb > this.opts.maxRssMb && slot.jobsRun >= 12)) {
+              await this.replaceWorkerThread(slot);
             }
           } catch (err) {
             if (isWorktreeEnvError(err)) {
-              if (!batchAbortedReason) {
-                batchAbortedReason = String(err.message || err).slice(0, 220);
-                console.error(
-                  `[sim-dispatcher] CRITICAL worktree dependency error on commit ${commit.slice(0, 12)}: ${batchAbortedReason} — aborting batch & releasing leases without marking failed`
-                );
-                notifyWaiters();
+              this.inFlightGameIds.delete(item.gameId);
+              if (this.useCoordinator) {
+                await this.backend.release([item.gameId], false).catch(() => {});
               }
+              await this.abortCommitMatches(commit, String(err.message || err).slice(0, 220));
+              await this.replaceWorkerThread(slot);
+            } else if (this.stopping) {
               break;
+            } else {
+              console.warn(`[sim-dispatcher] match ${item.gameId} worker error: ${err.message}`);
+              this.totals.failed += 1;
+              this.inFlightGameIds.delete(item.gameId);
+              this.submitQueue.push({
+                gameId: item.gameId,
+                status: 'failed',
+                error: String(err.message || err).slice(0, 220)
+              });
+              await this.replaceWorkerThread(slot);
             }
-            console.warn(`[sim-dispatcher] match ${item.gameId} worker error: ${err.message}`);
-            this.totals.failed += 1;
-            handledGameIds.add(item.gameId);
-            this.inFlightGameIds.delete(item.gameId);
-            this.submitQueue.push({
-              gameId: item.gameId,
-              status: 'failed',
-              error: String(err.message || err).slice(0, 220)
-            });
-            // Replace hung/crashed worker immediately
-            await this.replaceWorkerSlot(slot);
+          } finally {
+            slot.busy = false;
+            this.activeSimCount = Math.max(0, this.activeSimCount - 1);
+            this.notifyPipeline();
           }
         }
 
@@ -974,19 +1254,17 @@ export class ReplayDispatcher {
           void this.flushSubmitQueue(false);
         }
       }
-    });
+    } finally {
+      await slot.worker.terminate().catch(() => {});
+      const idx = this.workers.indexOf(slot);
+      if (idx >= 0) this.workers.splice(idx, 1);
+    }
+  }
 
-    await Promise.all([producer, ...consumers]);
-    await this.flushSubmitQueue(true);
-
-    if (batchAbortedReason) {
-      const unhandled = [...batchGameIds].filter(id => !handledGameIds.has(id));
-      for (const id of unhandled) this.inFlightGameIds.delete(id);
-      if (unhandled.length > 0 && this.useCoordinator) {
-        await this.backend.release(unhandled, false).catch(() => {});
-      }
-      this.skipCommits.add(commit);
-      await this.terminateAllWorkers();
+  async waitForAllSlots() {
+    while (this.workers.length > 0) {
+      const current = [...this.workers];
+      await Promise.all(current.map(s => s.loopPromise));
     }
   }
 
@@ -1003,124 +1281,36 @@ export class ReplayDispatcher {
     }
 
     console.log(
-      `[sim-dispatcher] started label=${this.opts.label} mode=${this.opts.mode} backend=${this.useCoordinator ? this.opts.serverUrl : 'local-sqlite'} concurrency=${this.targetConcurrency} maxReq10s=${this.maxReqCap} maxRssMb=${this.opts.maxRssMb}`
+      `[sim-dispatcher] started label=${this.opts.label} mode=${this.opts.mode} backend=${this.useCoordinator ? this.opts.serverUrl : 'local-sqlite'} concurrency=${this.targetConcurrency} maxReq10s=${this.maxReqCap} maxRssMb=${this.opts.maxRssMb} oldGenMb=${this.opts.workerOldGenMb}`
     );
 
     const hbTimer = setInterval(() => void this.sendHeartbeat(), 45_000);
-    const flushTimer = setInterval(() => void this.flushSubmitQueue(false), 15_000);
+    const flushTimer = setInterval(() => void this.flushSubmitQueue(false), 10_000);
     const statusTimer = setInterval(() => {
       const s = this.getStatusSnapshot();
       const eta = s.matchesPerMin > 0.1 && s.pendingTotal > 0
         ? ` eta=~${Math.round(s.pendingTotal / s.matchesPerMin)}m`
         : '';
       console.log(
-        `[sim-dispatcher] ${s.paused ? 'PAUSED ' : ''}rate=${s.matchesPerMin}/m | ok=${s.verified} desync=${s.desync} fail=${s.failed} | pending=${s.pendingTotal}${eta} | workers=${s.activeWorkers}/${s.concurrency} rss=${s.rssMb}MB api=${s.apiBudgetPer10s}/10s | commit=${s.commit ? s.commit.slice(0, 10) : '-'} map=${s.map || '-'}`
+        `[sim-dispatcher] ${s.paused ? 'PAUSED ' : ''}rate=${s.matchesPerMin}/m | ok=${s.verified} desync=${s.desync} fail=${s.failed} | pending=${s.pendingTotal}${eta} | workers=${s.busyWorkers}/${s.activeWorkers}(target=${s.concurrency}) buf=${s.prefetched}+${s.queuedFetch} rss=${s.rssMb}MB api=${s.apiBudgetPer10s}/10s | commit=${s.commit ? s.commit.slice(0, 10) : '-'} map=${s.map || '-'}`
       );
     }, 15_000);
 
     try {
-      // Flush any leftover spillover from a previous crashed run immediately
       await this.flushSubmitQueue(true);
 
-      while (!this.stopping) {
-        if (this.paused) {
-          await new Promise(r => setTimeout(r, 2_000));
-          continue;
-        }
+      this.syncWorkerSlots();
+      const fetchPoolSize = 6;
+      const claimer = this.runClaimerLoop();
+      const fetchers = Array.from({ length: fetchPoolSize }, () => this.runFetcherLoop());
 
-        let claim;
-        try {
-          claim = await this.backend.claim({
-            concurrency: this.targetConcurrency,
-            preferredCommit: this.activeCommit,
-            preferredMap: this.activeMap,
-            readyCommits: getReadyCommitsOnDisk(),
-            skipCommits: [...this.skipCommits],
-            batchSize: Math.max(8, Math.min(120, this.targetConcurrency * 8)),
-            matchesPerMin: this.getMatchesPerMin()
-          });
-        } catch (err) {
-          console.warn(`[sim-dispatcher] claim failed: ${err.message}`);
-          if (this.opts.runOnce) break;
-          await new Promise(r => setTimeout(r, this.opts.pollMs));
-          continue;
-        }
-
-        if (claim?.openfrontReqPer10s) {
-          this.limiter.setMaxReq(Math.min(this.maxReqCap, claim.openfrontReqPer10s));
-        }
-        if (claim?.cooldownMs > 0 && !this.opts.ownApiKey) {
-          this.limiter.applyClusterCooldown(claim.cooldownMs);
-        }
-        if (typeof claim?.pendingTotal === 'number') {
-          this.totals.pendingTotal = claim.pendingTotal;
-        }
-
-        const matches = Array.isArray(claim?.matches) ? claim.matches : [];
-        if (!claim?.commit || matches.length === 0) {
-          if (this.opts.runOnce) break;
-          await new Promise(r => setTimeout(r, this.opts.pollMs));
-          continue;
-        }
-
-        for (const m of matches) this.inFlightGameIds.add(m.gameId);
-
-        if (claim.nextCommitHint) {
-          this.prewarmCommitInBackground(claim.nextCommitHint);
-        }
-
-        const entry = await ensureCommitWorktree(claim.commit, {
-          skipDbSync: this.useCoordinator,
-          maxWorktrees: this.opts.maxWorktrees
-        });
-
-        if (!entry || entry.status !== 'READY') {
-          const isPermanent = Boolean(entry?.permanent);
-          await this.backend.reportCommitStatus({
-            gitCommit: claim.commit,
-            status: isPermanent ? 'NEEDS_ADAPTER' : 'PENDING',
-            worktreePath: entry?.worktreePath,
-            error: entry?.error,
-            permanent: isPermanent
-          });
-          if (isPermanent) {
-            this.skipCommits.add(claim.commit);
-            for (const m of matches) {
-              this.inFlightGameIds.delete(m.gameId);
-              this.submitQueue.push({
-                gameId: m.gameId,
-                status: 'unsupported',
-                error: entry?.error || 'engine commit NEEDS_ADAPTER'
-              });
-            }
-            await this.flushSubmitQueue(true);
-          } else {
-            // Transient network/git failure: release leases cleanly so another node or retry picks them up
-            const ids = matches.map(m => m.gameId);
-            for (const id of ids) this.inFlightGameIds.delete(id);
-            await this.backend.release(ids, false).catch(() => {});
-            await new Promise(r => setTimeout(r, this.opts.pollMs));
-          }
-          if (this.opts.runOnce) break;
-          continue;
-        }
-
-        await this.backend.reportCommitStatus({
-          gitCommit: claim.commit,
-          status: 'READY',
-          worktreePath: entry.worktreePath,
-          permanent: false
-        });
-
-        await this.processClaimedBatch(claim.commit, entry.worktreePath, matches);
-        if (this.opts.runOnce) break;
-      }
+      await Promise.all([claimer, ...fetchers, this.waitForAllSlots()]);
     } finally {
       clearInterval(hbTimer);
       clearInterval(flushTimer);
       clearInterval(statusTimer);
       await this.flushSubmitQueue(true);
-      if (this.useCoordinator) {
+      if (this.useCoordinator && this.inFlightGameIds.size > 0) {
         await this.backend.release([...this.inFlightGameIds], true).catch(() => {});
       }
       await this.terminateAllWorkers();

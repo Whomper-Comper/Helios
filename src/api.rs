@@ -80,6 +80,10 @@ impl ResponseCache {
         self.entries.write().await.clear();
     }
 
+    pub async fn invalidate_key(&self, key: &str) {
+        self.entries.write().await.remove(key);
+    }
+
     pub async fn len(&self) -> usize {
         self.entries.read().await.len()
     }
@@ -497,8 +501,10 @@ async fn ai_map_detail(
     Ok(Json(val))
 }
 
+pub const REPLAY_STATUS_CACHE_KEY: &str = "replay_status_v1";
+
 async fn replay_status(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    let cache_key = "replay_status_v1";
+    let cache_key = REPLAY_STATUS_CACHE_KEY;
     if let Some(hit) = state
         .cache
         .get_with_ttl(cache_key, Duration::from_secs(5))
