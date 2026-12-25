@@ -19,7 +19,7 @@ import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -196,12 +196,46 @@ class ManagedSshTunnel {
     this.remotePort = remotePort;
     this.localPort = localPort;
     this.child = null;
+    this.watchTimer = null;
+    this.consecutiveHealthFails = 0;
     this.stopped = false;
     this.backoffMs = 1_000;
   }
 
   get baseUrl() {
     return `http://127.0.0.1:${this.localPort}`;
+  }
+
+  probeRemoteActivePort() {
+    const probeArgs = [
+      '-p', String(this.port),
+      '-o', 'BatchMode=yes',
+      '-o', 'StrictHostKeyChecking=accept-new',
+      '-o', 'ConnectTimeout=10'
+    ];
+    if (this.keyPath) {
+      probeArgs.push('-i', this.keyPath);
+    }
+    probeArgs.push(`${this.user}@${this.host}`, 'cat /etc/hvn-elo/active-backend.env 2>/dev/null || true');
+    try {
+      const out = execFileSync('ssh', probeArgs, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 12_000
+      });
+      const m = out.match(/:(\d{2,5})\b/);
+      if (m) {
+        const detected = Number(m[1]);
+        if (Number.isInteger(detected) && detected > 0 && detected < 65536) {
+          if (detected !== this.remotePort) {
+            console.log(`[tether-ssh] Auto-detected active blue/green backend port ${detected} (was ${this.remotePort})`);
+            this.remotePort = detected;
+          }
+        }
+      }
+    } catch {
+      // keep configured remotePort fallback
+    }
   }
 
   spawnChild() {
@@ -225,21 +259,52 @@ class ManagedSshTunnel {
     this.child = child;
     child.stderr?.on('data', chunk => {
       const msg = chunk.toString('utf8').trim();
-      if (msg) console.warn(`[tether-ssh] ${msg}`);
+      if (msg && !msg.includes('connect_to 127.0.0.1')) console.warn(`[tether-ssh] ${msg}`);
     });
     child.on('exit', (code, sig) => {
-      this.child = null;
+      if (this.child === child) this.child = null;
       if (this.stopped) return;
       const delay = this.backoffMs;
       this.backoffMs = Math.min(30_000, this.backoffMs * 2);
       console.warn(`[tether-ssh] tunnel exited (code=${code}, sig=${sig}) — reconnecting in ${Math.round(delay / 1000)}s...`);
       setTimeout(() => {
-        if (!this.stopped) this.spawnChild();
+        if (!this.stopped) {
+          this.probeRemoteActivePort();
+          this.spawnChild();
+        }
       }, delay);
     });
   }
 
+  async checkSlotHealthOnce() {
+    if (this.stopped) return;
+    try {
+      const res = await fetch(`${this.baseUrl}/api/health`, { signal: AbortSignal.timeout(3_000) });
+      if (res.ok) {
+        this.consecutiveHealthFails = 0;
+        return;
+      }
+    } catch {
+      // fall through
+    }
+    this.consecutiveHealthFails++;
+    if (this.consecutiveHealthFails >= 2) {
+      this.consecutiveHealthFails = 0;
+      const prevPort = this.remotePort;
+      this.probeRemoteActivePort();
+      if (this.remotePort !== prevPort && this.child && !this.child.killed) {
+        console.log(`[tether-ssh] Switching SSH port forward ${prevPort} -> ${this.remotePort} after blue/green cutover...`);
+        try {
+          this.child.kill('SIGTERM');
+        } catch {
+          // exit handler respawns on new remotePort
+        }
+      }
+    }
+  }
+
   async start() {
+    this.probeRemoteActivePort();
     console.log(`[tether-ssh] Opening SSH tunnel 127.0.0.1:${this.localPort} -> ${this.user}@${this.host}:127.0.0.1:${this.remotePort}...`);
     this.spawnChild();
     const ok = await waitForHealth(this.baseUrl, 25_000);
@@ -248,11 +313,16 @@ class ManagedSshTunnel {
       throw new Error(`SSH tunnel failed healthcheck at ${this.baseUrl}/api/health`);
     }
     this.backoffMs = 1_000;
+    this.watchTimer = setInterval(() => void this.checkSlotHealthOnce(), 25_000);
     console.log(`[tether-ssh] Tunnel healthy at ${this.baseUrl}`);
   }
 
   stop() {
     this.stopped = true;
+    if (this.watchTimer) {
+      clearInterval(this.watchTimer);
+      this.watchTimer = null;
+    }
     if (this.child && !this.child.killed) {
       try {
         this.child.kill('SIGTERM');
