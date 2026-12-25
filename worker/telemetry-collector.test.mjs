@@ -222,3 +222,69 @@ test('takeNextReadyForSlot prioritizes exact (worktreePath, map) affinity before
   assert.equal(third.item.gameId, 'g1');
   assert.equal(takeNextReadyForSlot(queue, '/wt/b', 'Europe'), null);
 });
+
+test('takeNextReadyForSlot honors preferNonHeavy throttling without starving slots', async () => {
+  const { takeNextReadyForSlot, isHeavyMap } = await import('./sim-dispatcher.mjs');
+  assert.equal(isHeavyMap('World'), true);
+  assert.equal(isHeavyMap('Baikal Nuke Wars'), true);
+  assert.equal(isHeavyMap('Four Islands'), false);
+
+  const queue = [
+    { worktreePath: '/wt/a', item: { gameId: 'gHeavy1', map: 'World' } },
+    { worktreePath: '/wt/a', item: { gameId: 'gLight1', map: 'Four Islands' } },
+    { worktreePath: '/wt/a', item: { gameId: 'gHeavy2', map: 'Europe' } }
+  ];
+
+  // When heavy slots are saturated, picks the non-heavy map even if heavy map matches affinity
+  const first = takeNextReadyForSlot(queue, '/wt/a', 'World', { preferNonHeavy: true });
+  assert.equal(first.item.gameId, 'gLight1');
+
+  // When only heavy maps remain, still dispatches so worker slots never sit idle
+  const second = takeNextReadyForSlot(queue, '/wt/a', 'World', { preferNonHeavy: true });
+  assert.equal(second.item.gameId, 'gHeavy1');
+});
+
+test('classifyBuildError treats unverified/transient checkouts as transient and only verified missing files as NEEDS_ADAPTER', async () => {
+  const { classifyBuildError, hasCompatibleSharedDeps } = await import('./engine-updater.mjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hvn-updater-test-'));
+  try {
+    // Empty directory without verifiedCleanCheckout must be transient (never poison matches!)
+    const transient = classifyBuildError(tmpDir, 'missing expected engine files', {
+      verifiedCleanCheckout: false
+    });
+    assert.equal(transient.status, 'TRANSIENT_ERROR');
+    assert.equal(transient.permanent, false);
+
+    // Windows lock error must be transient
+    const lockErr = classifyBuildError(tmpDir, 'EBUSY: resource busy or locked', {
+      verifiedCleanCheckout: true
+    });
+    assert.equal(lockErr.status, 'TRANSIENT_ERROR');
+    assert.equal(lockErr.permanent, false);
+
+    // Verified clean checkout with root package.json but missing required engine files -> NEEDS_ADAPTER
+    fs.writeFileSync(path.join(tmpDir, 'package.json'), '{"name":"openfront"}\n', 'utf8');
+    const perm = classifyBuildError(tmpDir, 'missing expected engine files', {
+      verifiedCleanCheckout: true
+    });
+    assert.equal(perm.status, 'NEEDS_ADAPTER');
+    assert.equal(perm.permanent, true);
+
+    // hasCompatibleSharedDeps validates major versions against packages/*/package.json
+    fs.mkdirSync(path.join(tmpDir, 'packages', 'engine'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, 'packages', 'engine', 'package.json'),
+      JSON.stringify({ dependencies: { '@openfront/engine-api': '0.0.0', zod: '^4.6.7' } }),
+      'utf8'
+    );
+    const sharedNm = path.join(tmpDir, 'shared_nm');
+    fs.mkdirSync(path.join(sharedNm, 'zod'), { recursive: true });
+    fs.writeFileSync(path.join(sharedNm, 'zod', 'package.json'), '{"version":"4.6.7"}', 'utf8');
+    assert.equal(hasCompatibleSharedDeps(tmpDir, sharedNm), true);
+
+    fs.writeFileSync(path.join(sharedNm, 'zod', 'package.json'), '{"version":"3.24.0"}', 'utf8');
+    assert.equal(hasCompatibleSharedDeps(tmpDir, sharedNm), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

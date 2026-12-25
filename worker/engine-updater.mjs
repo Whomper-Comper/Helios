@@ -24,6 +24,8 @@ const BARE_REPO_DIR = path.join(ENGINE_POOL_DIR, 'repo.git');
 const WORKTREES_DIR = path.join(ENGINE_POOL_DIR, 'worktrees');
 const BUNDLES_DIR = path.join(ENGINE_POOL_DIR, 'bundles');
 const MAPS_CACHE_DIR = path.join(ENGINE_POOL_DIR, 'maps-cache');
+const SHARED_DEPS_DIR = path.join(ENGINE_POOL_DIR, 'shared-deps');
+const SHARED_DEPS_NODE_MODULES = path.join(SHARED_DEPS_DIR, 'node_modules');
 const COMMIT_MAP_PATH = path.join(ENGINE_POOL_DIR, 'commit-map.json');
 const OPENFRONT_GIT_URL = process.env.OPENFRONT_GIT_URL || 'https://github.com/openfrontio/OpenFrontIO.git';
 const GC_DAYS = Number(process.env.ENGINE_WORKTREE_GC_DAYS || 35);
@@ -31,7 +33,7 @@ const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL || '';
 const IS_WIN = process.platform === 'win32';
 const NPM_BIN = IS_WIN ? 'npm.cmd' : 'npm';
 const BUNDLE_FILENAME = '.hvn-engine-bundle.mjs';
-const BUNDLE_VERSION = 2;
+const BUNDLE_VERSION = 3;
 
 const REQUIRED_ENGINE_FILES = [
   'packages/engine-api/src/game/GameTypes.ts',
@@ -164,6 +166,7 @@ export function bootstrapOrFetchMirror({ forceFetch = false } = {}) {
   fs.mkdirSync(WORKTREES_DIR, { recursive: true });
   fs.mkdirSync(BUNDLES_DIR, { recursive: true });
   fs.mkdirSync(MAPS_CACHE_DIR, { recursive: true });
+  fs.mkdirSync(SHARED_DEPS_DIR, { recursive: true });
 
   if (!fs.existsSync(BARE_REPO_DIR)) {
     console.log(`[engine-updater] Cloning blobless bare mirror into ${BARE_REPO_DIR}...`);
@@ -417,7 +420,121 @@ async function resolveEsbuild() {
   }
 }
 
-export async function prebundleEngineWorktree(worktreePath, outDir = worktreePath) {
+function resolveTsOrJsFile(base) {
+  try {
+    if (fs.existsSync(base) && fs.statSync(base).isFile()) return base;
+  } catch {
+    // ignore
+  }
+  const exts = ['.ts', '.js', '.mjs', '.cjs', '.json'];
+  for (const ext of exts) {
+    const cand = base + ext;
+    if (fs.existsSync(cand)) return cand;
+  }
+  for (const idx of ['index.ts', 'index.js', 'index.mjs']) {
+    const cand = path.join(base, idx);
+    if (fs.existsSync(cand)) return cand;
+  }
+  return null;
+}
+
+function parseMajorVersion(spec) {
+  const m = String(spec || '').match(/(\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+function readJsonSafe(p) {
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks whether `engine-pool/shared-deps/node_modules` already holds compatible major versions
+ * of the external runtime dependencies (`zod`, `nanoid`, etc.) needed by `@openfront/engine*`
+ * and `@openfront/shared`, enabling zero-`npm ci` esbuild bundling (~300 ms per commit).
+ */
+export function hasCompatibleSharedDeps(worktreePath, sharedNodeModules = SHARED_DEPS_NODE_MODULES) {
+  if (!fs.existsSync(sharedNodeModules)) return false;
+  const required = new Map();
+  for (const pkgName of ['engine', 'engine-api', 'engine-lib', 'shared', 'zbin']) {
+    const pkg = readJsonSafe(path.join(worktreePath, 'packages', pkgName, 'package.json'));
+    if (!pkg?.dependencies) continue;
+    for (const [dep, spec] of Object.entries(pkg.dependencies)) {
+      if (dep.startsWith('@openfront/')) continue;
+      // Only check deps actually reachable from our bundle entry points (skip jose unless present)
+      if (dep === 'jose') continue;
+      required.set(dep, parseMajorVersion(spec));
+    }
+  }
+  if (required.size === 0) return true;
+  for (const [dep, wantedMajor] of required.entries()) {
+    const installed = readJsonSafe(path.join(sharedNodeModules, dep, 'package.json'));
+    if (!installed?.version) return false;
+    const gotMajor = parseMajorVersion(installed.version);
+    if (wantedMajor !== null && gotMajor !== null && wantedMajor !== gotMajor) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Caches non-workspace external packages (e.g. `zod`, `nanoid`) from a freshly `npm ci`'d
+ * worktree into `engine-pool/shared-deps/node_modules` so future commits skip `npm ci`.
+ */
+function syncSharedDepsFromWorktree(worktreePath) {
+  const srcNm = path.join(worktreePath, 'node_modules');
+  if (!fs.existsSync(srcNm)) return;
+  const tmpDir = path.join(SHARED_DEPS_DIR, `.nm-${process.pid}.tmp`);
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.mkdirSync(tmpDir, { recursive: true });
+    for (const entry of fs.readdirSync(srcNm)) {
+      if (entry === '@openfront' || entry === '.bin' || entry.startsWith('.')) continue;
+      const srcPath = path.join(srcNm, entry);
+      if (isSymlinkOrJunction(srcPath)) continue;
+      fs.cpSync(srcPath, path.join(tmpDir, entry), { recursive: true, dereference: true });
+    }
+    fs.rmSync(SHARED_DEPS_NODE_MODULES, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 });
+    fs.renameSync(tmpDir, SHARED_DEPS_NODE_MODULES);
+  } catch (err) {
+    console.warn(`[engine-updater] shared-deps cache sync skipped: ${err.message}`);
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Direct `@openfront/*` workspace resolver plugin for esbuild (inspired by Napoleon's
+ * zero-`npm` bundler): maps `@openfront/<pkg>/*` straight to `packages/<pkg>/src/...`
+ * so commits bundle in <500 ms without running `npm ci`.
+ */
+export function createOpenFrontDirectResolverPlugin(worktreePath) {
+  return {
+    name: 'openfront-direct-resolver',
+    setup(build) {
+      build.onResolve({ filter: /^@openfront\// }, args => {
+        const rest = args.path.slice('@openfront/'.length);
+        const slash = rest.indexOf('/');
+        const pkg = slash === -1 ? rest : rest.slice(0, slash);
+        const subpath = slash === -1 ? 'index' : rest.slice(slash + 1);
+        const base = path.join(worktreePath, 'packages', pkg, 'src', subpath);
+        const resolved = resolveTsOrJsFile(base);
+        if (resolved) return { path: resolved };
+        return null;
+      });
+    }
+  };
+}
+
+export async function prebundleEngineWorktree(worktreePath, outDir = worktreePath, opts = {}) {
+  const { directResolve = true, nodePaths = [] } = opts;
   fs.mkdirSync(outDir, { recursive: true });
   const outPath = path.join(outDir, BUNDLE_FILENAME);
   const metaPath = `${outPath}.meta.json`;
@@ -452,6 +569,11 @@ export { decompressGameRecord, toWireGameStartInfo } from './packages/shared/src
   const entryPath = path.join(worktreePath, '.hvn-engine-entry.ts');
   const tsconfigPath = path.join(worktreePath, 'tsconfig.json');
   const tmpOutPath = `${outPath}.${process.pid}.tmp.mjs`;
+  const effectiveNodePaths = [
+    path.join(worktreePath, 'node_modules'),
+    ...nodePaths,
+    SHARED_DEPS_NODE_MODULES
+  ].filter(p => p && fs.existsSync(p));
   try {
     fs.writeFileSync(entryPath, entrySource, 'utf8');
     await esbuild.build({
@@ -464,6 +586,8 @@ export { decompressGameRecord, toWireGameStartInfo } from './packages/shared/src
       sourcemap: false,
       minify: false,
       treeShaking: true,
+      nodePaths: effectiveNodePaths,
+      plugins: directResolve ? [createOpenFrontDirectResolverPlugin(worktreePath)] : [],
       tsconfig: fs.existsSync(tsconfigPath) ? tsconfigPath : undefined,
       logLevel: 'silent'
     });
@@ -492,19 +616,30 @@ export { decompressGameRecord, toWireGameStartInfo } from './packages/shared/src
   }
 }
 
+function hasAllRequiredEngineFiles(worktreePath) {
+  return REQUIRED_ENGINE_FILES.every(rel => fs.existsSync(path.join(worktreePath, rel)));
+}
+
 function createSparseWorktree(worktreePath, fullCommit) {
-  if (fs.existsSync(worktreePath)) return;
+  if (fs.existsSync(worktreePath)) {
+    if (hasAllRequiredEngineFiles(worktreePath)) return;
+    console.warn(`[engine-updater] Removing incomplete existing worktree ${worktreePath} before re-checkout`);
+    removeWorktreeCleanly(worktreePath);
+  }
   try {
     runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'add', '--no-checkout', '--detach', worktreePath, fullCommit]);
     runGit(['-C', worktreePath, 'sparse-checkout', 'init', '--cone']);
     runGit(['-C', worktreePath, 'sparse-checkout', 'set', 'packages', 'resources/lang']);
     runGit(['-C', worktreePath, 'checkout', '-f', fullCommit]);
+    if (hasAllRequiredEngineFiles(worktreePath)) {
+      return;
+    }
+    console.warn(`[engine-updater] sparse-checkout missed expected engine files for ${fullCommit.slice(0, 12)}; retrying full worktree checkout`);
   } catch (err) {
-    // Fallback to standard full worktree add on older Git versions
     console.warn(`[engine-updater] sparse-checkout fallback (${err.message}); using standard git worktree add`);
-    removeWorktreeCleanly(worktreePath);
-    runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'add', '--detach', worktreePath, fullCommit]);
   }
+  removeWorktreeCleanly(worktreePath);
+  runGit(['--git-dir', BARE_REPO_DIR, 'worktree', 'add', '--detach', worktreePath, fullCommit]);
 }
 
 function removeWorktreeCleanly(worktreePath) {
@@ -528,23 +663,18 @@ function removeWorktreeCleanly(worktreePath) {
   }
 }
 
-function classifyBuildError(worktreePath, errMsg) {
-  if (worktreePath && fs.existsSync(worktreePath)) {
-    const missingFiles = REQUIRED_ENGINE_FILES.filter(rel => !fs.existsSync(path.join(worktreePath, rel)));
-    if (missingFiles.length > 0) {
-      return {
-        status: 'NEEDS_ADAPTER',
-        permanent: true,
-        reason: `missing expected engine files: ${missingFiles.slice(0, 3).join(', ')}`
-      };
-    }
-  }
+export function classifyBuildError(worktreePath, errMsg, { verifiedCleanCheckout = false } = {}) {
   const lower = String(errMsg || '').toLowerCase();
   if (
     lower.includes('eai_again') ||
     lower.includes('enotfound') ||
     lower.includes('etimedout') ||
     lower.includes('econnreset') ||
+    lower.includes('ebusy') ||
+    lower.includes('eperm') ||
+    lower.includes('index.lock') ||
+    lower.includes('cannot lock ref') ||
+    lower.includes('already checked out') ||
     lower.includes('could not resolve host') ||
     lower.includes('unable to access') ||
     lower.includes('tls') ||
@@ -555,6 +685,24 @@ function classifyBuildError(worktreePath, errMsg) {
       permanent: false,
       reason: String(errMsg || 'network/transient build failure')
     };
+  }
+  if (worktreePath && fs.existsSync(worktreePath)) {
+    const missingFiles = REQUIRED_ENGINE_FILES.filter(rel => !fs.existsSync(path.join(worktreePath, rel)));
+    if (missingFiles.length > 0) {
+      const hasRootPackageJson = fs.existsSync(path.join(worktreePath, 'package.json'));
+      if (!verifiedCleanCheckout || !hasRootPackageJson) {
+        return {
+          status: 'TRANSIENT_ERROR',
+          permanent: false,
+          reason: `incomplete checkout (transient): ${missingFiles.slice(0, 3).join(', ')}`
+        };
+      }
+      return {
+        status: 'NEEDS_ADAPTER',
+        permanent: true,
+        reason: `missing expected engine files: ${missingFiles.slice(0, 3).join(', ')}`
+      };
+    }
   }
   return {
     status: 'NEEDS_ADAPTER',
@@ -674,11 +822,18 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
     ? path.join(WORKTREES_DIR, `${shortHash}-build`)
     : path.join(WORKTREES_DIR, shortHash);
 
+  let verifiedCleanCheckout = false;
   try {
     if (useTempBuildWt && fs.existsSync(buildWorktreePath)) {
       removeWorktreeCleanly(buildWorktreePath);
     }
     createSparseWorktree(buildWorktreePath, fullCommit);
+    try {
+      const checkedOutHead = runGit(['-C', buildWorktreePath, 'rev-parse', 'HEAD']);
+      verifiedCleanCheckout = checkedOutHead === fullCommit && fs.existsSync(path.join(buildWorktreePath, 'package.json'));
+    } catch {
+      verifiedCleanCheckout = false;
+    }
 
     const missing = REQUIRED_ENGINE_FILES.filter(rel => !fs.existsSync(path.join(buildWorktreePath, rel)));
     if (missing.length > 0) {
@@ -690,38 +845,65 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
       throw new Error(`failed to populate maps-cache for commit ${shortHash}`);
     }
 
-    installDependencies(buildWorktreePath);
-
     let finalEngineDir = buildWorktreePath;
     let bundlePath = null;
     let isCompact = false;
 
-    if (prebundle) {
-      if (compactBundle) {
-        fs.mkdirSync(compactDir, { recursive: true });
-        bundlePath = await prebundleEngineWorktree(buildWorktreePath, compactDir);
-        if (bundlePath) {
-          linkMapsDirIntoTarget(compactDir, cachedMapsDir);
-          const srcTsconfig = path.join(buildWorktreePath, 'tsconfig.json');
-          if (fs.existsSync(srcTsconfig)) {
-            fs.copyFileSync(srcTsconfig, path.join(compactDir, 'tsconfig.json'));
-          }
-          if (isCompactBundleReady(compactDir)) {
-            finalEngineDir = compactDir;
-            isCompact = true;
-            // Free the temporary ~150 MB git worktree + node_modules immediately!
-            removeWorktreeCleanly(buildWorktreePath);
-          }
+    // Fast path (Napoleon-style zero-npm direct esbuild): if compatible external deps (`zod`,
+    // `nanoid`) are already cached in `engine-pool/shared-deps/node_modules`, bundle straight
+    // from `packages/<pkg>/src/` in <0.5s without running `npm ci`!
+    if (prebundle && compactBundle && hasCompatibleSharedDeps(buildWorktreePath)) {
+      fs.mkdirSync(compactDir, { recursive: true });
+      const fastBundle = await prebundleEngineWorktree(buildWorktreePath, compactDir, {
+        directResolve: true,
+        nodePaths: [SHARED_DEPS_NODE_MODULES]
+      });
+      if (fastBundle) {
+        bundlePath = fastBundle;
+        linkMapsDirIntoTarget(compactDir, cachedMapsDir);
+        const srcTsconfig = path.join(buildWorktreePath, 'tsconfig.json');
+        if (fs.existsSync(srcTsconfig)) {
+          fs.copyFileSync(srcTsconfig, path.join(compactDir, 'tsconfig.json'));
+        }
+        if (isCompactBundleReady(compactDir)) {
+          finalEngineDir = compactDir;
+          isCompact = true;
+          removeWorktreeCleanly(buildWorktreePath);
         }
       }
+    }
 
-      if (!isCompact) {
+    if (!isCompact) {
+      installDependencies(buildWorktreePath);
+      syncSharedDepsFromWorktree(buildWorktreePath);
+
+      if (prebundle) {
+        if (compactBundle) {
+          fs.mkdirSync(compactDir, { recursive: true });
+          bundlePath = await prebundleEngineWorktree(buildWorktreePath, compactDir, { directResolve: true });
+          if (bundlePath) {
+            linkMapsDirIntoTarget(compactDir, cachedMapsDir);
+            const srcTsconfig = path.join(buildWorktreePath, 'tsconfig.json');
+            if (fs.existsSync(srcTsconfig)) {
+              fs.copyFileSync(srcTsconfig, path.join(compactDir, 'tsconfig.json'));
+            }
+            if (isCompactBundleReady(compactDir)) {
+              finalEngineDir = compactDir;
+              isCompact = true;
+              // Free the temporary ~150 MB git worktree + node_modules immediately!
+              removeWorktreeCleanly(buildWorktreePath);
+            }
+          }
+        }
+
+        if (!isCompact) {
+          linkMapsDirIntoTarget(buildWorktreePath, cachedMapsDir);
+          bundlePath = await prebundleEngineWorktree(buildWorktreePath, buildWorktreePath, { directResolve: true });
+          finalEngineDir = buildWorktreePath;
+        }
+      } else {
         linkMapsDirIntoTarget(buildWorktreePath, cachedMapsDir);
-        bundlePath = await prebundleEngineWorktree(buildWorktreePath, buildWorktreePath);
-        finalEngineDir = buildWorktreePath;
       }
-    } else {
-      linkMapsDirIntoTarget(buildWorktreePath, cachedMapsDir);
     }
 
     const entry = {
@@ -742,7 +924,7 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
     }
     return entry;
   } catch (err) {
-    const classified = classifyBuildError(buildWorktreePath, err.message);
+    const classified = classifyBuildError(buildWorktreePath, err.message, { verifiedCleanCheckout });
     if (useTempBuildWt) {
       removeWorktreeCleanly(buildWorktreePath);
     }

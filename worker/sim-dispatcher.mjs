@@ -490,29 +490,73 @@ function isWorktreeEnvError(err) {
   );
 }
 
+const HEAVY_MAP_NAMES = new Set([
+  'world',
+  'world 4000',
+  'giant world map',
+  'giant world',
+  'baikal nuke wars',
+  'europe',
+  'europe classic',
+  'asia',
+  'africa',
+  'north america',
+  'south america',
+  'united states',
+  'mare nostrum',
+  'france',
+  'earth',
+  'oceania'
+]);
+
+export function isHeavyMap(mapName) {
+  if (!mapName) return false;
+  return HEAVY_MAP_NAMES.has(String(mapName).trim().toLowerCase());
+}
+
 /**
- * Selects the best prefetched match for a worker slot to maximize in-worker L1/NavMesh/Bundle cache hits:
- *   1. Exact (worktreePath, map) match
- *   2. Same worktreePath match
- *   3. FIFO oldest item
+ * Selects the best prefetched match for a worker slot to maximize in-worker L1/NavMesh/Bundle cache hits
+ * while respecting optional heavy-map concurrency throttling (inspired by Napoleon's RAM-aware scheduler):
+ *   1. When `preferNonHeavy` is true, prefers non-heavy maps first (exact affinity -> worktree -> FIFO)
+ *   2. Exact (worktreePath, map) match
+ *   3. Same worktreePath match
+ *   4. FIFO oldest item (never leaves a slot idle if only heavy maps remain)
  */
-export function takeNextReadyForSlot(readyQueue, preferredWorktreePath, preferredMap) {
+export function takeNextReadyForSlot(
+  readyQueue,
+  preferredWorktreePath,
+  preferredMap,
+  { preferNonHeavy = false } = {}
+) {
   if (readyQueue.length === 0) return null;
-  if (preferredWorktreePath && preferredMap) {
-    const exactIdx = readyQueue.findIndex(
-      entry => entry.worktreePath === preferredWorktreePath && entry.item?.map === preferredMap
-    );
-    if (exactIdx >= 0) {
-      return readyQueue.splice(exactIdx, 1)[0];
+
+  const pickWithFilter = predicate => {
+    if (preferredWorktreePath && preferredMap) {
+      const exactIdx = readyQueue.findIndex(
+        entry =>
+          predicate(entry) &&
+          entry.worktreePath === preferredWorktreePath &&
+          entry.item?.map === preferredMap
+      );
+      if (exactIdx >= 0) return readyQueue.splice(exactIdx, 1)[0];
     }
-  }
-  if (preferredWorktreePath) {
-    const wtIdx = readyQueue.findIndex(entry => entry.worktreePath === preferredWorktreePath);
-    if (wtIdx >= 0) {
-      return readyQueue.splice(wtIdx, 1)[0];
+    if (preferredWorktreePath) {
+      const wtIdx = readyQueue.findIndex(
+        entry => predicate(entry) && entry.worktreePath === preferredWorktreePath
+      );
+      if (wtIdx >= 0) return readyQueue.splice(wtIdx, 1)[0];
     }
+    const anyIdx = readyQueue.findIndex(predicate);
+    if (anyIdx >= 0) return readyQueue.splice(anyIdx, 1)[0];
+    return null;
+  };
+
+  if (preferNonHeavy) {
+    const light = pickWithFilter(entry => !isHeavyMap(entry.item?.map));
+    if (light) return light;
   }
-  return readyQueue.shift() || null;
+
+  return pickWithFilter(() => true);
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +621,7 @@ export class ReplayDispatcher {
     this.readyQueue = [];
     this.queuedBytes = 0;
     this.activeSimCount = 0;
+    this.activeHeavySimCount = 0;
     this.activeFetchCount = 0;
     this.claimerExhausted = false;
     this.pipelineWaiters = [];
@@ -1040,19 +1085,17 @@ export class ReplayDispatcher {
         });
         if (isPermanent) {
           this.skipCommits.add(claim.commit);
-          for (const m of matches) {
-            this.inFlightGameIds.delete(m.gameId);
-            this.submitQueue.push({
-              gameId: m.gameId,
-              status: 'unsupported',
-              error: entry?.error || 'engine commit NEEDS_ADAPTER'
-            });
-          }
-          void this.flushSubmitQueue(true);
-        } else {
-          const ids = matches.map(m => m.gameId);
-          for (const id of ids) this.inFlightGameIds.delete(id);
-          await this.backend.release(ids, false).catch(() => {});
+          console.warn(
+            `[sim-dispatcher] commit ${claim.commit.slice(0, 12)} failed locally (${entry?.error || 'NEEDS_ADAPTER'}); skipping on this worker and releasing ${matches.length} lease(s) back to pending`
+          );
+        }
+        // Always release leased matches back to 'pending' on commit-build errors so a local
+        // checkout/env failure on one worker never permanently poisons valid matches as 'unsupported'
+        // when other workers already have the commit READY.
+        const ids = matches.map(m => m.gameId);
+        for (const id of ids) this.inFlightGameIds.delete(id);
+        await this.backend.release(ids, false).catch(() => {});
+        if (!isPermanent) {
           await this.waitForPipeline(this.opts.pollMs);
         }
         continue;
@@ -1141,7 +1184,13 @@ export class ReplayDispatcher {
   async runWorkerSlotLoop(slot) {
     try {
       while (!this.stopping && !slot.retiring) {
-        const next = takeNextReadyForSlot(this.readyQueue, slot.lastWorktreePath, slot.lastMap);
+        const maxHeavy =
+          this.targetConcurrency >= 3
+            ? Math.max(1, Math.floor(this.targetConcurrency * 0.6))
+            : this.targetConcurrency;
+        const next = takeNextReadyForSlot(this.readyQueue, slot.lastWorktreePath, slot.lastMap, {
+          preferNonHeavy: this.activeHeavySimCount >= maxHeavy
+        });
         if (!next) {
           if (
             this.claimerExhausted &&
@@ -1174,8 +1223,10 @@ export class ReplayDispatcher {
             error: `fetch: ${error?.message || 'empty body'}`
           });
         } else {
+          const heavy = isHeavyMap(item.map);
           slot.busy = true;
           this.activeSimCount++;
+          if (heavy) this.activeHeavySimCount++;
           const wantDesyncBuffer = this.wantDesyncSample(commit);
           try {
             const result = await this.runSlotTask(slot, {
@@ -1246,6 +1297,7 @@ export class ReplayDispatcher {
           } finally {
             slot.busy = false;
             this.activeSimCount = Math.max(0, this.activeSimCount - 1);
+            if (heavy) this.activeHeavySimCount = Math.max(0, this.activeHeavySimCount - 1);
             this.notifyPipeline();
           }
         }
