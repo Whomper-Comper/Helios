@@ -63,6 +63,10 @@ function parseArgs(argv) {
     maxReqPer10s: Number(process.env.WORKER_MAX_REQ_PER_10S || 70),
     ownApiKey: String(process.env.OPENFRONT_SHARED_KEY || 'true').toLowerCase() === 'false',
     highPriority: String(process.env.WORKER_HIGH_PRIORITY || 'false').toLowerCase() === 'true',
+    quiet: String(process.env.WORKER_QUIET || 'false').toLowerCase() === 'true',
+    spread: String(process.env.WORKER_SPREAD || 'false').toLowerCase() === 'true',
+    cpuDuty: Number(process.env.WORKER_CPU_DUTY || 0),
+    cooldownMs: Number(process.env.WORKER_COOLDOWN_MS || 0),
     saveDesyncSamples: String(process.env.WORKER_SAVE_DESYNC_SAMPLES || 'true').toLowerCase() !== 'false',
     matchTimeoutMs: Number(process.env.WORKER_MATCH_TIMEOUT_MS || 480_000),
     progressStallMs: Number(process.env.WORKER_PROGRESS_STALL_MS || 180_000),
@@ -96,6 +100,10 @@ function parseArgs(argv) {
     else if (a === '--max-req-10s' && argv[i + 1]) args.maxReqPer10s = Number(argv[++i]);
     else if (a === '--own-api-key') args.ownApiKey = true;
     else if (a === '--high-priority') args.highPriority = true;
+    else if (a === '--quiet') args.quiet = true;
+    else if (a === '--spread') args.spread = true;
+    else if (a === '--cpu-duty' && argv[i + 1]) args.cpuDuty = Number(argv[++i]);
+    else if (a === '--cooldown-ms' && argv[i + 1]) args.cooldownMs = Number(argv[++i]);
     else if (a === '--no-desync-samples') args.saveDesyncSamples = false;
     else if (a === '--match-timeout-ms' && argv[i + 1]) args.matchTimeoutMs = Number(argv[++i]);
     else if (a === '--recycle-after' && argv[i + 1]) args.recycleAfter = Number(argv[++i]);
@@ -129,6 +137,10 @@ Options:
   --max-req-10s <N>        Local OpenFront API cap/10s (default: 70; coordinator may scale down on shared key)
   --own-api-key            This server uses its own dedicated OpenFront API key
   --high-priority          Run at normal OS priority (default: below-normal on interactive hosts)
+  --quiet                  Low-thread quiet preset (1–2 threads, cpu-duty=55%, cooldown=250ms)
+  --spread                 Multi-core cool preset: spreads small staggered workloads across many cores (28% duty)
+  --cpu-duty <10..100>     Target per-thread active CPU % via micro-yields (reduces turbo-boost heat/fans)
+  --cooldown-ms <ms>       Pause between matches per worker slot (default: 0, or 250 in --quiet mode)
   --max-rss-mb <MB>        Soft RSS recycle threshold (default: 50% of system RAM)
   --max-worktrees <N>      Max OpenFront commit worktrees kept on disk (default: 4)
   --requeue-desync         One-shot: reset 'desync' matches back to 'pending' and exit
@@ -458,6 +470,10 @@ async function main() {
       runOnce: args.runOnce,
       isLocalVm: false,
       highPriority: args.highPriority,
+      quiet: args.quiet,
+      spread: args.spread,
+      cpuDuty: args.cpuDuty,
+      cooldownMs: args.cooldownMs,
       saveDesyncSamples: args.saveDesyncSamples,
       matchTimeoutMs: args.matchTimeoutMs,
       progressStallMs: args.progressStallMs,

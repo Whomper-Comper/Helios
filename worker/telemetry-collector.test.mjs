@@ -223,6 +223,21 @@ test('takeNextReadyForSlot prioritizes exact (worktreePath, map) affinity before
   assert.equal(takeNextReadyForSlot(queue, '/wt/b', 'Europe'), null);
 });
 
+test('normalizeCpuDuty, computeDutyIntervalTicks, and computeDutySleepMs enforce staggered fan-friendly bounds', async () => {
+  const { normalizeCpuDuty, computeDutyIntervalTicks, computeDutySleepMs } = await import('./sim-worker.ts');
+  const { computeMemoryAwareConcurrency } = await import('./sim-dispatcher.mjs');
+  assert.equal(normalizeCpuDuty(100), 100);
+  assert.equal(normalizeCpuDuty(undefined), 100);
+  assert.equal(normalizeCpuDuty(5), 10);
+  assert.equal(normalizeCpuDuty(25), 25);
+  assert.equal(computeDutyIntervalTicks(25), 30);
+  assert.equal(computeDutyIntervalTicks(60), 80);
+  assert.equal(computeDutySleepMs(40, 100), 0);
+  assert.equal(computeDutySleepMs(50, 50), 50);
+  assert.equal(computeDutySleepMs(500, 15), 180);
+  assert.ok(computeMemoryAwareConcurrency('', { spread: true }) >= 1);
+});
+
 test('takeNextReadyForSlot honors preferNonHeavy throttling without starving slots', async () => {
   const { takeNextReadyForSlot, isHeavyMap } = await import('./sim-dispatcher.mjs');
   assert.equal(isHeavyMap('World'), true);

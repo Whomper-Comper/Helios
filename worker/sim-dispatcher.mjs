@@ -50,7 +50,7 @@ function loadDotEnvIfPresent(filePath) {
 
 loadDotEnvIfPresent(path.join(REPO_ROOT, '.env'));
 
-export function computeMemoryAwareConcurrency(explicitVal) {
+export function computeMemoryAwareConcurrency(explicitVal, { quiet = false, spread = false } = {}) {
   const parsed = Number(explicitVal);
   if (Number.isFinite(parsed) && parsed >= 1) return Math.min(64, Math.floor(parsed));
   const cpus = Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length);
@@ -58,7 +58,16 @@ export function computeMemoryAwareConcurrency(explicitVal) {
   const freeMb = os.freemem() / 1048576;
   const targetRamMb = Math.min(totalMb * 0.52, Math.max(freeMb * 0.72, totalMb * 0.34));
   const ramSlots = Math.max(1, Math.floor(targetRamMb / 340));
-  return Math.max(1, Math.min(cpus > 1 ? cpus - 1 : 1, ramSlots));
+  const auto = Math.max(1, Math.min(cpus > 1 ? cpus - 1 : 1, ramSlots));
+  if (spread) {
+    // Spread small per-thread workloads across half the logical cores (2..8) to avoid single-core Turbo Boost hotspots
+    const spreadTarget = Math.max(2, Math.min(8, Math.floor(cpus / 2) || 2));
+    return Math.max(1, Math.min(spreadTarget, auto));
+  }
+  if (quiet) {
+    return Math.max(1, Math.min(2, Math.floor(cpus / 4) || 1, auto));
+  }
+  return auto;
 }
 
 function parseCliArgs(argv) {
@@ -76,6 +85,10 @@ function parseCliArgs(argv) {
     runOnce: false,
     isLocalVm: String(process.env.WORKER_IS_LOCAL_VM || 'false').toLowerCase() === 'true',
     highPriority: String(process.env.WORKER_HIGH_PRIORITY || 'false').toLowerCase() === 'true',
+    quiet: String(process.env.WORKER_QUIET || 'false').toLowerCase() === 'true',
+    spread: String(process.env.WORKER_SPREAD || 'false').toLowerCase() === 'true',
+    cpuDuty: Number(process.env.WORKER_CPU_DUTY || 0),
+    cooldownMs: Number(process.env.WORKER_COOLDOWN_MS || 0),
     saveDesyncSamples: String(process.env.WORKER_SAVE_DESYNC_SAMPLES || 'true').toLowerCase() !== 'false',
     matchTimeoutMs: Number(process.env.WORKER_MATCH_TIMEOUT_MS || 480_000),
     progressStallMs: Number(process.env.WORKER_PROGRESS_STALL_MS || 180_000),
@@ -102,6 +115,10 @@ function parseCliArgs(argv) {
     else if (a === '--once') opts.runOnce = true;
     else if (a === '--local-vm') opts.isLocalVm = true;
     else if (a === '--high-priority') opts.highPriority = true;
+    else if (a === '--quiet') opts.quiet = true;
+    else if (a === '--spread') opts.spread = true;
+    else if (a === '--cpu-duty' && argv[i + 1]) opts.cpuDuty = Number(argv[++i]);
+    else if (a === '--cooldown-ms' && argv[i + 1]) opts.cooldownMs = Number(argv[++i]);
     else if (a === '--no-desync-samples') opts.saveDesyncSamples = false;
     else if (a === '--match-timeout-ms' && argv[i + 1]) opts.matchTimeoutMs = Number(argv[++i]);
     else if (a === '--recycle-after' && argv[i + 1]) opts.recycleAfter = Number(argv[++i]);
@@ -571,7 +588,34 @@ export class ReplayDispatcher {
     this.desyncDir = path.join(this.dataDir, 'desync-samples');
     this.workerId = `${opts.label.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 28)}-${crypto.randomBytes(3).toString('hex')}`;
 
-    this.targetConcurrency = computeMemoryAwareConcurrency(opts.concurrency);
+    this.quiet = Boolean(opts.quiet);
+    this.spread = Boolean(opts.spread);
+    const rawDuty = Number(opts.cpuDuty);
+    this.cpuDuty =
+      Number.isFinite(rawDuty) && rawDuty > 0
+        ? Math.max(10, Math.min(100, Math.round(rawDuty)))
+        : this.spread
+          ? 28
+          : this.quiet
+            ? 55
+            : 100;
+    const rawCooldown = Number(opts.cooldownMs);
+    this.cooldownMs =
+      Number.isFinite(rawCooldown) && rawCooldown > 0
+        ? Math.min(10_000, Math.round(rawCooldown))
+        : this.spread
+          ? 300
+          : this.quiet
+            ? 250
+            : 0;
+    if (this.quiet || this.spread) {
+      this.opts.highPriority = false;
+    }
+
+    this.targetConcurrency = computeMemoryAwareConcurrency(opts.concurrency, {
+      quiet: this.quiet,
+      spread: this.spread
+    });
     this.maxReqCap = Math.min(opts.ownApiKey ? 180 : 120, Math.max(4, Number(opts.maxReqPer10s) || 70));
     this.pendingCooldownReportMs = 0;
 
@@ -1233,7 +1277,9 @@ export class ReplayDispatcher {
               gameId: item.gameId,
               worktreePath,
               replayBuffer: ab,
-              wantDesyncBuffer
+              wantDesyncBuffer,
+              cpuDuty: this.cpuDuty,
+              dutyStaggerMs: this.cpuDuty < 100 ? ((slot.id * 19) % 100) : 0
             });
             slot.jobsRun += 1;
             slot.lastWorktreePath = worktreePath;
@@ -1272,6 +1318,8 @@ export class ReplayDispatcher {
             const rssMb = process.memoryUsage().rss / 1048576;
             if (slot.jobsRun >= this.opts.recycleAfter || (rssMb > this.opts.maxRssMb && slot.jobsRun >= 12)) {
               await this.replaceWorkerThread(slot);
+            } else if (this.cooldownMs > 0 && !this.stopping) {
+              await new Promise(r => setTimeout(r, this.cooldownMs));
             }
           } catch (err) {
             if (isWorktreeEnvError(err)) {
@@ -1333,7 +1381,7 @@ export class ReplayDispatcher {
     }
 
     console.log(
-      `[sim-dispatcher] started label=${this.opts.label} mode=${this.opts.mode} backend=${this.useCoordinator ? this.opts.serverUrl : 'local-sqlite'} concurrency=${this.targetConcurrency} maxReq10s=${this.maxReqCap} maxRssMb=${this.opts.maxRssMb} oldGenMb=${this.opts.workerOldGenMb}`
+      `[sim-dispatcher] started label=${this.opts.label} mode=${this.opts.mode} backend=${this.useCoordinator ? this.opts.serverUrl : 'local-sqlite'} concurrency=${this.targetConcurrency} cpuDuty=${this.cpuDuty}% cooldownMs=${this.cooldownMs} maxReq10s=${this.maxReqCap} maxRssMb=${this.opts.maxRssMb} oldGenMb=${this.opts.workerOldGenMb}`
     );
 
     const hbTimer = setInterval(() => void this.sendHeartbeat(), 45_000);

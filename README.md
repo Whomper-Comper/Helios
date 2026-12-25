@@ -46,6 +46,8 @@ cargo run -- --tuner   # Localhost-only .env & Elo simulator on http://127.0.0.1
 cargo run -- --tuner --tunnel --tunnel-password "<pass>"  # Optional Cloudflare Tunnel share (add --tunnel-edit to allow Elo .env saves)
 cargo run              # Main site on http://127.0.0.1:3000
 node worker/tether.mjs --ssh --label local-pc             # Tether local PC over auto-managed SSH tunnel to help backfill
+./scripts/start-backfiller.sh --env-file ./worker.env     # Linux/macOS fan-friendly --spread launcher (many cores × 28% duty)
+docker compose -f worker/docker-compose.quiet.yml up -d   # Linux Docker multi-core spread worker (6 threads × 25% duty)
 node worker/tether.mjs --ssh --requeue-desync             # One-shot authenticated requeue of desynced matches
 node worker/diagnose-desync.mjs                           # Local desync & timing benchmark against real matches
 ```

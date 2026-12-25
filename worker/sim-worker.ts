@@ -24,6 +24,8 @@ export interface WorkerTask {
   playerIdMap?: Record<string, number>;
   wantDesyncBuffer?: boolean;
   forceLegacyTick?: boolean;
+  cpuDuty?: number;
+  dutyStaggerMs?: number;
 }
 
 interface EngineModules {
@@ -80,8 +82,31 @@ interface TrackedHuman {
 const MAX_CACHED_ENGINES = 2;
 const MAX_CACHED_MAPS = 2;
 const PROGRESS_INTERVAL_TICKS = 2_000;
+const DUTY_CHECK_INTERVAL_TICKS = 80;
+const DUTY_CHECK_INTERVAL_SPREAD_TICKS = 30;
 const BUNDLE_FILENAME = '.hvn-engine-bundle.mjs';
 const UTF8_DECODER = new TextDecoder('utf-8');
+
+export function normalizeCpuDuty(val: unknown): number {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n >= 100) return 100;
+  return Math.max(10, Math.min(99, Math.round(n)));
+}
+
+export function computeDutyIntervalTicks(cpuDuty: number): number {
+  const duty = normalizeCpuDuty(cpuDuty);
+  return duty <= 45 ? DUTY_CHECK_INTERVAL_SPREAD_TICKS : DUTY_CHECK_INTERVAL_TICKS;
+}
+
+export function computeDutySleepMs(workMs: number, cpuDuty: number): number {
+  const duty = normalizeCpuDuty(cpuDuty);
+  if (duty >= 100 || workMs <= 0) return 0;
+  return Math.min(180, Math.max(1, Math.round((workMs * (100 - duty)) / duty)));
+}
+
+function sleepAsync(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 const cachedEngines = new Map<string, EngineModules>();
 const cachedMapFiles = new Map<string, CachedMapEntry>();
@@ -1196,9 +1221,25 @@ export async function simulateReplay(
       if (typeof game.drainNukeImpacts === 'function') game.drainNukeImpacts();
     };
 
+    const cpuDuty = normalizeCpuDuty(task.cpuDuty ?? 100);
+    const dutyInterval = computeDutyIntervalTicks(cpuDuty);
+    if (cpuDuty < 100 && typeof task.dutyStaggerMs === 'number' && task.dutyStaggerMs > 0) {
+      await sleepAsync(Math.min(120, Math.round(task.dutyStaggerMs)));
+    }
+    let dutyChunkStart = cpuDuty < 100 ? performance.now() : 0;
+
     let sparseIdx = 0;
     for (let tick = 0; tick < numTurns; tick++) {
       currentTick = tick;
+
+      if (cpuDuty < 100 && tick > 0 && tick % dutyInterval === 0) {
+        const workMs = performance.now() - dutyChunkStart;
+        const pauseMs = computeDutySleepMs(workMs, cpuDuty);
+        if (pauseMs > 0) {
+          await sleepAsync(pauseMs);
+        }
+        dutyChunkStart = performance.now();
+      }
 
       if (onProgress && tick > 0 && tick % PROGRESS_INTERVAL_TICKS === 0) {
         onProgress(tick, numTurns);

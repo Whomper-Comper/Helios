@@ -1,0 +1,38 @@
+# Fan-friendly multi-core spread Linux Docker Compose profile for HvN Elo v2 Replay Worker.
+# Splits small staggered micro-slices (25% duty each) across 6 threads so heat spreads evenly
+# across the CPU die instead of triggering 1-2 core Turbo Boost fan spikes.
+#
+# Place your credentials file at ./worker.env (or ../data/worker.env) and run:
+#   docker compose -f worker/docker-compose.quiet.yml up -d --build
+
+services:
+  hvn-elo-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: ./worker.env
+        required: false
+      - path: ../data/worker.env
+        required: false
+      - path: ../.env
+        required: false
+    environment:
+      WORKER_MODE: backfill
+      WORKER_HIGH_PRIORITY: "false"
+      WORKER_SPREAD: "true"
+      WORKER_CONCURRENCY: "6"
+      WORKER_CPU_DUTY: "25"
+      WORKER_COOLDOWN_MS: "300"
+      WORKER_OLD_GEN_MB: "512"
+    cpus: "1.8"
+    cpu_shares: 128
+    mem_limit: 3g
+    volumes:
+      - hvn_worker_data:/data
+      - hvn_worker_pool:/engine-pool
+
+volumes:
+  hvn_worker_data:
+  hvn_worker_pool:
