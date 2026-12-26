@@ -117,8 +117,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (!args.includes('--no-build')) {
     const ready = readyBundleCommits();
     const missing = neededCommits().filter(c => !ready.has(c));
-    for (const r of await prewarmCommitsSequential(missing, { skipDbSync: true })) {
+    for (const r of await prewarmCommitsSequential(missing, { skipDbSync: true, requireCompact: true })) {
       if (r?.status !== 'READY') console.warn(`[worker-bundle] engine not built: ${r?.error || 'locked by another build'}`);
+    }
+    const built = readyBundleCommits();
+    const absent = missing.filter(c => !built.has(c));
+    if (absent.length > 0) {
+      console.warn(`[worker-bundle] ${absent.length} engine(s) missing; remote workers skip their matches: ${absent.map(c => c.slice(0, 12)).join(' ')}`);
     }
   }
   const engines = readyBundleCommits();

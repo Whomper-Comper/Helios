@@ -53,6 +53,12 @@ pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
+/// Start a transaction that will write. It takes the write lock up front: a transaction that reads
+/// first and writes later fails at once, without waiting, when another one committed in between.
+async fn begin_write(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
 fn sqlite_file_path(database_url: &str) -> &str {
     let without_scheme = database_url
         .strip_prefix("sqlite://")
@@ -179,7 +185,7 @@ pub async fn set_sync_state(pool: &SqlitePool, key: &str, value: &str) -> Result
 /// Returns `Ok(true)` if the match was newly inserted and Elo was applied,
 /// or `Ok(false)` if `parsed.external_id` was already present.
 pub async fn ingest_match(pool: &SqlitePool, parsed: &ParsedMatch) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
 
     let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM matches WHERE external_id = ?1")
         .bind(&parsed.external_id)
@@ -699,7 +705,7 @@ pub async fn player_handles(
 }
 
 pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
     let cfg = elo_v2::active_config();
     let elo_version = elo_v2::active_elo_version();
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -1321,7 +1327,7 @@ pub async fn replay_all_matches_with_config(
     pool: &SqlitePool,
     cfg: &elo::EloConfig,
 ) -> Result<ReplaySummary, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
     let elo_version = cfg.elo_version.as_str();
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
@@ -2923,6 +2929,27 @@ fn scrub_match_raw_json(raw_json: &str, target_ids: &HashSet<String>) -> Option<
     }
 }
 
+/// Matches with an id in `after+1..=up_to` whose raw JSON names one of the players. This also finds
+/// unrated lobbies, which have no participant rows.
+async fn matches_naming_players<'e>(
+    db: impl sqlx::Executor<'e, Database = Sqlite>,
+    public_ids: &[String],
+    after: i64,
+    up_to: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut qb = QueryBuilder::<Sqlite>::new("SELECT id FROM matches WHERE id > ");
+    qb.push_bind(after).push(" AND id <= ").push_bind(up_to);
+    qb.push(" AND (");
+    for (idx, id) in public_ids.iter().enumerate() {
+        if idx > 0 {
+            qb.push(" OR ");
+        }
+        qb.push("INSTR(raw_json, ").push_bind(id).push(") > 0");
+    }
+    qb.push(")");
+    qb.build_query_scalar().fetch_all(db).await
+}
+
 /// Permanently purge deleted OpenFront players from SQLite in compliance with the
 /// OpenFront.io data-deletion policy:
 /// - Removes rows from `players` (FK cascade removes `match_participants` & `rating_history`).
@@ -2947,7 +2974,17 @@ pub async fn purge_deleted_players(
 
     let ordered_ids: Vec<String> = target_ids.iter().cloned().collect();
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut tx = pool.begin().await?;
+
+    // Searching every stored match takes seconds, so it happens before taking the write lock.
+    let newest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM matches")
+        .fetch_one(pool)
+        .await?;
+    let mut match_ids: HashSet<i64> = HashSet::new();
+    for chunk in ordered_ids.chunks(40) {
+        match_ids.extend(matches_naming_players(pool, chunk, 0, newest).await?);
+    }
+
+    let mut tx = begin_write(pool).await?;
 
     // 1. Find matching player rows and touched clans.
     let mut player_ids: Vec<i64> = Vec::new();
@@ -2970,7 +3007,6 @@ pub async fn purge_deleted_players(
     }
 
     // 2. Collect affected match IDs from `match_participants` (rated matches).
-    let mut match_ids: HashSet<i64> = HashSet::new();
     for chunk in player_ids.chunks(400) {
         let mut qb = QueryBuilder::<Sqlite>::new(
             "SELECT DISTINCT match_id FROM match_participants WHERE player_id IN (",
@@ -2986,21 +3022,9 @@ pub async fn purge_deleted_players(
         }
     }
 
-    // Also find matches via `INSTR(raw_json, ?)` to catch unrated lobbies with no participant rows.
+    // Matches stored since the search above.
     for chunk in ordered_ids.chunks(40) {
-        let mut qb = QueryBuilder::<Sqlite>::new("SELECT id FROM matches WHERE ");
-        for (idx, id) in chunk.iter().enumerate() {
-            if idx > 0 {
-                qb.push(" OR ");
-            }
-            qb.push("INSTR(raw_json, ");
-            qb.push_bind(id);
-            qb.push(") > 0");
-        }
-        let rows = qb.build().fetch_all(&mut *tx).await?;
-        for r in rows {
-            match_ids.insert(r.get("id"));
-        }
+        match_ids.extend(matches_naming_players(&mut *tx, chunk, newest, i64::MAX).await?);
     }
 
     // 3. Scrub `matches.raw_json` and refresh winner/runner-up labels when modified.
@@ -3678,7 +3702,7 @@ pub async fn claim_replay_batch(
     };
     let concurrency = req.concurrency.clamp(1, 64);
 
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
 
     // 1. Reclaim expired leases and mark stale workers offline.
     sqlx::query("DELETE FROM replay_leases WHERE lease_expires_at <= ?1")
@@ -3932,7 +3956,7 @@ pub async fn heartbeat_replay_worker(
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let worker_id = sanitize_label(&req.worker_id, "worker");
 
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
 
     let mut extended: i64 = 0;
     if !req.active_game_ids.is_empty() {
@@ -4250,7 +4274,7 @@ pub async fn submit_replay_results(
 
     let worker_id = sanitize_label(&req.worker_id, "worker");
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
 
     let mut public_ids: Vec<&str> = results
         .iter()
@@ -4391,7 +4415,7 @@ pub async fn release_replay_leases(
 ) -> Result<WorkerReleaseResponse, sqlx::Error> {
     let worker_id = sanitize_label(&req.worker_id, "worker");
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
 
     let released = if req.game_ids.is_empty() {
         sqlx::query("DELETE FROM replay_leases WHERE worker_id = ?1")
@@ -4520,7 +4544,7 @@ pub async fn requeue_replay_matches(
         return Ok(WorkerRequeueResponse { requeued: 0 });
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
     let mut qb =
         QueryBuilder::<Sqlite>::new("SELECT external_id FROM matches WHERE telemetry_status IN (");
     let mut sep = qb.separated(", ");
@@ -4595,7 +4619,7 @@ pub async fn requeue_outdated_matches(pool: &SqlitePool) -> Result<i64, sqlx::Er
         requeued += qb.build().execute(pool).await?.rows_affected() as i64;
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_write(pool).await?;
     // Verdicts of older builders can be wrong; the current one decides again.
     sqlx::query(
         "UPDATE engine_commits SET status = 'PENDING', failure_count = 0, last_error = NULL
@@ -4622,7 +4646,7 @@ pub async fn rederive_features(pool: &SqlitePool) -> Result<(usize, usize), sqlx
     let decode = |e: String| sqlx::Error::Decode(e.into());
     let (mut matches, mut rows) = (0usize, 0usize);
     for chunk in games.chunks(50) {
-        let mut tx = pool.begin().await?;
+        let mut tx = begin_write(pool).await?;
         for game_id in chunk {
             let blob: Vec<u8> =
                 sqlx::query_scalar("SELECT data FROM facts.match_facts WHERE game_id = ?1")
@@ -8133,6 +8157,44 @@ mod tests {
             .unwrap();
         assert_eq!(count("SELECT COUNT(*) FROM player_features").await, 1);
         assert_eq!(count("SELECT COUNT(*) FROM facts.player_facts").await, 1);
+    }
+
+    /// Workers write all the time. Writers have to queue instead of failing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn writers_wait_for_each_other() {
+        let dir = std::env::temp_dir().join(format!("hvn-writers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.join("t.db").display().to_string().replace('\\', "/")
+        );
+        let pool = init_pool(&url).await.unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for task in 0..4 {
+            let pool = pool.clone();
+            tasks.spawn(async move {
+                for n in 0..25 {
+                    // Like a purge: read first, then write.
+                    let mut tx = begin_write(&pool).await?;
+                    let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nations")
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    sqlx::query("INSERT INTO nations (name, tag, updated_at) VALUES (?1, ?1, 'x')")
+                        .bind(format!("{task}-{n}-{seen}"))
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                    purge_deleted_players(&pool, &["nobody".to_string()]).await?;
+                }
+                Ok::<_, sqlx::Error>(())
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done.unwrap().unwrap();
+        }
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `HVN_DB_COPY=<sqlite url of a disposable copy> HVN_FACTS_DIR=<audit output> \

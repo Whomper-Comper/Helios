@@ -677,7 +677,7 @@ async function sendAdapterAlert(commitHash, errMsg) {
 }
 
 export async function ensureCommitWorktree(gitCommit, opts = {}) {
-  const { skipDbSync = false, maxWorktrees = 0, prebundle = true, compactBundle = true } = opts;
+  const { skipDbSync = false, maxWorktrees = 0, prebundle = true, compactBundle = true, requireCompact = false } = opts;
   const fullCommit = String(gitCommit || '').trim();
   if (!fullCommit) {
     throw new Error('gitCommit is required');
@@ -685,6 +685,9 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
   const shortHash = fullCommit.slice(0, 12);
   const commitMap = loadCommitMap();
   const existing = commitMap[fullCommit];
+
+  // Set when a working full worktree exists. A failed compact build must not replace it.
+  let hasFullWorktree = false;
 
   // Fast path 1: already a compact self-contained bundle or a valid full worktree
   if (existing && existing.status === 'READY' && existing.worktreePath) {
@@ -695,6 +698,9 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
       return existing;
     }
     if (fs.existsSync(existing.worktreePath) && verifyWorktreeDependencies(existing.worktreePath)) {
+      hasFullWorktree = true;
+    }
+    if (hasFullWorktree && !requireCompact) {
       if (prebundle && !fs.existsSync(path.join(existing.worktreePath, BUNDLE_FILENAME))) {
         const bundlePath = await prebundleEngineWorktree(existing.worktreePath);
         if (bundlePath) existing.bundlePath = bundlePath;
@@ -836,6 +842,8 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
       }
     }
 
+    if (requireCompact && !isCompact) throw new Error('no compact bundle came out of the build');
+
     const entry = {
       status: 'READY',
       worktreePath: finalEngineDir,
@@ -858,7 +866,7 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
     if (useTempBuildWt) {
       removeWorktreeCleanly(buildWorktreePath);
     }
-    if (!classified.permanent) {
+    if (!classified.permanent || hasFullWorktree) {
       return {
         status: 'TRANSIENT_ERROR',
         permanent: false,

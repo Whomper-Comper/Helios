@@ -597,6 +597,9 @@ impl OpenFrontClient {
     }
 }
 
+/// Wait this long before trying a failed deletion sync again.
+const DELETED_RETRY: Duration = Duration::from_secs(600);
+
 /// Sync OpenFront's recently-deleted player feed and purge matching records from SQLite
 /// (including scrubbing `matches.raw_json` so `--replay` can never resurrect deleted players).
 pub async fn sync_recently_deleted_players(
@@ -940,13 +943,14 @@ pub async fn run_poller(
     }
 
     // Run an initial deletion-policy sync at startup before entering backfill/live polling.
+    let mut next_deleted_sync = Instant::now() + cfg.deleted_poll_interval;
     if !*shutdown.borrow()
         && let Err(e) = sync_recently_deleted_players(&client, &pool, &cache, &mut shutdown).await
         && !*shutdown.borrow()
     {
-        warn!(error = %e, "initial recently-deleted players sync failed; will retry later");
+        warn!(error = %e, "initial recently-deleted players sync failed; will retry");
+        next_deleted_sync = Instant::now() + DELETED_RETRY.min(cfg.deleted_poll_interval);
     }
-    let mut last_deleted_sync = Instant::now();
 
     let mut cursor = load_cursor(&pool, "backfill_cursor", cfg.start_floor).await;
     // Only report "backfill" when there is real catch-up work (avoids live -> backfill
@@ -1019,14 +1023,15 @@ pub async fn run_poller(
             return;
         }
 
-        if last_deleted_sync.elapsed() >= cfg.deleted_poll_interval {
+        if Instant::now() >= next_deleted_sync {
+            next_deleted_sync = Instant::now() + cfg.deleted_poll_interval;
             if let Err(e) =
                 sync_recently_deleted_players(&client, &pool, &cache, &mut shutdown).await
                 && !*shutdown.borrow()
             {
                 warn!(error = %e, "scheduled recently-deleted players sync failed; will retry");
+                next_deleted_sync = Instant::now() + DELETED_RETRY.min(cfg.deleted_poll_interval);
             }
-            last_deleted_sync = Instant::now();
         }
 
         retry_failed_games(&client, &pool, &cache, &mut shutdown).await;
