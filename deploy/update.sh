@@ -47,6 +47,7 @@ fi
 if [[ -f deploy/hvn-elo-backup.sh ]]; then
   mkdir -p "$APP_DIR/bin"
   install -m 0755 deploy/hvn-elo-backup.sh "$APP_DIR/bin/hvn-elo-backup.sh"
+  install -m 0755 deploy/hvn-elo-rerate.sh "$APP_DIR/bin/hvn-elo-rerate.sh"
 fi
 
 if [[ -f .env ]]; then
@@ -58,7 +59,7 @@ if [[ -f deploy/hvn-elo-backup.service && -f deploy/hvn-elo-backup.timer ]]; the
   install -m 0644 deploy/hvn-elo-backup.service /etc/systemd/system/hvn-elo-backup.service
   install -m 0644 deploy/hvn-elo-backup.timer /etc/systemd/system/hvn-elo-backup.timer
 fi
-for unit in hvn-elo-worker.service hvn-elo-engine-updater.service hvn-elo-engine-updater.timer hvn-elo-compactor.service hvn-elo-compactor.timer; do
+for unit in hvn-elo-worker.service hvn-elo-engine-updater.service hvn-elo-engine-updater.timer hvn-elo-compactor.service hvn-elo-compactor.timer hvn-elo-rerate.service hvn-elo-rerate.timer; do
   if [[ -f "deploy/$unit" ]]; then
     install -m 0644 "deploy/$unit" "/etc/systemd/system/$unit"
   fi
@@ -93,6 +94,10 @@ sync_worker() {
   fi
   if systemctl is-enabled hvn-elo-worker.service >/dev/null 2>&1; then
     systemctl restart hvn-elo-worker.service || true
+  fi
+  # Refresh the archive for remote workers in the background; the old one stays until it is ready.
+  if [[ -f /etc/systemd/system/hvn-elo-engine-updater.service ]]; then
+    systemctl start --no-block hvn-elo-engine-updater.service || true
   fi
 }
 

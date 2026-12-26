@@ -1153,7 +1153,8 @@ mod tests {
     fn validation_rejects_broken_books() {
         let ok = game();
         assert_eq!(validate(&ok, "g"), Ok(()));
-        let broken: Vec<(&str, Box<dyn Fn(&mut MatchFacts)>)> = vec![
+        type Damage = Box<dyn Fn(&mut MatchFacts)>;
+        let broken: Vec<(&str, Damage)> = vec![
             ("version", Box::new(|f| f.v = 2)),
             ("another match", Box::new(|f| f.game_id = "x".into())),
             ("no players", Box::new(|f| f.players.clear())),

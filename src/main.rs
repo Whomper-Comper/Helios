@@ -6,12 +6,12 @@ use std::time::Duration;
 use hvn_elo::admin::AdminAuth;
 use hvn_elo::api::ResponseCache;
 use hvn_elo::{
-    build_app_with_admin, db, elo, elo_v2,
+    build_app_with_admin, calibrate, db, elo, elo_v2,
     ingest::{self, IngestConfig, OpenFrontAuth, OpenFrontClient},
     tuner,
 };
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -30,7 +30,7 @@ async fn main() {
     let is_local_cli = args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--tuner" | "--replay" | "--requeue-outdated" | "--rederive-features"
+            "--tuner" | "--replay" | "--requeue-outdated" | "--rederive-features" | "--calibrate"
         )
     });
     if !is_local_cli && let Err(msg) = OpenFrontAuth::from_env() {
@@ -39,10 +39,27 @@ async fn main() {
     }
 
     // Load optional private v2 weights config (never committed to Git).
-    let weights_path = std::env::var("HVN_WEIGHTS_PATH")
-        .unwrap_or_else(|_| "config/weights.private.toml".to_string());
-    let toml_override = std::fs::read_to_string(&weights_path).ok();
-    let v2_cfg = elo_v2::init_active_config(toml_override.as_deref());
+    // A file that was asked for or exists must load: ratings on the wrong weights are worse than a
+    // server that does not start.
+    let configured_path = std::env::var("HVN_WEIGHTS_PATH").ok();
+    let weights_path = configured_path
+        .clone()
+        .unwrap_or_else(|| "config/weights.private.toml".to_string());
+    let toml_override = match std::fs::read_to_string(&weights_path) {
+        Ok(text) => Some(text),
+        Err(e) if configured_path.is_none() && e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!("FATAL: cannot read the weights file {weights_path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let v2_cfg = match elo_v2::init_active_config(toml_override.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("FATAL: the weights file {weights_path} is invalid: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let port: u16 = std::env::var("PORT")
@@ -74,6 +91,13 @@ async fn main() {
         weights_loaded = toml_override.is_some(),
         "loaded HvN Elo v2 configuration"
     );
+    let ignored: Vec<&str> = elo_v2::IGNORED_ENV
+        .into_iter()
+        .filter(|k| std::env::var_os(k).is_some())
+        .collect();
+    if !ignored.is_empty() {
+        warn!(variables = ?ignored, "these variables no longer change v2 ratings; use the weights file");
+    }
 
     if args.iter().any(|a| a == "--tuner") {
         let mut tuner_port: u16 = 3030;
@@ -163,6 +187,10 @@ async fn main() {
             "matches recorded before telemetry v3 are pending again"
         );
         return;
+    }
+
+    if args.iter().any(|a| a == "--calibrate") {
+        std::process::exit(run_calibration(&pool, &args, v2_cfg).await);
     }
 
     if args.iter().any(|a| a == "--rederive-features") {
@@ -262,6 +290,108 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+/// `--calibrate [--generations N] [--seed N] [--out FILE]`: only reads the database, and writes the
+/// weights file only when the new weights predict unseen matches better.
+async fn run_calibration(
+    pool: &sqlx::SqlitePool,
+    args: &[String],
+    current: &'static elo_v2::WeightsConfig,
+) -> i32 {
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+    };
+    let number = |name: &str, default: u64| {
+        value(name).map_or(Ok(default), |v| {
+            v.parse::<u64>()
+                .map_err(|_| format!("{name} needs a number"))
+        })
+    };
+    let (generations, seed) = match (number("--generations", 300), number("--seed", 1)) {
+        (Ok(g), Ok(s)) => (g as usize, s),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let matches = db::load_calibration_matches(pool)
+        .await
+        .expect("failed to load matches");
+    let result = tokio::task::spawn_blocking(move || {
+        calibrate::calibrate(&matches, current, generations, seed, |g, loss| {
+            if g % 20 == 0 {
+                eprintln!("generation {g}/{generations}, training loss {loss:.5}");
+            }
+        })
+    })
+    .await
+    .expect("calibration stopped unexpectedly");
+    let report = match result {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Not calibrated: {e}");
+            return 1;
+        }
+    };
+
+    println!("Unseen matches     current      new");
+    let (a, b) = (report.old_test, report.new_test);
+    println!("matches         {:>10} {:>8}", a.matches, b.matches);
+    println!(
+        "log-loss        {:>10.5} {:>8.5}  (lower is better)",
+        a.log_loss, b.log_loss
+    );
+    println!(
+        "Brier score     {:>10.5} {:>8.5}  (lower is better)",
+        a.brier, b.brier
+    );
+    println!(
+        "right winner    {:>9.1}% {:>7.1}%",
+        a.accuracy * 100.0,
+        b.accuracy * 100.0
+    );
+    println!(
+        "repeatability   {:>10.3} {:>8.3}  (higher is better)",
+        a.repeatability, b.repeatability
+    );
+    println!(
+        "confidence that the new weights predict better: {:.1}%\n",
+        report.confidence * 100.0
+    );
+    for (name, old, new) in &report.changes {
+        println!("{name:<30} {old:>9.4} -> {new:>9.4}");
+    }
+    let names = db::player_handles(pool, report.top.iter().map(|t| t.external_id.as_str()))
+        .await
+        .unwrap_or_default();
+    println!("\nNew top 50 (old place and rating in brackets)");
+    for t in &report.top {
+        let name = names.get(&t.external_id).map_or("?", String::as_str);
+        println!(
+            "{:>3}. {name:<28} {:>7.1}  ({}, {:.1})",
+            t.new_rank, t.new_rating, t.old_rank, t.old_rating
+        );
+    }
+    if !report.accepted {
+        println!(
+            "\nThe new weights are not reliably better on unseen matches. Nothing was written."
+        );
+        return 3;
+    }
+    let Some(out) = value("--out") else {
+        println!("\nThe new weights are better on unseen matches. Add --out FILE to save them.");
+        return 0;
+    };
+    let toml = toml::to_string(&report.weights).expect("weights always serialize");
+    if let Err(e) = std::fs::write(out, toml) {
+        eprintln!("cannot write {out}: {e}");
+        return 1;
+    }
+    println!("\nThe new weights are better on unseen matches. Saved to {out}.");
+    0
 }
 
 #[cfg(test)]

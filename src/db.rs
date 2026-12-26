@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
+use crate::calibrate::CalibrationMatch;
 use crate::elo::{self, MatchContext, MatchParticipantInput, PlayerRatingState};
 use crate::elo_v2::{
     self, Contribution, EloMode, LitePlayerStats, MatchMeta, PlayerFeatureRow,
@@ -620,6 +621,83 @@ struct PendingHistoryRow {
 
 /// Deterministically wipe derived ratings/tables and replay all stored `matches.raw_json`
 /// in strict chronological order `(started_at ASC, external_id ASC)` using the `hvn-elo-v2` engine.
+/// Every stored match in rating order, with the inputs of the v2 formula. Only reads.
+pub async fn load_calibration_matches(
+    pool: &SqlitePool,
+) -> Result<Vec<CalibrationMatch>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let id_to_ext: HashMap<i64, String> =
+        sqlx::query_as::<_, (i64, String)>("SELECT id, external_id FROM players")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    let ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM matches ORDER BY started_at ASC, external_id ASC")
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(200) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT id, external_id, raw_json, telemetry_status, COALESCE(lobby_offset, 0.0) AS lobby_offset
+             FROM matches WHERE id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(*id);
+        }
+        sep.push_unseparated(")");
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        let verified: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.get::<&str, _>("telemetry_status") == "verified")
+            .map(|r| r.get("external_id"))
+            .collect();
+        let mut features = load_batch_match_features(&mut tx, &verified, &id_to_ext).await?;
+        let by_id: HashMap<i64, _> = rows.iter().map(|r| (r.get::<i64, _>("id"), r)).collect();
+        for id in chunk {
+            let Some(row) = by_id.get(id) else { continue };
+            let Ok(parsed) = openfront::parse_game_detail(row.get("raw_json"), None) else {
+                continue;
+            };
+            out.push(CalibrationMatch {
+                day: utc_day_str(&parsed.started_at),
+                meta: MatchMeta {
+                    difficulty: parsed.difficulty.clone(),
+                    duration_secs: parsed.duration_secs,
+                    num_turns: parsed.num_turns,
+                    is_modded_rules: parsed.is_modded_rules,
+                    humans_won: parsed.humans_won,
+                },
+                lobby_offset: row.get("lobby_offset"),
+                features: features
+                    .remove(row.get::<&str, _>("external_id"))
+                    .unwrap_or_default(),
+                lite: build_lite_players(&parsed),
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub async fn player_handles(
+    pool: &SqlitePool,
+    external_ids: impl Iterator<Item = &str>,
+) -> Result<HashMap<String, String>, sqlx::Error> {
+    let mut out = HashMap::new();
+    for id in external_ids {
+        let handle: Option<String> =
+            sqlx::query_scalar("SELECT handle FROM players WHERE external_id = ?1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+        if let Some(handle) = handle {
+            out.insert(id.to_string(), handle);
+        }
+    }
+    Ok(out)
+}
+
 pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let cfg = elo_v2::active_config();
@@ -7976,5 +8054,75 @@ mod tests {
         let st = get_replay_engine_status(&pool).await.unwrap();
         assert_eq!(st.leased_count, 3);
         assert!(!st.active_workers.is_empty());
+    }
+
+    /// `HVN_DB_COPY=<sqlite url of a disposable copy> cargo test real_database -- --ignored`
+    #[tokio::test]
+    #[ignore = "changes the database it is given; needs a copy of a real one"]
+    async fn real_database_replays_repeatably_and_forgets_deleted_players() {
+        let pool = init_pool(&std::env::var("HVN_DB_COPY").unwrap())
+            .await
+            .unwrap();
+        let ratings = || async {
+            sqlx::query_as::<_, (i64, String, f64, i64)>(
+                "SELECT id, external_id, rating, wins + losses FROM players ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let started = std::time::Instant::now();
+        let first = replay_all_matches(&pool).await.unwrap();
+        eprintln!("replay took {:?}: {first:?}", started.elapsed());
+        let before = ratings().await;
+        let not_promoted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM matches m WHERE telemetry_status = 'verified' AND elo_mode <> 'full'
+             AND EXISTS (SELECT 1 FROM player_features f WHERE f.game_id = m.external_id AND f.telemetry_ver >= 3)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(not_promoted, 0);
+        replay_all_matches(&pool).await.unwrap();
+        assert_eq!(before, ratings().await);
+
+        // The players with the most facts and the most matches.
+        let mut ids: Vec<String> = sqlx::query_scalar(
+            "SELECT public_id FROM facts.player_facts GROUP BY public_id ORDER BY COUNT(*) DESC, public_id LIMIT 2",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        ids.extend(
+            sqlx::query_scalar::<_, String>(
+                "SELECT external_id FROM players ORDER BY wins + losses DESC, id LIMIT 2",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+        );
+        purge_deleted_players(&pool, &ids).await.unwrap();
+        replay_all_matches(&pool).await.unwrap();
+        for id in &ids {
+            for sql in [
+                "SELECT COUNT(*) FROM players WHERE external_id = ?1",
+                "SELECT COUNT(*) FROM facts.player_facts WHERE public_id = ?1",
+                "SELECT COUNT(*) FROM matches WHERE instr(raw_json, ?1) > 0",
+            ] {
+                let left: i64 = sqlx::query_scalar(sql)
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(left, 0, "{sql}");
+            }
+        }
+        let orphans: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM player_features WHERE player_id NOT IN (SELECT id FROM players)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        eprintln!("features without a rated player: {orphans}");
     }
 }

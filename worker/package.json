@@ -1,6 +1,6 @@
 {
   "name": "hvn-elo-worker",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-or-later",
@@ -19,6 +19,6 @@
     "diagnose": "node diagnose-desync.mjs",
     "update-engine": "node engine-updater.mjs",
     "compact": "node storage-compactor.mjs",
-    "test": "node --test telemetry-collector.test.mjs"
+    "test": "node --test"
   }
 }

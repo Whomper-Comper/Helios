@@ -19,3 +19,13 @@ gzip -f "$DEST"
 
 find "$BACKUP_DIR" -type f -name 'hvn-elo-*.db.gz' -mtime +"$RETENTION_DAYS" -delete
 echo "Backup completed: ${DEST}.gz"
+
+# Replay facts are large and only grow, and can be simulated again: keep one copy, a week old at
+# most. Its rows are compressed already.
+FACTS_PATH="/var/lib/hvn-elo/hvn-elo-facts.db"
+FACTS_DEST="$BACKUP_DIR/hvn-elo-facts.db"
+if [[ -f "$FACTS_PATH" && -z "$(find "$FACTS_DEST" -mtime -7 2>/dev/null)" ]]; then
+  sqlite3 "$FACTS_PATH" ".timeout 5000" ".backup '${FACTS_DEST}.new'"
+  mv -f "${FACTS_DEST}.new" "$FACTS_DEST"
+  echo "Replay facts backed up: $FACTS_DEST"
+fi

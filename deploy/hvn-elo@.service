@@ -11,6 +11,7 @@ WorkingDirectory=/opt/hvn-elo
 Environment=HOST=127.0.0.1
 Environment=PUBLIC_DIR=/opt/hvn-elo/releases/%i/public
 Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
+Environment=REPLAY_WORKER_BUNDLE_PATH=/var/lib/hvn-elo/worker-bundle.tar.gz
 Environment=INGEST_ENABLED=true
 Environment=INGEST_MAX_REQ_PER_10S=150
 Environment=INGEST_CONCURRENCY=8

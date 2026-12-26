@@ -1,0 +1,18 @@
+[Unit]
+Description=HvN Elo — Rebuild ratings with newly verified matches
+# The nightly backup must exist before ratings are rebuilt.
+After=hvn-elo-backup.service
+
+[Service]
+Type=oneshot
+User=hvn-elo
+Group=hvn-elo
+WorkingDirectory=/opt/hvn-elo
+Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
+Environment=RUST_LOG=hvn_elo=info
+EnvironmentFile=-/etc/hvn-elo/env
+EnvironmentFile=-/opt/hvn-elo/.env
+ExecStart=/opt/hvn-elo/bin/hvn-elo-rerate.sh
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true

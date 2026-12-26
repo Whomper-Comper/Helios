@@ -17,6 +17,9 @@ Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
 Environment=ENGINE_POOL_DIR=/var/lib/hvn-elo/engine-pool
 Nice=15
 MemoryMax=4G
+Environment=REPLAY_WORKER_BUNDLE_PATH=/var/lib/hvn-elo/worker-bundle.tar.gz
 ExecStart=/opt/node24/bin/node /opt/hvn-elo/worker/engine-updater.mjs
+# Builds missing engine versions and the archive that remote workers download.
+ExecStart=/opt/node24/bin/node /opt/hvn-elo/worker/build-worker-bundle.mjs
 NoNewPrivileges=true
 PrivateTmp=true

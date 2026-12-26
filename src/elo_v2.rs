@@ -30,7 +30,7 @@ static ACTIVE_CONFIG: OnceLock<WeightsConfig> = OnceLock::new();
 /// Tunable `hvn-elo-v2` weights & parameters loaded from `config/weights.private.toml`
 /// (if present) and/or environment variables.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WeightsConfig {
     pub elo_version: String,
 
@@ -232,14 +232,6 @@ impl Default for WeightsConfig {
     }
 }
 
-fn env_f64(key: &str, default: f64) -> f64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(default)
-}
-
 fn env_i64(key: &str, default: i64) -> i64 {
     std::env::var(key)
         .ok()
@@ -279,7 +271,37 @@ impl WeightsConfig {
         toml::from_str(toml_str)
     }
 
-    /// Overlay environment variable overrides onto a base config.
+    /// Reject values that would break or silently distort every rating.
+    pub fn validate(&self) -> Result<(), String> {
+        let value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let fields = value.as_object().ok_or("weights are not a table")?;
+        for (name, v) in fields {
+            if name == "elo_version" || v.is_boolean() {
+                continue;
+            }
+            // Infinity and NaN have no JSON form and arrive here as null.
+            if !v.as_f64().is_some_and(|n| n >= 0.0) {
+                return Err(format!("{name} must be a number of at least 0"));
+            }
+        }
+        let positive = [
+            ("k_normal", self.k_normal),
+            ("max_stat_ratio", self.max_stat_ratio),
+            ("sigma_floor", self.sigma_floor),
+            ("small_lobby_scale_denom", self.small_lobby_scale_denom),
+            (
+                "weight_role + weight_macro",
+                self.weight_role + self.weight_macro,
+            ),
+        ];
+        match positive.iter().find(|(_, v)| *v <= 0.0) {
+            Some((name, _)) => Err(format!("{name} must be greater than 0")),
+            None => Ok(()),
+        }
+    }
+
+    /// Operational switches from the environment. The rating formula itself comes only from the
+    /// weights file: the `ELO_K_*`-style variables belong to the legacy v1 engine in the tuner.
     pub fn with_env_overrides(base: Self) -> Self {
         Self {
             elo_version: env_string("ELO_VERSION", &base.elo_version),
@@ -288,14 +310,6 @@ impl WeightsConfig {
             skip_modded_rules: env_bool("ELO_SKIP_MODDED_RULES", base.skip_modded_rules),
             min_clan_players: env_i64("MIN_CLAN_PLAYERS", base.min_clan_players).max(1),
             clan_active_days: env_i64("CLAN_ACTIVE_DAYS", base.clan_active_days).max(0),
-            initial_rating: env_f64("ELO_INITIAL_RATING", base.initial_rating),
-            initial_rd: env_f64("ELO_INITIAL_RD", base.initial_rd).max(1.0),
-            min_rating: env_f64("ELO_MIN_RATING", base.min_rating),
-            placement_games: env_i64("ELO_PLACEMENT_GAMES", base.placement_games).max(0),
-            k_placement: env_f64("ELO_K_PLACEMENT", base.k_placement).max(0.0),
-            k_normal: env_f64("ELO_K_NORMAL", base.k_normal).max(0.0),
-            alpha_full: env_f64("ELO_ALPHA_FULL", base.alpha_full).clamp(0.0, 2.0),
-            alpha_lite: env_f64("ELO_ALPHA_LITE", base.alpha_lite).clamp(0.0, 2.0),
             ..base
         }
     }
@@ -323,14 +337,27 @@ impl WeightsConfig {
     }
 }
 
+/// Legacy variables that used to change v2 ratings and no longer do.
+pub const IGNORED_ENV: [&str; 8] = [
+    "ELO_INITIAL_RATING",
+    "ELO_INITIAL_RD",
+    "ELO_MIN_RATING",
+    "ELO_PLACEMENT_GAMES",
+    "ELO_K_PLACEMENT",
+    "ELO_K_NORMAL",
+    "ELO_ALPHA_FULL",
+    "ELO_ALPHA_LITE",
+];
+
 /// Initialize the global `WeightsConfig` once from an already-read TOML string (if any) + env.
-pub fn init_active_config(toml_override: Option<&str>) -> &'static WeightsConfig {
-    ACTIVE_CONFIG.get_or_init(|| {
-        let base = toml_override
-            .and_then(|s| WeightsConfig::from_toml_str(s).ok())
-            .unwrap_or_default();
-        WeightsConfig::with_env_overrides(base)
-    })
+/// A file that cannot be used is an error: falling back to defaults would change every rating.
+pub fn init_active_config(toml_override: Option<&str>) -> Result<&'static WeightsConfig, String> {
+    let base = match toml_override {
+        Some(s) => WeightsConfig::from_toml_str(s).map_err(|e| e.to_string())?,
+        None => WeightsConfig::default(),
+    };
+    base.validate()?;
+    Ok(ACTIVE_CONFIG.get_or_init(|| WeightsConfig::with_env_overrides(base)))
 }
 
 /// Global process-wide Elo configuration.
@@ -2058,5 +2085,26 @@ mod tests {
         assert_eq!(format_streak(3), "W3");
         assert_eq!(format_streak(-2), "L2");
         assert_eq!(format_streak(0), "—");
+    }
+
+    #[test]
+    fn a_weights_file_must_be_right_or_refused() {
+        let example = include_str!("../config/weights.example.toml");
+        let parsed = WeightsConfig::from_toml_str(example).unwrap();
+        assert_eq!(parsed, WeightsConfig::default());
+        parsed.validate().unwrap();
+        for bad in [
+            "slay_tnak_weight = 0.2",
+            "k_normal = 0.0",
+            "alpha_full = -0.4",
+            "alpha_full = nan",
+            "weight_role = inf",
+            "k_normal = \"fast\"",
+        ] {
+            let checked = WeightsConfig::from_toml_str(bad)
+                .map_err(|e| e.to_string())
+                .and_then(|w| w.validate());
+            assert!(checked.is_err(), "accepted: {bad}");
+        }
     }
 }

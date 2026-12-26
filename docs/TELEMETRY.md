@@ -1,0 +1,107 @@
+# Replay telemetry v3
+
+A worker replays a match with the original game engine and records **facts**: what happened, when, and to whom. It never calculates a rating value. The server turns facts into **features** (`src/replay_facts.rs`, `derive`), and `src/elo_v2.rs` turns features into ratings.
+
+| Change | What it needs |
+| :--- | :--- |
+| A weight | `hvn-elo --replay` |
+| A formula in `derive` | `hvn-elo --rederive-features`, then `--replay` |
+| A fact that was never recorded | A new telemetry version and a new simulation of every match |
+
+Facts live in `hvn-elo-facts.db` beside the main database, compressed, one row per match and one per player. Deleting an account deletes its rows there too.
+
+## What makes a match count as verified
+
+1. The engine's state hashes match the hashes recorded in the replay.
+2. The recorder's own cross-check against the engine's end-of-game stats finds no difference (`crossCheck` in `worker/replay-facts.ts`).
+3. The server's `validate` accepts the facts. For every player, troops and gold in minus out must equal the final balance. Otherwise the match is stored as `failed` with a `quarantined:` reason, never as verified.
+
+A hook that throws fails the match. It never becomes a silent zero.
+
+## Features
+
+Unless noted, only events before **garbage time** count: from the point where humans hold 70% of the land, or fewer than two nations are left (if there ever were two), and at the latest at 85% of the match. "Nation" never includes tribes (bots). A human's **front** means touching a living nation.
+
+| Feature | Meaning | Source in the engine |
+| :--- | :--- | :--- |
+| `is_afk` | No order after spawn immunity, or left in the first 600 ticks for good | Intents, disconnects |
+| `killed_at` | Tick of elimination, empty for survivors. Whole match | Last tile conquered, after the player spawned |
+| `survival_secs` | `killed_at` scaled to the match length | Same |
+| `early_death_legit` | Died while connected, was not AFK, and had fought a nation or tribe or been nuked | Deaths, losses |
+| `troops_gen` | Troops grown | Balance change in the engine's growth step |
+| `troops_recv` | Troops received, without troops passed on within 200 ticks | Donation events |
+| `troops_sent_net` | Troops given minus received, at least 0 | Donation events |
+| `troops_sent_qual` | The same, weighted: less to an almost full player, more to one at the front or in danger | Donation events with the receiver's state |
+| `gold_gen` | Workers, own trade, own and other players' trains. No donations, no captured gold | The engine's gold sources |
+| `gold_recv`, `gold_sent_net`, `gold_sent_qual` | As for troops; weighted by how poor the receiver was | Donation events |
+| `allied_rail_gold` | Half of what teammates earned at this player's stations | Train payouts |
+| `allied_trade_gold` | What teammates earned from trade with this player's ports | Trade ship arrivals |
+| `nation_kills_milli` | Nations eliminated ×1000: 60% to the conqueror, 40% by troops killed | Deaths, troops killed |
+| `nation_spawnkills_milli` | The same within 300 ticks after immunity; shared only between players with over 25% of the damage each | Same |
+| `bot_kills` | Tribes eliminated | Deaths |
+| `nation_troops_killed` | Nation troops killed attacking, defending and when attacks meet | Losses applied by the attack logic |
+| `tank_score` | Nation troops killed while defending × kill/loss ratio (at most 2.5) | Same |
+| `enemy_assets` | Levels of nation structures destroyed or captured | Unit removals and captures |
+| `warship_effectiveness` | Warships and transports sunk by shells, trade ships captured, scaled by own losses | Same |
+| `naval_denial` | Other nation ships destroyed or captured | Same |
+| `net_enemy_nuke_dmg` | Nation troops nuked per 100,000, minus nuked teammates' troops (whole match) and structures | Bomb impacts |
+| `sams_teammate` | Nation bombs aimed at a teammate and shot down; a MIRV warhead counts 0.1 | Interceptions |
+| `units_built` | Units built and upgraded | Construction |
+| `warships_built` | Warships built. Whole match | Construction |
+| `structures_fed_milli` | Structure levels lost to nations by capture ×1000, weighted by type. Whole match | Captures |
+| `peak_tiles` | Most land held | Every tick |
+| `active_ticks` | Connected time after the opening | 10-tick samples |
+| `unbordered_cap_ticks` | Time at an almost full army with nothing to do for over 150 ticks | 10-tick samples |
+| `unbordered_regen_waste` | Troop growth lost in that situation | Growth against the best possible growth |
+| `betrayals` | Alliances broken. Whole match | Alliance events |
+
+Each destroyed or captured unit earns credit in exactly one of `enemy_assets`, `warship_effectiveness` and `naval_denial`.
+
+## Where this differs from OpenFront's own stats on purpose
+
+- **Tribe kills:** OpenFront counts every time a player takes a tribe's last tile on a landmass, even if it survives on an island. We count eliminations.
+- **Conquered humans:** OpenFront leaves out players who never attacked. We record every elimination.
+- **Final tiles:** OpenFront writes them in the middle of a tick, so the last value can differ slightly.
+
+## Facts
+
+Actors are numbered per match: `actors[i]` is `H` (human) or `N` (nation). `-1` is a tribe or unowned land, `-2` means none.
+
+- **`flows`**: sums per 100 ticks. Suffix `N` nation, `B` tribe, `H` human, `T` unowned land. The full list with groups is `FLOWS` in `worker/replay-facts.ts`.
+- **`state`**: tiles, most tiles, troops, troop limit and gold at the end of every 100 ticks.
+- **`fill`, `eff`, `flags`**: one byte every 10 ticks: army fill (200 = full), growth efficiency in percent, and bits 1 front, 2 boats against nations, 4 offline.
+- **`global`**: land, troops and living players per side, and the median human gold.
+- **`ev`**: events `[tick, kind, ...]`:
+
+| Kind | Fields | Meaning |
+| :--- | :--- | :--- |
+| `t` | receiver, amount, receiver's troops before, their limit, their flags | Troops given |
+| `g` | receiver, amount, receiver's gold before, median human gold | Gold given |
+| `b` | unit, cost | Built |
+| `u` | unit, cost | Upgraded |
+| `o` | troops, target | Transport sent |
+| `l` | unit, level, cause, destroyer, troops aboard | Own unit lost |
+| `k` | unit, level, cause, owner, troops aboard | Unit of another player destroyed |
+| `c` | unit, level, previous owner | Captured |
+| `p` | unit, level, new owner | Lost by capture |
+| `N` | bomb, target | Bomb launched |
+| `L` | bomb, target | Bomb landed |
+| `I` | bomb, owner, player it was aimed at | Bomb shot down |
+| `B` | partner | Alliance broken |
+| `Q` | player | Player conquered |
+| `D` | 1 offline, 0 back | Connection |
+
+Units: `tr` transport, `ws` warship, `ts` trade ship, `po` port, `si` silo, `dp` defense post, `sa` SAM, `ci` city, `fa` factory, `ab` atom bomb, `hb` hydrogen bomb, `mi` MIRV, `mw` warhead.
+Causes: `c` shells, `n` other attacker, `q` defense post lost with its land, `f` friendly bomb, `x` other.
+
+## Checks
+
+| Check | Command |
+| :--- | :--- |
+| Formulas and balance rules | `cargo test` |
+| Recorder, worker and bundle | `node --test "worker/*.test.mjs"` |
+| Stored facts against the current formulas | `HVN_FACTS_DIR=<folder> cargo test real_facts -- --ignored` |
+| Real matches: hashes, cross-check, OpenFront's stats | `node worker/audit-facts.mjs --out <folder>` |
+| Fast loop against the engine's normal loop | `node worker/audit-facts.mjs --parity` |
+
+@@AUDIT@@
