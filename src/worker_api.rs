@@ -21,13 +21,14 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tower_http::decompression::RequestDecompressionLayer;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::api::{AppState, REPLAY_STATUS_CACHE_KEY};
 use crate::db::{
     self, WorkerClaimRequest, WorkerCommitStatusRequest, WorkerHeartbeatRequest,
     WorkerReleaseRequest, WorkerRequeueRequest, WorkerSubmitRequest,
 };
+use crate::elo_v2;
 use crate::replay_facts::TELEMETRY_VERSION;
 
 /// Limit after decompression: a large match is about 0.5 MiB of JSON facts.
@@ -370,7 +371,18 @@ async fn worker_submit(State(state): State<AppState>, request: Request) -> Respo
     }
     match db::submit_replay_results(&state.pool, req).await {
         Ok(resp) => {
-            state.cache.invalidate_key(REPLAY_STATUS_CACHE_KEY).await;
+            // The results are stored: trouble with the ratings must not make the worker resend them.
+            match db::rate_verified_matches(&state.pool, elo_v2::active_config()).await {
+                Ok(0) => state.cache.invalidate_key(REPLAY_STATUS_CACHE_KEY).await,
+                Ok(rated) => {
+                    info!(rated, "rated newly verified matches");
+                    state.cache.invalidate_all().await;
+                }
+                Err(err) => {
+                    warn!(error = %err, "rating verified matches failed");
+                    state.cache.invalidate_key(REPLAY_STATUS_CACHE_KEY).await;
+                }
+            }
             (StatusCode::OK, Json(resp)).into_response()
         }
         Err(err) => {

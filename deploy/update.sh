@@ -47,7 +47,6 @@ fi
 if [[ -f deploy/hvn-elo-backup.sh ]]; then
   mkdir -p "$APP_DIR/bin"
   install -m 0755 deploy/hvn-elo-backup.sh "$APP_DIR/bin/hvn-elo-backup.sh"
-  install -m 0755 deploy/hvn-elo-rerate.sh "$APP_DIR/bin/hvn-elo-rerate.sh"
 fi
 
 if [[ -f .env ]]; then

@@ -4450,6 +4450,58 @@ pub async fn submit_replay_results(
     })
 }
 
+/// Rate every verified match that is still `Pending`, oldest first. Only the players of these
+/// matches change. A match that cannot be rated now stays `Pending` until the nightly recount.
+pub async fn rate_verified_matches(
+    pool: &SqlitePool,
+    cfg: &WeightsConfig,
+) -> Result<usize, sqlx::Error> {
+    let waiting: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM matches
+         WHERE telemetry_status = 'verified' AND rating_swing = ?1
+         ORDER BY started_at ASC, external_id ASC LIMIT 200",
+    )
+    .bind(elo_v2::PENDING_SWING)
+    .fetch_all(pool)
+    .await?;
+    let mut rated = 0;
+    for match_id in waiting {
+        match rate_verified_match(pool, match_id, cfg).await {
+            Ok(true) => rated += 1,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(match_id, %error, "could not rate a verified match yet"),
+        }
+    }
+    Ok(rated)
+}
+
+async fn rate_verified_match(
+    pool: &SqlitePool,
+    match_id: i64,
+    cfg: &WeightsConfig,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = begin_write(pool).await?;
+    // Checked again under the write lock, so a match never counts twice.
+    let row: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT openfront_numeric_id, raw_json FROM matches
+         WHERE id = ?1 AND telemetry_status = 'verified' AND rating_swing = ?2",
+    )
+    .bind(match_id)
+    .bind(elo_v2::PENDING_SWING)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((numeric_id, raw_json)) = row else {
+        return Ok(false);
+    };
+    let Ok(mut parsed) = openfront::parse_game_detail(&raw_json, None) else {
+        return Ok(false);
+    };
+    parsed.openfront_numeric_id = numeric_id;
+    apply_match_in_tx(&mut tx, &parsed, Some(match_id), cfg).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn release_replay_leases(
     pool: &SqlitePool,
     req: &WorkerReleaseRequest,
@@ -7902,6 +7954,104 @@ mod tests {
                 1
             );
         }
+    }
+
+    /// Everything a rebuild writes, without its timestamps.
+    async fn rating_tables(pool: &SqlitePool) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT json_array(id, external_id, handle, clan_tag, rating, rd, last_delta, wins, losses, streak, games_played, updated_at) FROM players ORDER BY id",
+            "SELECT json_array(external_id, rating_swing, elo_mode, lobby_offset) FROM matches ORDER BY external_id",
+            "SELECT json_array(match_id, player_id, won, rating_before, rating_after, delta) FROM match_participants ORDER BY 1",
+            "SELECT json_array(match_id, player_id, rating, delta, recorded_at) FROM rating_history ORDER BY 1",
+            "SELECT json_array(tag, avg_rating, last_delta, active_players, wins, losses) FROM nations ORDER BY tag",
+            "SELECT json_array(name, rating, last_delta, wins, losses, games_played) FROM ai_nations ORDER BY name",
+        ] {
+            let rows: Vec<String> = sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+            assert!(!rows.is_empty(), "{sql}");
+            out.extend(rows);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_verified_match_changes_only_its_players_and_equals_a_full_recount() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = WeightsConfig::default();
+        let games = [
+            ("g1", ["pubA", "pubB"], "Humans", 1_793_500_000_000_i64),
+            ("g2", ["pubB", "pubC"], "Nations", 1_793_600_000_000),
+            ("g3", ["pubA", "pubC"], "Humans", 1_793_700_000_000),
+        ];
+        for (game, ids, winner, start) in games {
+            let players = ids.map(|id| {
+                let clan = if id == "pubC" { "TWO" } else { "ONE" };
+                format!(
+                    r#"{{ "clientID": "c{id}", "username": "{id}", "clanTag": "{clan}", "team": "Humans", "publicID": "{id}", "stats": {{ "attacks": ["600000","100000","0"], "conquests": ["0","2","3"], "tiles": ["50000"], "finalTiles": "40000", "gold": ["250000","50000","120000","0","0","0"] }} }}"#
+                )
+            });
+            let raw = format!(
+                r#"{{ "gitCommit": "commitA", "info": {{ "gameID": "{game}", "num_turns": 3000,
+                    "config": {{ "gameMap": "World", "difficulty": "Hard", "maxPlayers": 10 }},
+                    "tribes": [{{ "name": "ROYS" }}], "players": [{}],
+                    "start": {start}, "end": {}, "duration": 300, "winner": ["team", "{winner}"] }} }}"#,
+                players.join(","),
+                start + 300_000
+            );
+            let parsed = openfront::parse_game_detail(&raw, None).unwrap();
+            let mut tx = begin_write(&pool).await.unwrap();
+            apply_match_in_tx(&mut tx, &parsed, None, &cfg)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(rate_verified_matches(&pool, &cfg).await.unwrap(), 0);
+
+        let player = |id: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (f64, i64, String)>(
+                    "SELECT rating, games_played, updated_at FROM players WHERE external_id = ?1",
+                )
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let mut before_g2 = None;
+        for (game, ids, _, _) in games {
+            let req = WorkerSubmitRequest {
+                worker_id: "w1".to_string(),
+                telemetry_version: TELEMETRY_VERSION,
+                matches_per_min: None,
+                results: vec![SubmittedMatchResult {
+                    game_id: game.to_string(),
+                    status: "verified".to_string(),
+                    error: None,
+                    facts: Some(Box::new(replay_facts::test_facts(game, &ids))),
+                }],
+            };
+            submit_replay_results(&pool, req).await.unwrap();
+            assert_eq!(rate_verified_matches(&pool, &cfg).await.unwrap(), 1);
+            assert_eq!(rate_verified_matches(&pool, &cfg).await.unwrap(), 0);
+            match game {
+                "g1" => {
+                    assert_eq!(player("pubC").await, None);
+                    before_g2 = player("pubA").await;
+                    assert_eq!(before_g2.as_ref().unwrap().1, 1);
+                }
+                "g2" => {
+                    assert_eq!(player("pubA").await, before_g2, "pubA did not play g2");
+                    assert_eq!(player("pubB").await.unwrap().1, 2);
+                }
+                _ => assert_eq!(player("pubA").await.unwrap().1, 2),
+            }
+        }
+
+        let live = rating_tables(&pool).await;
+        replay_all_matches_v2(&pool, &cfg).await.unwrap();
+        assert_eq!(live, rating_tables(&pool).await);
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 [Unit]
-Description=HvN Elo — Rebuild ratings with newly verified matches
+Description=HvN Elo — Nightly full recount of all ratings
 # The nightly backup must exist before ratings are rebuilt.
 After=hvn-elo-backup.service
 
@@ -12,7 +12,8 @@ Environment=DATABASE_URL=sqlite:///var/lib/hvn-elo/hvn-elo.db?mode=rwc
 Environment=RUST_LOG=hvn_elo=info
 EnvironmentFile=-/etc/hvn-elo/env
 EnvironmentFile=-/opt/hvn-elo/.env
-ExecStart=/opt/hvn-elo/bin/hvn-elo-rerate.sh
+# Matches are rated live once verified. This puts late ones in order and solves the role ladders.
+ExecStart=/opt/hvn-elo/bin/hvn-elo --replay
 Nice=10
 NoNewPrivileges=true
 PrivateTmp=true
