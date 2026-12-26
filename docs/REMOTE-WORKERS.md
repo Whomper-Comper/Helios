@@ -64,6 +64,6 @@ A blocked host, a bad key or a rate limit never marks a match as failed.
 
 ## The bundle
 
-`GET /api/worker/bundle` (worker token required) returns the worker, the engine versions that stored matches need, and the licence. It contains no secrets and no match data. The server rebuilds it every 30 minutes if something changed. `cloud-worker.sh` checks its SHA-256 before unpacking. Maps are fetched from OpenFront's public repository when needed and checked against their Git hash.
+`GET /api/worker/bundle` (worker token required) returns the worker, the engine versions that stored matches need, and the licence. It contains no secrets and no match data. The server rebuilds it every 30 minutes if something changed. If an engine version could not be built, the build log names it and remote workers skip its matches. `cloud-worker.sh` checks its SHA-256 before unpacking. Maps are fetched from OpenFront's public repository when needed and checked against their Git hash.
 
 The engine is © OpenFront and Contributors, AGPL-3.0. This project is unofficial and not affiliated with OpenFront.

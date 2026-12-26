@@ -67,7 +67,7 @@ Settings are read from the process environment, optionally loaded from a `.env` 
 | `PUBLIC_DIR` | `public` | Static frontend |
 | `INGEST_ENABLED` | `true` | Run the OpenFront poller |
 | `OPENFRONT_API_BASE`, `OPENFRONT_API_KEY`, `OPENFRONT_USER_AGENT` | see `src/ingest.rs` | API base, **required** Bearer key (`ofdata_*`, expires ≤90d), and registered bot `User-Agent` |
-| `INGEST_MAX_REQ_PER_10S`, `INGEST_CONCURRENCY`, `INGEST_LIVE_POLL_SECS`, `INGEST_DELETED_POLL_SECS` | `150`, `8`, `60`, `21600` | Poller tuning (capped at `150 req/10s`) & deleted-player sync interval |
+| `INGEST_MAX_REQ_PER_10S`, `INGEST_CONCURRENCY`, `INGEST_LIVE_POLL_SECS`, `INGEST_DELETED_POLL_SECS` | `150`, `8`, `60`, `21600` | Poller tuning (capped at `150 req/10s`) & deleted-player sync interval (a failed sync is retried after 10 minutes) |
 | `MIN_CLAN_PLAYERS` | `11` | Active players a clan needs to be ranked (non-positive/invalid → 11) |
 | `CLAN_ACTIVE_DAYS` | `30` | Days since a member's last rated match for them to count as active (`0` = no window) |
 | `HVN_WEIGHTS_PATH` | `config/weights.private.toml` | Optional TOML file overriding `hvn-elo-v2` weights (gitignored; see `config/weights.example.toml`). An invalid file, or a missing file named here, stops startup |
