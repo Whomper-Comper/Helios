@@ -1,9 +1,7 @@
 #!/usr/bin/env node
-// Distributed & Multithreaded Streaming Replay Dispatcher (v2.2).
-// Supports BOTH:
-// - Coordinator HTTP API mode (--server / REPLAY_SERVER_URL + REPLAY_WORKER_TOKEN) for
-//   multi-server scaling across the VM, local PC (via SSH tunnel or HTTPS), and extra helper servers.
-// - Local SQLite fallback mode (--local-db) when REPLAY_SERVER_URL / REPLAY_WORKER_TOKEN is unset.
+// Distributed & Multithreaded Streaming Replay Dispatcher (telemetry v3).
+// Claims matches from the coordinator (REPLAY_SERVER_URL + REPLAY_WORKER_TOKEN), simulates them and
+// submits raw facts. The server derives every rating feature, so there is no direct database mode.
 //
 // Performance & reliability features:
 // - Continuous watermark streaming pipeline (eliminates batch-barrier straggler stalls & cold transitions)
@@ -12,6 +10,7 @@
 // - V8 resourceLimits per worker isolate (slashes committed virtual memory by >65%)
 // - Progress-aware liveness + hard watchdog timeout for 15,000-tick marathon matches
 // - Background next-commit bundle pre-warming & local spillover journal (pending-submit.ndjson)
+// - Network, key and rate-limit trouble returns matches to the queue and never marks them failed
 // - Dynamic OpenFront rate-budget scaling, cluster 429 cooldown sharing & live TTY scaling
 // AGPL-3.0; integrates @openfront/engine (© OpenFront and Contributors).
 
@@ -23,12 +22,14 @@ import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 
-import { requireOpenFrontAuth, SlidingRateLimiter, fetchAuthenticated } from './auth.mjs';
+import { bearerHeader, requireOpenFrontAuth, SlidingRateLimiter, fetchAuthenticated } from './auth.mjs';
 import { ensureCommitWorktree, getReadyCommitsOnDisk } from './engine-updater.mjs';
+import { FACTS_VERSION } from './replay-facts.ts';
 
 const zstdCompressAsync = promisify(zlib.zstdCompress);
+const gzipAsync = promisify(zlib.gzip);
+const SUBMIT_BATCH = 20;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 
@@ -50,10 +51,30 @@ function loadDotEnvIfPresent(filePath) {
 
 loadDotEnvIfPresent(path.join(REPO_ROOT, '.env'));
 
-export function computeMemoryAwareConcurrency(explicitVal, { quiet = false, spread = false } = {}) {
+/** Memory this process may use: the container limit when there is one, else the machine's RAM. */
+export function memoryLimitMb(readFile = f => fs.readFileSync(f, 'utf8')) {
+  let limit = os.totalmem() / 1048576;
+  for (const f of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+    try {
+      const v = Number(readFile(f).trim());
+      if (Number.isFinite(v) && v > 0) limit = Math.min(limit, v / 1048576);
+    } catch {
+      // not a cgroup host
+    }
+  }
+  return limit;
+}
+
+/** One thread per CPU for a machine that does nothing else, if the memory allows it. */
+export function dedicatedConcurrency(cpus, limitMb) {
+  return Math.max(1, Math.min(64, cpus, Math.floor((limitMb * 0.85 - 500) / 700)));
+}
+
+export function computeMemoryAwareConcurrency(explicitVal, { quiet = false, spread = false, dedicated = false } = {}) {
   const parsed = Number(explicitVal);
   if (Number.isFinite(parsed) && parsed >= 1) return Math.min(64, Math.floor(parsed));
   const cpus = Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length);
+  if (dedicated) return dedicatedConcurrency(cpus, memoryLimitMb());
   const totalMb = os.totalmem() / 1048576;
   const freeMb = os.freemem() / 1048576;
   const targetRamMb = Math.min(totalMb * 0.52, Math.max(freeMb * 0.72, totalMb * 0.34));
@@ -71,7 +92,7 @@ export function computeMemoryAwareConcurrency(explicitVal, { quiet = false, spre
 }
 
 function parseCliArgs(argv) {
-  const totalMb = os.totalmem() / 1048576;
+  const totalMb = memoryLimitMb();
   const opts = {
     serverUrl: process.env.REPLAY_SERVER_URL || '',
     workerToken: process.env.REPLAY_WORKER_TOKEN || '',
@@ -81,7 +102,9 @@ function parseCliArgs(argv) {
     concurrency: process.env.WORKER_CONCURRENCY || '',
     maxReqPer10s: Number(process.env.WORKER_MAX_REQ_PER_10S || 70),
     ownApiKey: String(process.env.OPENFRONT_SHARED_KEY || 'true').toLowerCase() === 'false',
-    localDb: false,
+    prebuiltOnly: String(process.env.WORKER_PREBUILT_ONLY || 'false').toLowerCase() === 'true',
+    dedicated: String(process.env.WORKER_DEDICATED || 'false').toLowerCase() === 'true',
+    maxRuntimeSecs: Number(process.env.WORKER_MAX_RUNTIME_SECS || 0),
     runOnce: false,
     isLocalVm: String(process.env.WORKER_IS_LOCAL_VM || 'false').toLowerCase() === 'true',
     highPriority: String(process.env.WORKER_HIGH_PRIORITY || 'false').toLowerCase() === 'true',
@@ -111,7 +134,9 @@ function parseCliArgs(argv) {
     else if (a === '--concurrency' && argv[i + 1]) opts.concurrency = argv[++i];
     else if (a === '--max-req-10s' && argv[i + 1]) opts.maxReqPer10s = Number(argv[++i]);
     else if (a === '--own-api-key') opts.ownApiKey = true;
-    else if (a === '--local-db') opts.localDb = true;
+    else if (a === '--prebuilt-only') opts.prebuiltOnly = true;
+    else if (a === '--dedicated') opts.dedicated = true;
+    else if (a === '--max-runtime-secs' && argv[i + 1]) opts.maxRuntimeSecs = Number(argv[++i]);
     else if (a === '--once') opts.runOnce = true;
     else if (a === '--local-vm') opts.isLocalVm = true;
     else if (a === '--high-priority') opts.highPriority = true;
@@ -127,11 +152,6 @@ function parseCliArgs(argv) {
     else if (a === '--max-worktrees' && argv[i + 1]) opts.maxWorktrees = Number(argv[++i]);
   }
   return opts;
-}
-
-function resolveSqlitePath(dataDir) {
-  const raw = process.env.DATABASE_URL || path.join(dataDir, 'hvn-elo.db');
-  return raw.replace(/^sqlite:\/\//, '').replace(/^sqlite:/, '').split('?')[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -185,7 +205,7 @@ export class SpilloverJournal {
 // Coordinator HTTP Backend (/api/worker/*)
 // ---------------------------------------------------------------------------
 class CoordinatorBackend {
-  constructor({ serverUrl, token, cfAccessId, cfAccessSecret, workerId, label, platform, transport, mode, sharedApiKey, maxReqPer10s, isLocalVm }) {
+  constructor({ serverUrl, token, cfAccessId, cfAccessSecret, workerId, label, platform, transport, mode, sharedApiKey, maxReqPer10s, isLocalVm, prebuiltOnly }) {
     this.baseUrl = serverUrl.replace(/\/+$/, '');
     this.token = token;
     this.cfAccessId = cfAccessId;
@@ -198,19 +218,26 @@ class CoordinatorBackend {
     this.sharedApiKey = sharedApiKey;
     this.maxReqPer10s = maxReqPer10s;
     this.isLocalVm = isLocalVm;
+    this.prebuiltOnly = Boolean(prebuiltOnly);
   }
 
-  async postJson(endpoint, body, { retries = 4, timeoutMs = 20_000 } = {}) {
+  async postJson(endpoint, body, { retries = 4, timeoutMs = 20_000, compress = false } = {}) {
     const url = `${this.baseUrl}${endpoint}`;
     const headers = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      Authorization: `Bearer ${this.token}`,
-      'User-Agent': `HvN-Elo-Worker/2.2 (${this.platform})`
+      ...bearerHeader(this.token),
+      'User-Agent': `HvN-Elo-Worker/3.0 (${this.platform})`
     };
     if (this.cfAccessId && this.cfAccessSecret) {
       headers['CF-Access-Client-Id'] = this.cfAccessId;
       headers['CF-Access-Client-Secret'] = this.cfAccessSecret;
+    }
+
+    let payload = JSON.stringify(body);
+    if (compress) {
+      payload = await gzipAsync(payload);
+      headers['Content-Encoding'] = 'gzip';
     }
 
     let lastErr;
@@ -219,23 +246,23 @@ class CoordinatorBackend {
         const res = await fetch(url, {
           method: 'POST',
           headers,
-          body: JSON.stringify(body),
+          body: payload,
           signal: AbortSignal.timeout(timeoutMs)
         });
         if (res.ok) {
           return await res.json();
         }
         const text = await res.text().catch(() => '');
-        if (res.status === 401 || res.status === 403 || res.status === 503) {
-          throw new Error(`Coordinator ${endpoint} HTTP ${res.status}: ${text.slice(0, 200)}`);
-        }
-        lastErr = new Error(`Coordinator ${endpoint} HTTP ${res.status}: ${text.slice(0, 200)}`);
+        lastErr = Object.assign(
+          new Error(`Coordinator ${endpoint} HTTP ${res.status}: ${text.slice(0, 200)}`),
+          { status: res.status }
+        );
       } catch (err) {
         lastErr = err;
-        if (String(err.message).includes('HTTP 401') || String(err.message).includes('HTTP 503')) {
-          throw err;
-        }
       }
+      // Only a timeout, a rate limit or a server error can go away by asking again.
+      const st = lastErr.status;
+      if (st && st < 500 && st !== 408 && st !== 429) break;
       if (attempt < retries) {
         await new Promise(r => setTimeout(r, Math.min(15_000, 750 * (2 ** (attempt - 1)))));
       }
@@ -246,6 +273,8 @@ class CoordinatorBackend {
   async claim({ concurrency, preferredCommit, preferredMap, readyCommits, skipCommits, batchSize, matchesPerMin }) {
     return this.postJson('/api/worker/claim', {
       workerId: this.workerId,
+      telemetryVersion: FACTS_VERSION,
+      onlyReadyCommits: this.prebuiltOnly,
       label: this.label,
       platform: this.platform,
       transport: this.transport,
@@ -281,9 +310,10 @@ class CoordinatorBackend {
   async submit(results, matchesPerMin) {
     return this.postJson('/api/worker/submit', {
       workerId: this.workerId,
+      telemetryVersion: FACTS_VERSION,
       matchesPerMin,
       results
-    }, { retries: 5, timeoutMs: 30_000 });
+    }, { retries: 5, timeoutMs: 60_000, compress: true });
   }
 
   async release(gameIds, markOffline = false) {
@@ -310,191 +340,14 @@ class CoordinatorBackend {
     }
   }
 
-  close() {}
 }
 
-// ---------------------------------------------------------------------------
-// Local SQLite Fallback Backend (supports overlapping pipelined claims)
-// ---------------------------------------------------------------------------
-class LocalSqliteBackend {
-  constructor(dbPath, maxReqPer10s) {
-    this.dbPath = dbPath;
-    this.maxReqPer10s = maxReqPer10s;
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
-  }
-
-  async claim({ preferredCommit, preferredMap, skipCommits, excludeGameIds, batchSize }) {
-    const skipSet = new Set(skipCommits || []);
-    const excludeSet = new Set(excludeGameIds || []);
-    const commits = this.db.prepare(
-      `SELECT git_commit, COUNT(*) AS cnt, MAX(started_at) AS latest
-       FROM matches
-       WHERE telemetry_status = 'pending' AND git_commit IS NOT NULL AND git_commit != ''
-       GROUP BY git_commit
-       ORDER BY latest DESC, cnt DESC`
-    ).all().filter(r => !skipSet.has(r.git_commit));
-
-    const pendingTotal = Number(
-      this.db.prepare("SELECT COUNT(*) AS c FROM matches WHERE telemetry_status = 'pending'").get()?.c || 0
-    );
-
-    if (commits.length === 0) {
-      return {
-        commit: null,
-        nextCommitHint: null,
-        matches: [],
-        openfrontReqPer10s: this.maxReqPer10s,
-        cooldownMs: 0,
-        pendingTotal
-      };
-    }
-
-    const limit = Math.max(4, Math.min(200, Number(batchSize) || 40));
-    const prefMap = preferredMap || '';
-    const orderedCommits = preferredCommit
-      ? [
-          ...commits.filter(c => c.git_commit === preferredCommit),
-          ...commits.filter(c => c.git_commit !== preferredCommit)
-        ]
-      : commits;
-
-    let chosen = orderedCommits[0];
-    let rows = [];
-    for (const cand of orderedCommits) {
-      const fetchLimit = limit + excludeSet.size;
-      const candidates = this.db.prepare(
-        `SELECT external_id AS gameId, map, started_at AS startedAt
-         FROM matches
-         WHERE telemetry_status = 'pending' AND git_commit = ?
-         ORDER BY CASE WHEN ? != '' AND map = ? THEN 0 ELSE 1 END, map ASC, started_at ASC
-         LIMIT ?`
-      ).all(cand.git_commit, prefMap, prefMap, fetchLimit);
-      const filtered = candidates.filter(r => !excludeSet.has(r.gameId)).slice(0, limit);
-      if (filtered.length > 0) {
-        chosen = cand;
-        rows = filtered;
-        break;
-      }
-    }
-
-    const nextCommitHint = chosen.cnt - rows.length < limit * 2
-      ? (commits.find(c => c.git_commit !== chosen.git_commit)?.git_commit || null)
-      : null;
-
-    return {
-      commit: rows.length > 0 ? chosen.git_commit : null,
-      nextCommitHint,
-      matches: rows,
-      openfrontReqPer10s: this.maxReqPer10s,
-      cooldownMs: 0,
-      pendingTotal
-    };
-  }
-
-  async heartbeat() {
-    return { ok: true, openfrontReqPer10s: this.maxReqPer10s, cooldownMs: 0 };
-  }
-
-  async submit(results) {
-    if (!results || results.length === 0) return { accepted: 0, skipped: 0, featureRows: 0 };
-
-    const distinctPubs = new Set();
-    for (const item of results) {
-      if (item.status === 'verified' && Array.isArray(item.features)) {
-        for (const f of item.features) {
-          if (f.public_id) distinctPubs.add(f.public_id);
-        }
-      }
-    }
-    const pubToId = new Map();
-    const pubArr = [...distinctPubs];
-    for (let i = 0; i < pubArr.length; i += 400) {
-      const chunk = pubArr.slice(i, i + 400);
-      const placeholders = chunk.map(() => '?').join(', ');
-      const rows = this.db
-        .prepare(`SELECT id, external_id FROM players WHERE external_id IN (${placeholders})`)
-        .all(...chunk);
-      for (const r of rows) pubToId.set(r.external_id, r.id);
-    }
-
-    const updateMatchStmt = this.db.prepare(
-      `UPDATE matches
-       SET telemetry_status = ?, spawn_phase_end = COALESCE(?, spawn_phase_end),
-           garbage_time_tick = COALESCE(?, garbage_time_tick), schema_ver = 2
-       WHERE external_id = ? AND telemetry_status IN ('pending', 'failed')`
-    );
-    const insertFeatStmt = this.db.prepare(
-      `INSERT OR REPLACE INTO player_features (
-         game_id, player_id, is_afk, survival_secs, early_death_legit,
-         troops_gen, troops_sent_net, troops_sent_qual, troops_recv,
-         gold_gen, gold_sent_net, gold_sent_qual, gold_recv,
-         allied_rail_gold, allied_trade_gold,
-         nation_kills_milli, nation_spawnkills_milli, bot_kills,
-         nation_troops_killed, tank_score, enemy_assets, naval_denial,
-         warships_built, warship_effectiveness,
-         net_enemy_nuke_dmg, sams_teammate, units_built, structures_fed_milli,
-         peak_tiles, active_ticks, unbordered_cap_ticks, unbordered_regen_waste,
-         killed_at, betrayals
-       ) VALUES (
-         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-       )`
-    );
-
-    let accepted = 0;
-    let skipped = 0;
-    let featureRows = 0;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      for (const item of results) {
-        const res = updateMatchStmt.run(
-          item.status,
-          item.spawnPhaseEnd ?? null,
-          item.garbageTimeTick ?? null,
-          item.gameId
-        );
-        if (Number(res.changes || 0) === 0) {
-          skipped += 1;
-          continue;
-        }
-        accepted += 1;
-        if (item.status === 'verified' && Array.isArray(item.features)) {
-          for (const f of item.features) {
-            const pid = typeof f.player_id === 'number' ? f.player_id : pubToId.get(f.public_id);
-            if (typeof pid !== 'number') continue;
-            insertFeatStmt.run(
-              item.gameId, pid, f.is_afk, f.survival_secs, f.early_death_legit,
-              f.troops_gen, f.troops_sent_net, f.troops_sent_qual, f.troops_recv,
-              f.gold_gen, f.gold_sent_net, f.gold_sent_qual, f.gold_recv,
-              f.allied_rail_gold, f.allied_trade_gold,
-              f.nation_kills_milli, f.nation_spawnkills_milli, f.bot_kills,
-              f.nation_troops_killed, f.tank_score, f.enemy_assets, f.naval_denial,
-              f.warships_built ?? 0, f.warship_effectiveness ?? 0,
-              f.net_enemy_nuke_dmg, f.sams_teammate, f.units_built, f.structures_fed_milli,
-              f.peak_tiles, f.active_ticks, f.unbordered_cap_ticks, f.unbordered_regen_waste,
-              f.killed_at ?? null, f.betrayals
-            );
-            featureRows += 1;
-          }
-        }
-      }
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
-    return { accepted, skipped, featureRows };
-  }
-
-  async release() {
-    return { released: 0 };
-  }
-
-  async reportCommitStatus() {}
-
-  close() {
-    this.db.close();
-  }
+/** What to do about a failed replay download. Only a missing replay says anything about the match. */
+export function classifyFetchError(err) {
+  const status = Number(err?.status) || 0;
+  if (status === 404 || status === 410) return 'missing';
+  if (status === 401) return 'key';
+  return 'transient';
 }
 
 function isWorktreeEnvError(err) {
@@ -588,8 +441,9 @@ export class ReplayDispatcher {
     this.desyncDir = path.join(this.dataDir, 'desync-samples');
     this.workerId = `${opts.label.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 28)}-${crypto.randomBytes(3).toString('hex')}`;
 
-    this.quiet = Boolean(opts.quiet);
-    this.spread = Boolean(opts.spread);
+    this.dedicated = Boolean(opts.dedicated);
+    this.quiet = Boolean(opts.quiet) && !this.dedicated;
+    this.spread = Boolean(opts.spread) && !this.dedicated;
     const rawDuty = Number(opts.cpuDuty);
     this.cpuDuty =
       Number.isFinite(rawDuty) && rawDuty > 0
@@ -610,11 +464,14 @@ export class ReplayDispatcher {
             : 0;
     if (this.quiet || this.spread) {
       this.opts.highPriority = false;
+    } else if (this.dedicated) {
+      this.opts.highPriority = true;
     }
 
     this.targetConcurrency = computeMemoryAwareConcurrency(opts.concurrency, {
       quiet: this.quiet,
-      spread: this.spread
+      spread: this.spread,
+      dedicated: this.dedicated
     });
     this.maxReqCap = Math.min(opts.ownApiKey ? 180 : 120, Math.max(4, Number(opts.maxReqPer10s) || 70));
     this.pendingCooldownReportMs = 0;
@@ -627,29 +484,36 @@ export class ReplayDispatcher {
       }
     });
 
-    this.useCoordinator = Boolean(!opts.localDb && opts.serverUrl && opts.workerToken);
-    this.backend = this.useCoordinator
-      ? new CoordinatorBackend({
-          serverUrl: opts.serverUrl,
-          token: opts.workerToken,
-          cfAccessId: opts.cfAccessId,
-          cfAccessSecret: opts.cfAccessSecret,
-          workerId: this.workerId,
-          label: opts.label,
-          platform: `${process.platform}-${process.arch}`,
-          transport: opts.transport,
-          mode: opts.mode,
-          sharedApiKey: !opts.ownApiKey,
-          maxReqPer10s: this.maxReqCap,
-          isLocalVm: opts.isLocalVm
-        })
-      : new LocalSqliteBackend(resolveSqlitePath(this.dataDir), this.maxReqCap);
+    if (!opts.serverUrl || !opts.workerToken) {
+      throw new Error('REPLAY_SERVER_URL and REPLAY_WORKER_TOKEN are required');
+    }
+    this.backend = new CoordinatorBackend({
+      serverUrl: opts.serverUrl,
+      token: opts.workerToken,
+      cfAccessId: opts.cfAccessId,
+      cfAccessSecret: opts.cfAccessSecret,
+      workerId: this.workerId,
+      label: opts.label,
+      platform: `${process.platform}-${process.arch}`,
+      transport: opts.transport,
+      mode: opts.mode,
+      sharedApiKey: !opts.ownApiKey,
+      maxReqPer10s: this.maxReqCap,
+      isLocalVm: opts.isLocalVm,
+      prebuiltOnly: opts.prebuiltOnly
+    });
+
+    // Circuit breaker for downloads. API replays and map files can fail independently.
+    this.trouble = { api: { streak: 0, trips: 0 }, map: { streak: 0, trips: 0 } };
+    this.keyStreak = 0;
+    this.breakerUntil = 0;
 
     this.spillover = new SpilloverJournal(path.join(this.dataDir, 'pending-submit.ndjson'));
     this.workerScript = path.join(__dirname, 'sim-worker.ts');
 
     this.paused = false;
     this.stopping = false;
+    this.draining = false;
     this.abortCtrl = new AbortController();
 
     this.activeCommit = null;
@@ -725,7 +589,7 @@ export class ReplayDispatcher {
       workerId: this.workerId,
       label: this.opts.label,
       mode: this.opts.mode,
-      backend: this.useCoordinator ? this.opts.serverUrl : 'local-sqlite',
+      backend: this.opts.serverUrl,
       paused: this.paused,
       concurrency: this.targetConcurrency,
       activeWorkers: this.workers.length,
@@ -759,6 +623,19 @@ export class ReplayDispatcher {
     return this.targetConcurrency;
   }
 
+  /** Finish the running matches, take no new ones, and give everything else back. */
+  startDraining() {
+    if (this.draining || this.stopping) return;
+    this.draining = true;
+    const ids = [...this.fetchQueue, ...this.readyQueue.map(r => r.item)].map(m => m.gameId);
+    this.fetchQueue.length = 0;
+    this.readyQueue.length = 0;
+    this.queuedBytes = 0;
+    void this.releaseMatches(ids);
+    this.notifyPipeline();
+    console.log('[sim-dispatcher] draining: finishing running matches...');
+  }
+
   async requestStop() {
     if (this.stopping) return;
     this.stopping = true;
@@ -766,6 +643,48 @@ export class ReplayDispatcher {
     this.notifyPipeline();
     console.log('[sim-dispatcher] Graceful shutdown requested — flushing results & releasing leases...');
   }
+
+  /** Stop for a reason that waiting cannot fix. Leases are released on the way out. */
+  fatalStop(reason, exitCode) {
+    if (this.stopping) return;
+    console.error(`[sim-dispatcher] STOPPED: ${reason}`);
+    process.exitCode = exitCode;
+    void this.requestStop();
+  }
+
+  async releaseMatches(ids) {
+    for (const id of ids) this.inFlightGameIds.delete(id);
+    if (ids.length > 0) await this.backend.release(ids, false).catch(() => {});
+  }
+
+  noteDownloadOk(source) {
+    this.trouble[source] = { streak: 0, trips: 0 };
+    if (source === 'api') this.keyStreak = 0;
+  }
+
+  /** Downloads that fail for reasons outside the match: back off, then give up on this machine. */
+  noteDownloadTrouble(source, err, kind = 'transient') {
+    if (kind === 'key' && ++this.keyStreak >= 3) {
+      this.fatalStop('OpenFront rejected the API key (HTTP 401). Check OPENFRONT_API_KEY.', 3);
+      return;
+    }
+    const t = this.trouble[source];
+    t.streak += 1;
+    if (t.streak < 5 || Date.now() < this.breakerUntil) return;
+    t.streak = 0;
+    t.trips += 1;
+    if (t.trips >= 8) {
+      this.fatalStop(`downloads keep failing: ${err.message}`, 4);
+      return;
+    }
+    const waitMs = Math.min(300_000, this.breakerBaseMs * 2 ** (t.trips - 1));
+    this.breakerUntil = Date.now() + waitMs;
+    console.warn(`[sim-dispatcher] downloads failing (${err.message}); pausing ${Math.round(waitMs / 1000)}s and returning queued matches`);
+    const queued = this.fetchQueue.splice(0, this.fetchQueue.length).map(m => m.gameId);
+    void this.releaseMatches(queued);
+  }
+  breakerBaseMs = 15_000;
+  fetchAttempts = 5;
 
   spawnWorkerThread() {
     return new Worker(this.workerScript, {
@@ -920,7 +839,7 @@ export class ReplayDispatcher {
     if (getReadyCommitsOnDisk().includes(commit)) return;
     this.prewarmingCommits.add(commit);
     ensureCommitWorktree(commit, {
-      skipDbSync: this.useCoordinator,
+      skipDbSync: true,
       maxWorktrees: this.opts.maxWorktrees
     })
       .then(entry => {
@@ -964,57 +883,64 @@ export class ReplayDispatcher {
     }
 
     this.notifyPipeline();
-    if (toRelease.length > 0 && this.useCoordinator) {
+    if (toRelease.length > 0) {
       await this.backend.release(toRelease, false).catch(() => {});
     }
   }
 
-  async flushSubmitQueue(forceAll = false) {
+  /** Submit one batch. Throws only when trying again later can help. */
+  async submitBatch(batch) {
+    try {
+      await this.backend.submit(batch, this.getMatchesPerMin());
+    } catch (err) {
+      if (err.status === 426) {
+        this.fatalStop('this worker is outdated. Update it and start it again.', 5);
+        await this.releaseMatches(batch.map(b => b.gameId));
+        return;
+      }
+      if (err.status === 400 || err.status === 413 || err.status === 422) {
+        if (batch.length > 1) {
+          const mid = batch.length >> 1;
+          await this.submitBatch(batch.slice(0, mid));
+          await this.submitBatch(batch.slice(mid));
+          return;
+        }
+        console.warn(`[sim-dispatcher] server refused the result of ${batch[0].gameId}: ${err.message}`);
+        await this.releaseMatches([batch[0].gameId]);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async flushSubmitQueue() {
     if (this.submitInProgress) return;
-    if (!forceAll && this.submitQueue.length === 0) return;
     this.submitInProgress = true;
     try {
-      const spilled = this.spillover.readAll();
-      if (spilled.length > 0) {
-        const remaining = [];
-        for (let i = 0; i < spilled.length; i += 40) {
-          const chunk = spilled.slice(i, i + 40);
-          try {
-            await this.backend.submit(chunk, this.getMatchesPerMin());
-          } catch {
-            remaining.push(...spilled.slice(i));
-            break;
-          }
-        }
-        this.spillover.replaceAll(remaining);
-        if (remaining.length > 0) {
-          if (this.submitQueue.length > 0) {
-            this.spillover.append(this.submitQueue.splice(0, this.submitQueue.length));
-          }
+      // Results an older version spilled have no facts: the server would refuse them.
+      const spilled = this.spillover.readAll().filter(r => r.status !== 'verified' || r.facts);
+      const pending = [...spilled, ...this.submitQueue.splice(0, this.submitQueue.length)];
+      if (pending.length === 0) {
+        this.spillover.replaceAll([]);
+        return;
+      }
+      for (let i = 0; i < pending.length; i += SUBMIT_BATCH) {
+        try {
+          await this.submitBatch(pending.slice(i, i + SUBMIT_BATCH));
+        } catch (err) {
+          const rest = pending.slice(i);
+          console.warn(`[sim-dispatcher] submit failed (${err.message}); keeping ${rest.length} result(s) in pending-submit.ndjson`);
+          this.spillover.replaceAll(rest);
           return;
         }
       }
-
-      while (this.submitQueue.length > 0) {
-        const batch = this.submitQueue.splice(0, 40);
-        try {
-          await this.backend.submit(batch, this.getMatchesPerMin());
-        } catch (err) {
-          console.warn(`[sim-dispatcher] submit failed (${err.message}) — spilling ${batch.length} result(s) to pending-submit.ndjson`);
-          this.spillover.append(batch);
-          if (this.submitQueue.length > 0) {
-            this.spillover.append(this.submitQueue.splice(0, this.submitQueue.length));
-          }
-          break;
-        }
-      }
+      this.spillover.replaceAll([]);
     } finally {
       this.submitInProgress = false;
     }
   }
 
   async sendHeartbeat() {
-    if (!this.useCoordinator) return;
     try {
       const cooldownToReport = this.pendingCooldownReportMs;
       this.pendingCooldownReportMs = 0;
@@ -1043,9 +969,10 @@ export class ReplayDispatcher {
 
   async runClaimerLoop() {
     let claimedOnce = false;
-    while (!this.stopping) {
-      if (this.paused) {
-        await this.waitForPipeline(2_000);
+    while (!this.stopping && !this.draining) {
+      if (this.paused || Date.now() < this.breakerUntil) {
+        const left = this.paused ? 2_000 : this.breakerUntil - Date.now();
+        await this.waitForPipeline(Math.max(5, Math.min(2_000, left)));
         continue;
       }
       if (this.opts.runOnce && claimedOnce) {
@@ -1075,6 +1002,14 @@ export class ReplayDispatcher {
           matchesPerMin: this.getMatchesPerMin()
         });
       } catch (err) {
+        if (err.status === 426) {
+          this.fatalStop('this worker is outdated. Update it and start it again.', 5);
+          return;
+        }
+        if (err.status === 401) {
+          this.fatalStop('the server rejected the worker token. Check REPLAY_WORKER_TOKEN.', 3);
+          return;
+        }
         console.warn(`[sim-dispatcher] claim failed: ${err.message}`);
         if (this.opts.runOnce) {
           this.claimerExhausted = true;
@@ -1106,15 +1041,19 @@ export class ReplayDispatcher {
         continue;
       }
 
+      if (this.draining) {
+        await this.releaseMatches(matches.map(m => m.gameId));
+        break;
+      }
       claimedOnce = true;
       for (const m of matches) this.inFlightGameIds.add(m.gameId);
 
-      if (claim.nextCommitHint) {
+      if (claim.nextCommitHint && !this.opts.prebuiltOnly) {
         this.prewarmCommitInBackground(claim.nextCommitHint);
       }
 
       const entry = await ensureCommitWorktree(claim.commit, {
-        skipDbSync: this.useCoordinator,
+        skipDbSync: true,
         maxWorktrees: this.opts.maxWorktrees
       });
 
@@ -1170,7 +1109,7 @@ export class ReplayDispatcher {
   }
 
   async runFetcherLoop() {
-    while (!this.stopping) {
+    while (!this.stopping && !this.draining) {
       const maxPrefetchItems = Math.max(3, this.targetConcurrency * 2);
       if (
         this.fetchQueue.length === 0 ||
@@ -1194,32 +1133,44 @@ export class ReplayDispatcher {
           `${this.apiBase}/public/game/${encodeURIComponent(item.gameId)}`,
           this.auth,
           this.limiter,
-          { signal: this.abortCtrl.signal }
+          { signal: this.abortCtrl.signal, maxAttempts: this.fetchAttempts }
         );
         ab = await res.arrayBuffer();
+        if (ab.byteLength === 0) throw new Error('empty replay body');
+        this.noteDownloadOk('api');
       } catch (err) {
+        ab = null;
         error = err;
       } finally {
         this.activeFetchCount--;
       }
 
       if (this.stopping) break;
-      if (this.skipCommits.has(item.commit)) {
-        this.inFlightGameIds.delete(item.gameId);
-        if (this.useCoordinator) {
-          void this.backend.release([item.gameId], false).catch(() => {});
+      if (this.draining || this.skipCommits.has(item.commit)) {
+        void this.releaseMatches([item.gameId]);
+        this.notifyPipeline();
+        continue;
+      }
+      if (error) {
+        const kind = classifyFetchError(error);
+        if (kind === 'missing') {
+          this.totals.failed += 1;
+          this.inFlightGameIds.delete(item.gameId);
+          this.submitQueue.push({ gameId: item.gameId, status: 'failed', error: `fetch: ${error.message}` });
+        } else {
+          void this.releaseMatches([item.gameId]);
+          this.noteDownloadTrouble('api', error, kind);
         }
         this.notifyPipeline();
         continue;
       }
 
-      if (ab) this.queuedBytes += ab.byteLength;
+      this.queuedBytes += ab.byteLength;
       this.readyQueue.push({
         item,
         commit: item.commit,
         worktreePath: item.worktreePath,
-        ab,
-        error
+        ab
       });
       this.notifyPipeline();
     }
@@ -1227,7 +1178,7 @@ export class ReplayDispatcher {
 
   async runWorkerSlotLoop(slot) {
     try {
-      while (!this.stopping && !slot.retiring) {
+      while (!this.stopping && !this.draining && !slot.retiring) {
         const maxHeavy =
           this.targetConcurrency >= 3
             ? Math.max(1, Math.floor(this.targetConcurrency * 0.6))
@@ -1253,105 +1204,97 @@ export class ReplayDispatcher {
         }
         this.notifyPipeline();
 
-        const { item, commit, worktreePath, ab, error } = next;
+        const { item, commit, worktreePath, ab } = next;
         this.activeCommit = commit;
         this.activeMap = item.map || this.activeMap;
 
-        if (error || !ab) {
-          if (this.stopping) break;
-          this.totals.failed += 1;
-          this.inFlightGameIds.delete(item.gameId);
-          this.submitQueue.push({
+        const heavy = isHeavyMap(item.map);
+        slot.busy = true;
+        this.activeSimCount++;
+        if (heavy) this.activeHeavySimCount++;
+        const wantDesyncBuffer = this.wantDesyncSample(commit);
+        try {
+          const result = await this.runSlotTask(slot, {
             gameId: item.gameId,
-            status: 'failed',
-            error: `fetch: ${error?.message || 'empty body'}`
+            worktreePath,
+            replayBuffer: ab,
+            wantDesyncBuffer,
+            cpuDuty: this.cpuDuty,
+            dutyStaggerMs: this.cpuDuty < 100 ? ((slot.id * 19) % 100) : 0
           });
-        } else {
-          const heavy = isHeavyMap(item.map);
-          slot.busy = true;
-          this.activeSimCount++;
-          if (heavy) this.activeHeavySimCount++;
-          const wantDesyncBuffer = this.wantDesyncSample(commit);
-          try {
-            const result = await this.runSlotTask(slot, {
+          slot.jobsRun += 1;
+          this.noteDownloadOk('map');
+          slot.lastWorktreePath = worktreePath;
+          slot.lastMap = item.map || null;
+          this.completedTimestamps.push(Date.now());
+          this.inFlightGameIds.delete(item.gameId);
+
+          if (result.status === 'verified') {
+            this.totals.verified += 1;
+            this.submitQueue.push({
               gameId: item.gameId,
-              worktreePath,
-              replayBuffer: ab,
-              wantDesyncBuffer,
-              cpuDuty: this.cpuDuty,
-              dutyStaggerMs: this.cpuDuty < 100 ? ((slot.id * 19) % 100) : 0
+              status: 'verified',
+              facts: result.facts
             });
-            slot.jobsRun += 1;
-            slot.lastWorktreePath = worktreePath;
-            slot.lastMap = item.map || null;
-            this.completedTimestamps.push(Date.now());
-            this.inFlightGameIds.delete(item.gameId);
-
-            if (result.status === 'verified') {
-              this.totals.verified += 1;
-              this.submitQueue.push({
-                gameId: item.gameId,
-                status: 'verified',
-                spawnPhaseEnd: result.spawnPhaseEnd,
-                garbageTimeTick: result.garbageTimeTick,
-                features: result.features
-              });
-            } else if (result.status === 'desync') {
-              this.totals.desync += 1;
-              if (result.replayBuffer) {
-                void this.saveDesyncSampleAsync(commit, item.gameId, result.replayBuffer);
-              }
-              this.submitQueue.push({
-                gameId: item.gameId,
-                status: 'desync',
-                error: `desync@tick=${result.tick} exp=${result.expectedHash} act=${result.actualHash}`
-              });
-            } else {
-              this.totals.unsupported += 1;
-              this.submitQueue.push({
-                gameId: item.gameId,
-                status: 'unsupported',
-                error: result.reason || 'unsupported replay payload'
-              });
+          } else if (result.status === 'desync') {
+            this.totals.desync += 1;
+            if (result.replayBuffer) {
+              void this.saveDesyncSampleAsync(commit, item.gameId, result.replayBuffer);
             }
-
-            const rssMb = process.memoryUsage().rss / 1048576;
-            if (slot.jobsRun >= this.opts.recycleAfter || (rssMb > this.opts.maxRssMb && slot.jobsRun >= 12)) {
-              await this.replaceWorkerThread(slot);
-            } else if (this.cooldownMs > 0 && !this.stopping) {
-              await new Promise(r => setTimeout(r, this.cooldownMs));
-            }
-          } catch (err) {
-            if (isWorktreeEnvError(err)) {
-              this.inFlightGameIds.delete(item.gameId);
-              if (this.useCoordinator) {
-                await this.backend.release([item.gameId], false).catch(() => {});
-              }
-              await this.abortCommitMatches(commit, String(err.message || err).slice(0, 220));
-              await this.replaceWorkerThread(slot);
-            } else if (this.stopping) {
-              break;
-            } else {
-              console.warn(`[sim-dispatcher] match ${item.gameId} worker error: ${err.message}`);
-              this.totals.failed += 1;
-              this.inFlightGameIds.delete(item.gameId);
-              this.submitQueue.push({
-                gameId: item.gameId,
-                status: 'failed',
-                error: String(err.message || err).slice(0, 220)
-              });
-              await this.replaceWorkerThread(slot);
-            }
-          } finally {
-            slot.busy = false;
-            this.activeSimCount = Math.max(0, this.activeSimCount - 1);
-            if (heavy) this.activeHeavySimCount = Math.max(0, this.activeHeavySimCount - 1);
-            this.notifyPipeline();
+            this.submitQueue.push({
+              gameId: item.gameId,
+              status: 'desync',
+              error: `desync@tick=${result.tick} exp=${result.expectedHash} act=${result.actualHash}`
+            });
+          } else if (result.status === 'failed') {
+            this.totals.failed += 1;
+            console.warn(`[sim-dispatcher] match ${item.gameId} rejected by its own checks: ${result.reason}`);
+            this.submitQueue.push({ gameId: item.gameId, status: 'failed', error: result.reason });
+          } else {
+            this.totals.unsupported += 1;
+            this.submitQueue.push({
+              gameId: item.gameId,
+              status: 'unsupported',
+              error: result.reason || 'unsupported replay payload'
+            });
           }
+
+          const rssMb = process.memoryUsage().rss / 1048576;
+          if (slot.jobsRun >= this.opts.recycleAfter || (rssMb > this.opts.maxRssMb && slot.jobsRun >= 12)) {
+            await this.replaceWorkerThread(slot);
+          } else if (this.cooldownMs > 0 && !this.stopping) {
+            await new Promise(r => setTimeout(r, this.cooldownMs));
+          }
+        } catch (err) {
+          if (String(err.message).includes('transient:')) {
+            await this.releaseMatches([item.gameId]);
+            this.noteDownloadTrouble('map', err);
+          } else if (isWorktreeEnvError(err)) {
+            await this.releaseMatches([item.gameId]);
+            await this.abortCommitMatches(commit, String(err.message || err).slice(0, 220));
+            await this.replaceWorkerThread(slot);
+          } else if (this.stopping) {
+            break;
+          } else {
+            console.warn(`[sim-dispatcher] match ${item.gameId} worker error: ${err.message}`);
+            this.totals.failed += 1;
+            this.inFlightGameIds.delete(item.gameId);
+            this.submitQueue.push({
+              gameId: item.gameId,
+              status: 'failed',
+              error: String(err.message || err).slice(0, 220)
+            });
+            await this.replaceWorkerThread(slot);
+          }
+        } finally {
+          slot.busy = false;
+          this.activeSimCount = Math.max(0, this.activeSimCount - 1);
+          if (heavy) this.activeHeavySimCount = Math.max(0, this.activeHeavySimCount - 1);
+          this.notifyPipeline();
         }
 
-        if (this.submitQueue.length >= 15) {
-          void this.flushSubmitQueue(false);
+        if (this.submitQueue.length >= SUBMIT_BATCH) {
+          void this.flushSubmitQueue();
         }
       }
     } finally {
@@ -1381,11 +1324,17 @@ export class ReplayDispatcher {
     }
 
     console.log(
-      `[sim-dispatcher] started label=${this.opts.label} mode=${this.opts.mode} backend=${this.useCoordinator ? this.opts.serverUrl : 'local-sqlite'} concurrency=${this.targetConcurrency} cpuDuty=${this.cpuDuty}% cooldownMs=${this.cooldownMs} maxReq10s=${this.maxReqCap} maxRssMb=${this.opts.maxRssMb} oldGenMb=${this.opts.workerOldGenMb}`
+      `[sim-dispatcher] started label=${this.opts.label} mode=${this.opts.mode} backend=${this.opts.serverUrl} concurrency=${this.targetConcurrency} cpuDuty=${this.cpuDuty}% cooldownMs=${this.cooldownMs} maxReq10s=${this.maxReqCap} maxRssMb=${this.opts.maxRssMb} oldGenMb=${this.opts.workerOldGenMb}`
     );
 
     const hbTimer = setInterval(() => void this.sendHeartbeat(), 45_000);
-    const flushTimer = setInterval(() => void this.flushSubmitQueue(false), 10_000);
+    const flushTimer = setInterval(() => void this.flushSubmitQueue(), 10_000);
+    // Bounded runs (cloud sessions): drain before the deadline so little work is thrown away.
+    const limitMs = (Number(this.opts.maxRuntimeSecs) || 0) * 1000;
+    const drainMs = Math.min(100_000, limitMs * 0.25);
+    const runTimers = limitMs > 0
+      ? [setTimeout(() => this.startDraining(), limitMs - drainMs), setTimeout(() => void this.requestStop(), limitMs)]
+      : [];
     const statusTimer = setInterval(() => {
       const s = this.getStatusSnapshot();
       const eta = s.matchesPerMin > 0.1 && s.pendingTotal > 0
@@ -1397,7 +1346,7 @@ export class ReplayDispatcher {
     }, 15_000);
 
     try {
-      await this.flushSubmitQueue(true);
+      await this.flushSubmitQueue();
 
       this.syncWorkerSlots();
       const fetchPoolSize = 6;
@@ -1409,12 +1358,10 @@ export class ReplayDispatcher {
       clearInterval(hbTimer);
       clearInterval(flushTimer);
       clearInterval(statusTimer);
-      await this.flushSubmitQueue(true);
-      if (this.useCoordinator && this.inFlightGameIds.size > 0) {
-        await this.backend.release([...this.inFlightGameIds], true).catch(() => {});
-      }
+      runTimers.forEach(clearTimeout);
+      await this.flushSubmitQueue();
+      await this.backend.release([...this.inFlightGameIds], true).catch(() => {});
       await this.terminateAllWorkers();
-      this.backend.close();
     }
   }
 }

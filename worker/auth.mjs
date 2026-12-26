@@ -4,13 +4,23 @@
 const WINDOW_MS = 10_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
+/**
+ * Value for OPENFRONT_API_KEY / REPLAY_WORKER_TOKEN on machines where a trusted proxy adds the real
+ * credential after the request leaves (Claude cloud "network secrets"). No header is sent then.
+ */
+export const NETWORK_SECRET = 'network-secret';
+
+export function bearerHeader(secret) {
+  return secret === NETWORK_SECRET ? {} : { Authorization: `Bearer ${secret}` };
+}
+
 export function validateOpenFrontAuth(apiKey = process.env.OPENFRONT_API_KEY, userAgent = process.env.OPENFRONT_USER_AGENT) {
   const key = String(apiKey ?? '').trim();
   const ua = String(userAgent ?? '').trim();
   if (!key) {
     throw new Error('OPENFRONT_API_KEY is required and must be non-empty');
   }
-  if (!key.startsWith('ofdata_') || key.length <= 'ofdata_'.length) {
+  if (key !== NETWORK_SECRET && (!key.startsWith('ofdata_') || key.length <= 'ofdata_'.length)) {
     throw new Error("OPENFRONT_API_KEY is malformed (must start with 'ofdata_')");
   }
   if (!ua) {
@@ -112,7 +122,7 @@ export async function fetchAuthenticated(
     try {
       res = await fetch(url, {
         headers: {
-          Authorization: `Bearer ${auth.apiKey}`,
+          ...bearerHeader(auth.apiKey),
           'User-Agent': auth.userAgent,
           Accept: 'application/json'
         },
@@ -134,7 +144,7 @@ export async function fetchAuthenticated(
 
     if (res.status === 429 || res.status >= 500) {
       if (attempt >= maxAttempts) {
-        throw new Error(`HTTP ${res.status} from ${url} after ${attempt} attempts`);
+        throw httpError(res.status, `HTTP ${res.status} from ${url} after ${attempt} attempts`);
       }
       const retryAfterSec = Number(res.headers.get('retry-after'));
       const baseMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
@@ -149,8 +159,12 @@ export async function fetchAuthenticated(
       continue;
     }
 
-    throw new Error(`HTTP ${res.status} from ${url}`);
+    throw httpError(res.status, `HTTP ${res.status} from ${url}`);
   }
+}
+
+function httpError(status, message) {
+  return Object.assign(new Error(message), { status });
 }
 
 function sleep(ms, signal) {

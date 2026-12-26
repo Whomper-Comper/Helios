@@ -167,7 +167,7 @@ async function main() {
         const extra = r.status === 'desync'
           ? `tick=${r.tick} exp=${r.expectedHash} act=${r.actualHash}`
           : r.status === 'verified'
-            ? `features=${r.features?.length ?? 0} spawnEnd=${r.spawnPhaseEnd} garbageTick=${r.garbageTimeTick} (${tps} ticks/s)`
+            ? `players=${r.facts.players.length} (${tps} ticks/s)`
             : `reason=${r.reason}`;
         console.log(
           `[diagnose] ${item.gameId} | map=${info.config?.gameMap} (${info.config?.gameMapSize}) turns=${turns} | ${r.status.toUpperCase()} (${simMs}ms, load=${fetchMs}ms, rss=${rssMb}MB) | ${extra}`

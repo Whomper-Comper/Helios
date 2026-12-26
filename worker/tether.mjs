@@ -44,6 +44,7 @@ function loadDotEnv(filePath) {
 loadDotEnv(path.join(REPO_ROOT, '.env'));
 
 const { ReplayDispatcher, computeMemoryAwareConcurrency } = await import('./sim-dispatcher.mjs');
+const { bearerHeader } = await import('./auth.mjs');
 
 function parseArgs(argv) {
   const args = {
@@ -75,6 +76,10 @@ function parseArgs(argv) {
     workerOldGenMb: Number(process.env.WORKER_OLD_GEN_MB || ((os.totalmem() / 1048576) < 10_000 ? 640 : 896)),
     maxWorktrees: Number(process.env.WORKER_MAX_WORKTREES || 4),
     pollMs: Math.max(2_500, Number(process.env.WORKER_POLL_MS || 10_000)),
+    check: false,
+    prebuiltOnly: String(process.env.WORKER_PREBUILT_ONLY || 'false').toLowerCase() === 'true',
+    dedicated: String(process.env.WORKER_DEDICATED || 'false').toLowerCase() === 'true',
+    maxRuntimeSecs: Number(process.env.WORKER_MAX_RUNTIME_SECS || 0),
     runOnce: false,
     requeueStatuses: [],
     requeueCommit: '',
@@ -102,6 +107,10 @@ function parseArgs(argv) {
     else if (a === '--high-priority') args.highPriority = true;
     else if (a === '--quiet') args.quiet = true;
     else if (a === '--spread') args.spread = true;
+    else if (a === '--dedicated') args.dedicated = true;
+    else if (a === '--prebuilt-only') args.prebuiltOnly = true;
+    else if (a === '--check') args.check = true;
+    else if (a === '--max-runtime-secs' && argv[i + 1]) args.maxRuntimeSecs = Number(argv[++i]);
     else if (a === '--cpu-duty' && argv[i + 1]) args.cpuDuty = Number(argv[++i]);
     else if (a === '--cooldown-ms' && argv[i + 1]) args.cooldownMs = Number(argv[++i]);
     else if (a === '--no-desync-samples') args.saveDesyncSamples = false;
@@ -139,6 +148,10 @@ Options:
   --high-priority          Run at normal OS priority (default: below-normal on interactive hosts)
   --quiet                  Low-thread quiet preset (1–2 threads, cpu-duty=55%, cooldown=250ms)
   --spread                 Multi-core cool preset: spreads small staggered workloads across many cores (28% duty)
+  --dedicated              Use every CPU at full speed, limited by container memory (servers, cloud VMs)
+  --check                  Test the server, OpenFront API, engine and map access, then exit
+  --prebuilt-only          Only take matches whose engine is already built on this machine
+  --max-runtime-secs <N>   Finish running matches and exit before N seconds
   --cpu-duty <10..100>     Target per-thread active CPU % via micro-yields (reduces turbo-boost heat/fans)
   --cooldown-ms <ms>       Pause between matches per worker slot (default: 0, or 250 in --quiet mode)
   --max-rss-mb <MB>        Soft RSS recycle threshold (default: 50% of system RAM)
@@ -350,7 +363,7 @@ async function runOneShotRequeue(baseUrl, token, statuses, commit, limit, cfAcce
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
-    Authorization: `Bearer ${token}`
+    ...bearerHeader(token)
   };
   if (cfAccessId && cfAccessSecret) {
     headers['CF-Access-Client-Id'] = cfAccessId;
@@ -371,6 +384,47 @@ async function runOneShotRequeue(baseUrl, token, statuses, commit, limit, cfAcce
     throw new Error(`Requeue failed HTTP ${res.status}: ${body.error || res.statusText}`);
   }
   console.log(`[tether] Requeued ${body.requeued} match(es) [${statuses.join(', ')}]${commit ? ` on commit ${commit}` : ''}.`);
+}
+
+/** Everything a match needs, tried once from this process. Changes nothing on the server. */
+async function runCheck(serverUrl, token) {
+  const { requireOpenFrontAuth, SlidingRateLimiter, fetchAuthenticated } = await import('./auth.mjs');
+  const { readyBundleCommits } = await import('./engine-updater.mjs');
+  const { readMapFile } = await import('./map-store.mjs');
+  const steps = {
+    'server and token': async () => {
+      const res = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/worker/bundle`, {
+        method: 'HEAD',
+        headers: bearerHeader(token),
+        signal: AbortSignal.timeout(20_000)
+      });
+      if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+    },
+    'OpenFront API and key': async () => {
+      const base = (process.env.OPENFRONT_API_BASE || 'https://api.openfront.io').replace(/\/+$/, '');
+      const since = new Date(Date.now() - 3_600_000).toISOString();
+      const url = `${base}/public/players/recently-deleted?since=${encodeURIComponent(since)}`;
+      await fetchAuthenticated(url, requireOpenFrontAuth(), new SlidingRateLimiter(5), { maxAttempts: 2 });
+    },
+    'engine and map download': async () => {
+      const engines = readyBundleCommits();
+      if (engines.size === 0) throw new Error('no prebuilt engine on this machine');
+      const dir = [...engines.values()].at(-1);
+      const maps = JSON.parse(fs.readFileSync(path.join(dir, 'maps.json'), 'utf8'));
+      readMapFile(dir, 'world' in maps ? 'world' : Object.keys(maps)[0], 'manifest.json');
+    }
+  };
+  let failed = false;
+  for (const [name, step] of Object.entries(steps)) {
+    try {
+      await step();
+      console.log(`[check] ok      ${name}`);
+    } catch (err) {
+      failed = true;
+      console.log(`[check] FAILED  ${name}: ${err.message}${err.cause ? ` (${err.cause.code || err.cause.message})` : ''}`);
+    }
+  }
+  if (failed) process.exitCode = 1;
 }
 
 function attachInteractiveTtyControls(dispatcher) {
@@ -444,6 +498,11 @@ async function main() {
       transport = serverUrl.startsWith('https://') ? 'https' : 'http';
     }
 
+    if (args.check) {
+      await runCheck(serverUrl, args.workerToken);
+      return;
+    }
+
     if (args.requeueStatuses.length > 0) {
       await runOneShotRequeue(
         serverUrl,
@@ -466,7 +525,9 @@ async function main() {
       concurrency: args.concurrency,
       maxReqPer10s: args.maxReqPer10s,
       ownApiKey: args.ownApiKey,
-      localDb: false,
+      dedicated: args.dedicated,
+      prebuiltOnly: args.prebuiltOnly,
+      maxRuntimeSecs: args.maxRuntimeSecs,
       runOnce: args.runOnce,
       isLocalVm: false,
       highPriority: args.highPriority,

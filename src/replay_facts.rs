@@ -271,7 +271,8 @@ pub fn validate(f: &MatchFacts, game_id: &str) -> Result<(), String> {
             return Err(format!("p{who}: gold sources exceed gold earned"));
         }
     }
-    if buckets > 0 && f.players.iter().all(|p| p.flow("regen") == 0) {
+    // Matches can end during the spawn phase, before anyone has troops to grow.
+    if f.num_turns > f.start_tick + f.bucket && f.players.iter().all(|p| p.flow("regen") == 0) {
         return Err("no player generated any troops".into());
     }
     Ok(())
@@ -715,7 +716,9 @@ pub fn derive(f: &MatchFacts) -> Result<Derived, String> {
                 player_id: 0,
                 is_afk,
                 survival_secs,
-                early_death_legit: p.death.is_some() && !is_afk && fought_back,
+                early_death_legit: p.death.is_some_and(|(t, _)| !v.is_offline(t))
+                    && !is_afk
+                    && fought_back,
                 troops_gen: sum("regen"),
                 troops_sent_net: troops_net.round() as i64,
                 troops_sent_qual: (troops_net * quality(g.troops_weighted, g.troops_raw)).round()
@@ -898,6 +901,9 @@ mod tests {
             (Some(1_000), 100, true)
         );
         assert!(!b.early_death_legit);
+        // Leaving the match and being absorbed by a teammate is not a fair death.
+        f.players[0].ev.push(ev(json!([900, "D", 1])));
+        assert!(!row(&f, 0).early_death_legit);
     }
 
     #[test]
@@ -1187,5 +1193,31 @@ mod tests {
             .push(ev(json!([1_000, "k", "ws", 1, "c", 3, 0])));
         let packed = pack(&f).unwrap();
         assert_eq!(unpack::<MatchFacts>(&packed).unwrap(), f);
+    }
+
+    /// Runs real audit results (`HVN_FACTS_DIR`, one JSON file per match) through the same checks
+    /// and formulas as the server: `cargo test --lib real_facts -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs recorded facts"]
+    fn real_facts() {
+        let dir = std::env::var("HVN_FACTS_DIR").expect("HVN_FACTS_DIR");
+        let (mut matches, mut bad) = (0, Vec::new());
+        let mut rows = Vec::new();
+        for file in std::fs::read_dir(dir).unwrap() {
+            let raw = std::fs::read(file.unwrap().path()).unwrap();
+            let mut v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            let f: MatchFacts = serde_json::from_value(v["facts"].take()).unwrap();
+            matches += 1;
+            let id = f.game_id.clone();
+            match validate(&f, &id).and_then(|()| derive(&f)) {
+                Ok(d) => rows.extend(d.features.into_iter().map(|r| (id.clone(), r))),
+                Err(why) => bad.push(format!("{id}: {why}")),
+            }
+        }
+        println!("{matches} matches, {} rows", rows.len());
+        if let Ok(out) = std::env::var("HVN_FEATURES_OUT") {
+            std::fs::write(out, serde_json::to_vec(&rows).unwrap()).unwrap();
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

@@ -30,8 +30,8 @@ const GC_DAYS = Number(process.env.ENGINE_WORKTREE_GC_DAYS || 35);
 const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL || '';
 const IS_WIN = process.platform === 'win32';
 const NPM_BIN = IS_WIN ? 'npm.cmd' : 'npm';
-const BUNDLE_FILENAME = '.hvn-engine-bundle.mjs';
-const BUNDLE_VERSION = 4;
+export const BUNDLE_FILENAME = '.hvn-engine-bundle.mjs';
+export const BUNDLE_VERSION = 5;
 
 const REQUIRED_ENGINE_FILES = [
   'packages/engine-api/src/game/GameTypes.ts',
@@ -115,14 +115,28 @@ export function isReadyEnginePath(dirPath) {
   return isCompactBundleReady(dirPath) || verifyWorktreeDependencies(dirPath);
 }
 
+/** Prebuilt engines on disk: full commit hash -> directory. Works without a commit map. */
+export function readyBundleCommits() {
+  const out = new Map();
+  if (!fs.existsSync(BUNDLES_DIR)) return out;
+  for (const name of fs.readdirSync(BUNDLES_DIR)) {
+    const dir = path.join(BUNDLES_DIR, name);
+    if (!isCompactBundleReady(dir)) continue;
+    const { commit } = JSON.parse(fs.readFileSync(path.join(dir, `${BUNDLE_FILENAME}.meta.json`), 'utf8'));
+    if (commit) out.set(commit, dir);
+  }
+  return out;
+}
+
 export function getReadyCommitsOnDisk() {
   const map = loadCommitMap();
-  const ready = [];
+  const ready = [...readyBundleCommits().keys()];
   for (const [commit, entry] of Object.entries(map)) {
     if (
       entry &&
       entry.status === 'READY' &&
       entry.worktreePath &&
+      !ready.includes(commit) &&
       isReadyEnginePath(entry.worktreePath)
     ) {
       ready.push(commit);
@@ -454,7 +468,7 @@ export function createOpenFrontDirectResolverPlugin(worktreePath) {
 }
 
 export async function prebundleEngineWorktree(worktreePath, outDir = worktreePath, opts = {}) {
-  const { directResolve = true, nodePaths = [] } = opts;
+  const { directResolve = true, nodePaths = [], commit = '' } = opts;
   fs.mkdirSync(outDir, { recursive: true });
   const outPath = path.join(outDir, BUNDLE_FILENAME);
   const metaPath = `${outPath}.meta.json`;
@@ -514,7 +528,7 @@ export { decompressGameRecord, toWireGameStartInfo } from './packages/shared/src
     fs.renameSync(tmpOutPath, outPath);
     fs.writeFileSync(
       metaPath,
-      JSON.stringify({ version: BUNDLE_VERSION, builtAt: new Date().toISOString() }) + '\n',
+      JSON.stringify({ version: BUNDLE_VERSION, commit, builtAt: new Date().toISOString() }) + '\n',
       'utf8'
     );
     return outPath;
@@ -771,7 +785,8 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
       fs.mkdirSync(compactDir, { recursive: true });
       const fastBundle = await prebundleEngineWorktree(buildWorktreePath, compactDir, {
         directResolve: true,
-        nodePaths: [SHARED_DEPS_NODE_MODULES]
+        nodePaths: [SHARED_DEPS_NODE_MODULES],
+        commit: fullCommit
       });
       if (fastBundle) {
         bundlePath = fastBundle;
@@ -795,7 +810,7 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
       if (prebundle) {
         if (compactBundle) {
           fs.mkdirSync(compactDir, { recursive: true });
-          bundlePath = await prebundleEngineWorktree(buildWorktreePath, compactDir, { directResolve: true });
+          bundlePath = await prebundleEngineWorktree(buildWorktreePath, compactDir, { directResolve: true, commit: fullCommit });
           if (bundlePath) {
             writeMapIndex(fullCommit, compactDir);
             const srcTsconfig = path.join(buildWorktreePath, 'tsconfig.json');
@@ -813,7 +828,7 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
 
         if (!isCompact) {
           writeMapIndex(fullCommit, buildWorktreePath);
-          bundlePath = await prebundleEngineWorktree(buildWorktreePath, buildWorktreePath, { directResolve: true });
+          bundlePath = await prebundleEngineWorktree(buildWorktreePath, buildWorktreePath, { directResolve: true, commit: fullCommit });
           finalEngineDir = buildWorktreePath;
         }
       } else {

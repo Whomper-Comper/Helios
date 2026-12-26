@@ -423,7 +423,7 @@ pub fn compute_next_day_offset(
 }
 
 /// 1:1 typed mapping of the SQLite `player_features` table (Section 3.1).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PlayerFeatureRow {
     pub external_id: String,
     pub player_id: i64,

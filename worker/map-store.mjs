@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const ENGINE_POOL_DIR = path.resolve(process.env.ENGINE_POOL_DIR || path.join(REPO_ROOT, 'engine-pool'));
 export const OPENFRONT_GIT_URL = process.env.OPENFRONT_GIT_URL || 'https://github.com/openfrontio/OpenFrontIO.git';
+export const OPENFRONT_RAW_URL = (process.env.OPENFRONT_RAW_URL || 'https://raw.githubusercontent.com/openfrontio/OpenFrontIO').replace(/\/+$/, '');
 export const MAP_INDEX_FILENAME = 'maps.json';
 export const MAP_FILES = ['map.bin', 'map4x.bin', 'map16x.bin', 'manifest.json'];
 
@@ -69,28 +70,58 @@ function ensureBlobRepo() {
   }
 }
 
-function fetchBlob(sha) {
-  const read = repo =>
+function engineCommit(engineDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(engineDir, '.hvn-engine-bundle.mjs.meta.json'), 'utf8')).commit || '';
+  } catch {
+    return '';
+  }
+}
+
+/** Ways to get a blob, cheapest first: the local clone, a plain download, a one-blob git fetch. */
+function blobSources(sha, origin) {
+  const git = repo =>
     execFileSync('git', ['-C', repo, 'cat-file', 'blob', sha], {
       maxBuffer: 512 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 180_000
     });
-  let lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const sources = [];
+  if (fs.existsSync(BARE_REPO_DIR)) sources.push(() => git(BARE_REPO_DIR));
+  const commit = origin && engineCommit(origin.engineDir);
+  if (commit) {
+    const url = `${OPENFRONT_RAW_URL}/${commit}/resources/maps/${origin.mapDir}/${origin.name}`;
+    sources.push(() =>
+      execFileSync('curl', ['-fsSL', '--retry', '2', '--max-time', '120', url], {
+        maxBuffer: 512 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    );
+  }
+  sources.push(() => {
+    ensureBlobRepo();
+    return git(BLOB_REPO_DIR);
+  });
+  return sources;
+}
+
+function fetchBlob(sha, origin) {
+  const errors = [];
+  for (const source of blobSources(sha, origin)) {
     try {
-      if (attempt === 0 && fs.existsSync(BARE_REPO_DIR)) return read(BARE_REPO_DIR);
-      ensureBlobRepo();
-      return read(BLOB_REPO_DIR);
+      const buf = source();
+      if (gitBlobSha(buf) === sha) return buf;
+      errors.push('hash mismatch');
     } catch (err) {
-      lastErr = err;
+      errors.push(String(err?.stderr || '').trim() || err.message);
     }
   }
   // Network trouble is never the match's fault: the dispatcher returns such matches to the queue.
-  throw new Error(`transient: map download failed (${sha.slice(0, 12)}): ${String(lastErr?.stderr || lastErr?.message).trim().slice(0, 160)}`);
+  throw new Error(`transient: map download failed (${sha.slice(0, 12)}): ${errors.join(' | ').replace(/\s+/g, ' ').slice(0, 200)}`);
 }
 
-export function readStoredBlob(sha) {
+/** `origin` ({ engineDir, mapDir, name }) allows a plain download when there is no local clone. */
+export function readStoredBlob(sha, origin) {
   const file = path.join(STORE_DIR, sha.slice(0, 2), sha);
   try {
     const buf = fs.readFileSync(file);
@@ -99,8 +130,7 @@ export function readStoredBlob(sha) {
   } catch (err) {
     if (err?.code !== 'ENOENT') throw err;
   }
-  const buf = fetchBlob(sha);
-  if (gitBlobSha(buf) !== sha) throw new Error(`transient: map file ${sha.slice(0, 12)} failed its hash check`);
+  const buf = fetchBlob(sha, origin);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
   fs.writeFileSync(tmp, buf);
@@ -118,5 +148,5 @@ export function readMapFile(engineDir, mapDir, name) {
   if (!index) return fs.readFileSync(path.join(engineDir, 'resources', 'maps', mapDir, name));
   const sha = index[mapDir]?.[name];
   if (!sha) throw new Error(`map file ${mapDir}/${name} does not exist in this engine version`);
-  return readStoredBlob(sha);
+  return readStoredBlob(sha, { engineDir, mapDir, name });
 }

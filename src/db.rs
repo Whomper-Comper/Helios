@@ -3328,6 +3328,9 @@ pub struct WorkerClaimRequest {
     /// Telemetry version the worker records; workers before v3 do not send it.
     #[serde(default)]
     pub telemetry_version: i64,
+    /// The worker ships prebuilt engines and cannot build others.
+    #[serde(default)]
+    pub only_ready_commits: bool,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -3652,6 +3655,7 @@ pub async fn claim_replay_batch(
             other_workers: r.get("other_workers"),
         })
         .filter(|c| !skip_set.contains(c.commit.as_str()))
+        .filter(|c| !req.only_ready_commits || ready_set.contains(c.commit.as_str()))
         .collect();
 
     let pending_total: i64 =
@@ -4483,17 +4487,32 @@ pub async fn requeue_replay_matches(
 /// Send every match recorded before telemetry v3 back to the queue. Its old feature rows stay until
 /// a new result replaces them, but they no longer count. Run after a backup.
 pub async fn requeue_outdated_matches(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let requeued = sqlx::query(
-        "UPDATE matches
-         SET telemetry_status = 'pending', telemetry_error = NULL, telemetry_attempts = 0
+    let outdated: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM matches
          WHERE telemetry_ver < ?1 AND telemetry_status != 'pending'
            AND git_commit IS NOT NULL AND git_commit != ''",
     )
     .bind(TELEMETRY_VERSION)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected() as i64;
+    .fetch_all(pool)
+    .await?;
+    // Small batches, so a running server never waits long for the write lock.
+    let mut requeued = 0_i64;
+    for chunk in outdated.chunks(100) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "UPDATE matches
+             SET telemetry_status = 'pending', telemetry_error = NULL, telemetry_attempts = 0
+             WHERE telemetry_ver < ",
+        );
+        qb.push_bind(TELEMETRY_VERSION).push(" AND id IN (");
+        let mut ids = qb.separated(", ");
+        for id in chunk {
+            ids.push_bind(*id);
+        }
+        ids.push_unseparated(")");
+        requeued += qb.build().execute(pool).await?.rows_affected() as i64;
+    }
+
+    let mut tx = pool.begin().await?;
     // Verdicts of older builders can be wrong; the current one decides again.
     sqlx::query(
         "UPDATE engine_commits SET status = 'PENDING', failure_count = 0, last_error = NULL
@@ -7883,6 +7902,7 @@ mod tests {
             &WorkerClaimRequest {
                 worker_id: "vm-1".to_string(),
                 telemetry_version: TELEMETRY_VERSION,
+                only_ready_commits: false,
                 label: "vm-primary".to_string(),
                 platform: "linux-arm64".to_string(),
                 transport: "http".to_string(),
@@ -7911,6 +7931,7 @@ mod tests {
             &WorkerClaimRequest {
                 worker_id: "pc-1".to_string(),
                 telemetry_version: TELEMETRY_VERSION,
+                only_ready_commits: false,
                 label: "local-pc".to_string(),
                 platform: "win32-x64".to_string(),
                 transport: "ssh-tunnel".to_string(),

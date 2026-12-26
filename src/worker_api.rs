@@ -8,13 +8,14 @@
 //! - Per-IP (5 fails / 5 min) and global (20 fails / 5 min) brute-force rate limiting (`429`).
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -35,12 +36,15 @@ const RATE_WINDOW: Duration = Duration::from_secs(300);
 const MAX_FAILS_PER_IP: usize = 5;
 const MAX_FAILS_GLOBAL: usize = 20;
 const MAX_IP_BUCKETS: usize = 256;
-pub const DEFAULT_GLOBAL_MAX_REQ_PER_10S: i64 = 120;
+/// With the poller's 150 this stays below OpenFront's 250 requests per 10 s.
+pub const DEFAULT_GLOBAL_MAX_REQ_PER_10S: i64 = 90;
 
 #[derive(Debug)]
 pub struct WorkerAuth {
     token_hashes: Vec<[u8; 32]>,
     pub global_max_req_per_10s: i64,
+    /// Archive built by `worker/build-worker-bundle.mjs`, served to remote workers.
+    pub bundle_path: PathBuf,
     fail_by_ip: RwLock<HashMap<String, VecDeque<Instant>>>,
     fail_global: RwLock<VecDeque<Instant>>,
 }
@@ -68,6 +72,9 @@ impl WorkerAuth {
         Self {
             token_hashes,
             global_max_req_per_10s,
+            bundle_path: std::env::var("REPLAY_WORKER_BUNDLE_PATH")
+                .unwrap_or_else(|_| "data/worker-bundle.tar.gz".to_string())
+                .into(),
             fail_by_ip: RwLock::new(HashMap::new()),
             fail_global: RwLock::new(VecDeque::new()),
         }
@@ -83,6 +90,8 @@ impl WorkerAuth {
         Self {
             token_hashes,
             global_max_req_per_10s: global_max_req_per_10s.clamp(10, 180),
+            bundle_path: std::env::temp_dir()
+                .join(format!("hvn-elo-test-bundle-{}.tar.gz", std::process::id())),
             fail_by_ip: RwLock::new(HashMap::new()),
             fail_global: RwLock::new(VecDeque::new()),
         }
@@ -266,6 +275,7 @@ async fn authorize_worker(auth: &Arc<WorkerAuth>, headers: &HeaderMap) -> Result
 pub fn router() -> Router<AppState> {
     let submit_route = Router::new()
         .route("/api/worker/submit", post(worker_submit))
+        .route("/api/worker/bundle", get(worker_bundle))
         .layer(DefaultBodyLimit::max(MAX_SUBMIT_BODY_BYTES))
         .layer(RequestDecompressionLayer::new());
 
@@ -324,14 +334,15 @@ async fn worker_heartbeat(
     }
 }
 
-async fn worker_submit(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<WorkerSubmitRequest>,
-) -> Response {
-    if let Err(res) = authorize_worker(&state.worker_auth, &headers).await {
+async fn worker_submit(State(state): State<AppState>, request: Request) -> Response {
+    // Check the token before reading (and decompressing) the body.
+    if let Err(res) = authorize_worker(&state.worker_auth, request.headers()).await {
         return res;
     }
+    let Json(req) = match Json::<WorkerSubmitRequest>::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(rejection) => return err_response(rejection.status(), &rejection.body_text()),
+    };
     if req.worker_id.trim().is_empty() {
         return err_response(StatusCode::BAD_REQUEST, "workerId is required.");
     }
@@ -354,6 +365,35 @@ async fn worker_submit(
             err_response(StatusCode::INTERNAL_SERVER_ERROR, "Submit failed.")
         }
     }
+}
+
+/// The worker archive for remote machines: worker code and prebuilt engines, no secrets.
+async fn worker_bundle(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(res) = authorize_worker(&state.worker_auth, &headers).await {
+        return res;
+    }
+    let path = state.worker_auth.bundle_path.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        std::fs::read(path).map(|bytes| (hex::encode(sha256_bytes(&bytes)), bytes))
+    })
+    .await;
+    let (sha, bytes) = match read {
+        Ok(Ok(found)) => found,
+        _ => return err_response(StatusCode::NOT_FOUND, "The worker bundle is not built yet."),
+    };
+    let known = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_matches('"') == sha);
+    let meta = [
+        (header::ETAG, format!("\"{sha}\"")),
+        (header::CACHE_CONTROL, "private, no-store".to_string()),
+        (header::CONTENT_TYPE, "application/gzip".to_string()),
+    ];
+    if known {
+        return (StatusCode::NOT_MODIFIED, meta).into_response();
+    }
+    (meta, [("x-bundle-sha256", sha)], bytes).into_response()
 }
 
 async fn worker_release(
@@ -426,9 +466,7 @@ async fn worker_requeue(
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::Request;
     use http_body_util::BodyExt;
-    use std::path::PathBuf;
     use tower::ServiceExt;
 
     use crate::admin::AdminAuth;
@@ -524,6 +562,42 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), StatusCode::UPGRADE_REQUIRED);
         }
+
+        // The bundle needs a token, reports its hash and is not sent twice.
+        let get_bundle = |token: &'static str, etag: String| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri("/api/worker/bundle")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("if-none-match", etag)
+                        .header("x-real-ip", "198.51.100.10")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let bundle_path = WorkerAuth::for_tests(&[], 60).bundle_path;
+        let res = get_bundle("primary-secret", String::new()).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        std::fs::write(&bundle_path, b"archive").unwrap();
+        let res = get_bundle("wrong", String::new()).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = get_bundle("primary-secret", String::new()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()["x-bundle-sha256"].to_str().unwrap(),
+            hex::encode(sha256_bytes(b"archive"))
+        );
+        let etag = res.headers()["etag"].to_str().unwrap().to_string();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"archive");
+        let res = get_bundle("primary-secret", etag).await;
+        assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+        std::fs::remove_file(&bundle_path).unwrap();
 
         // Submissions may be gzip-compressed.
         let zipped = crate::replay_facts::pack(
