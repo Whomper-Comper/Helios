@@ -17,6 +17,7 @@ use crate::elo_v2::{
     WeightsConfig,
 };
 use crate::openfront::{self, ParsedMatch};
+use crate::replay_facts::{self, Derived, MatchFacts, PlayerFacts, TELEMETRY_VERSION};
 
 /// Initialize the SQLite connection pool, configure pragmas, and run embedded migrations.
 pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
@@ -37,8 +38,13 @@ pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     }
 
     let max_conns = if is_memory { 1 } else { 5 };
+    let facts_path = facts_db_path(database_url);
     let pool = SqlitePoolOptions::new()
         .max_connections(max_conns)
+        .after_connect(move |conn, _| {
+            let path = facts_path.clone();
+            Box::pin(async move { attach_facts_db(conn, &path).await })
+        })
         .connect_with(opts)
         .await?;
 
@@ -46,12 +52,64 @@ pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
-fn ensure_parent_dir(database_url: &str) {
+fn sqlite_file_path(database_url: &str) -> &str {
     let without_scheme = database_url
         .strip_prefix("sqlite://")
         .or_else(|| database_url.strip_prefix("sqlite:"))
         .unwrap_or(database_url);
-    let path_part = without_scheme.split('?').next().unwrap_or(without_scheme);
+    without_scheme.split('?').next().unwrap_or(without_scheme)
+}
+
+/// Raw replay facts live beside the main database (`hvn-elo.db` -> `hvn-elo-facts.db`), so the
+/// nightly backup of the main file stays small. They can be rebuilt by re-simulating.
+fn facts_db_path(database_url: &str) -> String {
+    let path = sqlite_file_path(database_url);
+    if path.is_empty() || path.contains(":memory:") {
+        return ":memory:".to_string();
+    }
+    let stem = path.strip_suffix(".db").unwrap_or(path);
+    format!("{stem}-facts.db")
+}
+
+async fn attach_facts_db(conn: &mut sqlx::SqliteConnection, path: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("ATTACH DATABASE ?1 AS facts")
+        .bind(path)
+        .execute(&mut *conn)
+        .await?;
+    if path != ":memory:" {
+        sqlx::query("PRAGMA facts.journal_mode = WAL")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("PRAGMA facts.synchronous = NORMAL")
+            .execute(&mut *conn)
+            .await?;
+    }
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS facts.match_facts (
+            game_id TEXT PRIMARY KEY, version INTEGER NOT NULL, data BLOB NOT NULL
+         )",
+    )
+    .execute(&mut *conn)
+    .await?;
+    // One row per player, so deleting an account removes exactly that player's facts.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS facts.player_facts (
+            game_id TEXT NOT NULL, public_id TEXT NOT NULL, data BLOB NOT NULL,
+            PRIMARY KEY (game_id, public_id)
+         )",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS facts.idx_player_facts_public ON player_facts (public_id)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+fn ensure_parent_dir(database_url: &str) {
+    let path_part = sqlite_file_path(database_url);
     if path_part.is_empty() || path_part == ":memory:" {
         return;
     }
@@ -179,7 +237,7 @@ async fn load_batch_match_features(
                     pf.unbordered_cap_ticks, pf.unbordered_regen_waste,
                     pf.killed_at, pf.betrayals
              FROM player_features pf
-             WHERE pf.game_id IN (",
+             WHERE pf.telemetry_ver >= 3 AND pf.game_id IN (",
         );
         let mut sep = qb.separated(", ");
         for gid in chunk {
@@ -254,7 +312,7 @@ async fn load_match_features(
                 pf.killed_at, pf.betrayals
          FROM player_features pf
          LEFT JOIN players p ON p.id = pf.player_id
-         WHERE pf.game_id = ?1",
+         WHERE pf.telemetry_ver >= 3 AND pf.game_id = ?1",
     )
     .bind(game_id)
     .fetch_all(&mut **tx)
@@ -2931,6 +2989,17 @@ pub async fn purge_deleted_players(
         players_deleted += res.rows_affected() as usize;
     }
 
+    for chunk in ordered_ids.chunks(400) {
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("DELETE FROM facts.player_facts WHERE public_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(id);
+        }
+        sep.push_unseparated(")");
+        qb.build().execute(&mut *tx).await?;
+    }
+
     // 5. Recompute affected clan aggregates and drop empty clans.
     let mut nations_updated = 0usize;
     for nid in touched_nations {
@@ -3256,6 +3325,9 @@ const MIN_SHARED_WORKER_BUDGET: i64 = 4;
 #[serde(rename_all = "camelCase")]
 pub struct WorkerClaimRequest {
     pub worker_id: String,
+    /// Telemetry version the worker records; workers before v3 do not send it.
+    #[serde(default)]
+    pub telemetry_version: i64,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -3349,93 +3421,23 @@ pub struct WorkerHeartbeatResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct SubmittedPlayerFeature {
-    pub public_id: String,
-    #[serde(default)]
-    pub is_afk: i64,
-    #[serde(default)]
-    pub survival_secs: i64,
-    #[serde(default)]
-    pub early_death_legit: i64,
-    #[serde(default)]
-    pub troops_gen: i64,
-    #[serde(default)]
-    pub troops_sent_net: i64,
-    #[serde(default)]
-    pub troops_sent_qual: i64,
-    #[serde(default)]
-    pub troops_recv: i64,
-    #[serde(default)]
-    pub gold_gen: i64,
-    #[serde(default)]
-    pub gold_sent_net: i64,
-    #[serde(default)]
-    pub gold_sent_qual: i64,
-    #[serde(default)]
-    pub gold_recv: i64,
-    #[serde(default)]
-    pub allied_rail_gold: i64,
-    #[serde(default)]
-    pub allied_trade_gold: i64,
-    #[serde(default)]
-    pub nation_kills_milli: i64,
-    #[serde(default)]
-    pub nation_spawnkills_milli: i64,
-    #[serde(default)]
-    pub bot_kills: i64,
-    #[serde(default)]
-    pub nation_troops_killed: i64,
-    #[serde(default)]
-    pub tank_score: i64,
-    #[serde(default)]
-    pub enemy_assets: i64,
-    #[serde(default)]
-    pub naval_denial: i64,
-    #[serde(default)]
-    pub warships_built: i64,
-    #[serde(default)]
-    pub warship_effectiveness: i64,
-    #[serde(default)]
-    pub net_enemy_nuke_dmg: i64,
-    #[serde(default)]
-    pub sams_teammate: i64,
-    #[serde(default)]
-    pub units_built: i64,
-    #[serde(default)]
-    pub structures_fed_milli: i64,
-    #[serde(default)]
-    pub peak_tiles: i64,
-    #[serde(default)]
-    pub active_ticks: i64,
-    #[serde(default)]
-    pub unbordered_cap_ticks: i64,
-    #[serde(default)]
-    pub unbordered_regen_waste: i64,
-    #[serde(default)]
-    pub killed_at: Option<i64>,
-    #[serde(default)]
-    pub betrayals: i64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmittedMatchResult {
     pub game_id: String,
     pub status: String,
     #[serde(default)]
-    pub spawn_phase_end: Option<i64>,
-    #[serde(default)]
-    pub garbage_time_tick: Option<i64>,
-    #[serde(default)]
     pub error: Option<String>,
+    /// Raw facts, required for `verified`. Rating features are derived here, never sent.
     #[serde(default)]
-    pub features: Vec<SubmittedPlayerFeature>,
+    pub facts: Option<Box<MatchFacts>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerSubmitRequest {
     pub worker_id: String,
+    #[serde(default)]
+    pub telemetry_version: i64,
     #[serde(default)]
     pub matches_per_min: Option<f64>,
     pub results: Vec<SubmittedMatchResult>,
@@ -3982,9 +3984,167 @@ pub async fn heartbeat_replay_worker(
     })
 }
 
+/// How often a match is tried before a failure or a desync is final.
+const MAX_FAILED_ATTEMPTS: i64 = 3;
+const MAX_DESYNC_ATTEMPTS: i64 = 2;
+
+/// A checked submission, ready to be stored.
+struct PreparedResult {
+    game_id: String,
+    status: &'static str,
+    error: Option<String>,
+    verified: Option<PreparedFacts>,
+}
+
+struct PreparedFacts {
+    derived: Derived,
+    match_blob: Vec<u8>,
+    player_blobs: Vec<(String, Vec<u8>)>,
+}
+
+fn prepare_facts(mut facts: MatchFacts, game_id: &str) -> Result<PreparedFacts, String> {
+    replay_facts::validate(&facts, game_id)?;
+    let derived = replay_facts::derive(&facts)?;
+    let pack_err = |e: std::io::Error| format!("could not store facts: {e}");
+    let mut player_blobs = Vec::with_capacity(facts.players.len());
+    for mut p in std::mem::take(&mut facts.players) {
+        let public_id = std::mem::take(&mut p.public_id);
+        player_blobs.push((public_id, replay_facts::pack(&p).map_err(pack_err)?));
+    }
+    Ok(PreparedFacts {
+        derived,
+        match_blob: replay_facts::pack(&facts).map_err(pack_err)?,
+        player_blobs,
+    })
+}
+
+fn prepare_result(item: SubmittedMatchResult) -> PreparedResult {
+    let mut status = match item.status.as_str() {
+        "verified" => "verified",
+        "desync" => "desync",
+        "unsupported" => "unsupported",
+        _ => "failed",
+    };
+    let mut error = item.error;
+    let mut verified = None;
+    if status == "verified" {
+        let checked = match item.facts {
+            Some(facts) => prepare_facts(*facts, &item.game_id),
+            None => Err("no facts".to_string()),
+        };
+        match checked {
+            Ok(v) => verified = Some(v),
+            Err(why) => {
+                tracing::warn!(game_id = %item.game_id, %why, "quarantined a replay result");
+                status = "failed";
+                error = Some(format!("quarantined: {why}"));
+            }
+        }
+    }
+    PreparedResult {
+        game_id: item.game_id,
+        status,
+        error: error.map(|s| s.trim().chars().take(240).collect()),
+        verified,
+    }
+}
+
+async fn player_ids_by_public_id(
+    tx: &mut Transaction<'_, Sqlite>,
+    public_ids: &[&str],
+) -> Result<HashMap<String, i64>, sqlx::Error> {
+    let mut out = HashMap::with_capacity(public_ids.len());
+    for chunk in public_ids.chunks(400) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT id, external_id FROM players WHERE external_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for p in chunk {
+            sep.push_bind(*p);
+        }
+        sep.push_unseparated(")");
+        for r in qb.build().fetch_all(&mut **tx).await? {
+            out.insert(r.get("external_id"), r.get("id"));
+        }
+    }
+    Ok(out)
+}
+
+/// Replace all feature rows of a match. Returns the number of rows written.
+async fn store_match_features(
+    tx: &mut Transaction<'_, Sqlite>,
+    game_id: &str,
+    features: &[PlayerFeatureRow],
+    ids: &HashMap<String, i64>,
+) -> Result<usize, sqlx::Error> {
+    sqlx::query("DELETE FROM player_features WHERE game_id = ?1")
+        .bind(game_id)
+        .execute(&mut **tx)
+        .await?;
+    let resolved: Vec<(i64, &PlayerFeatureRow)> = features
+        .iter()
+        .filter_map(|f| ids.get(&f.external_id).map(|pid| (*pid, f)))
+        .collect();
+    for batch in resolved.chunks(25) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO player_features (
+                telemetry_ver, game_id, player_id, is_afk, survival_secs, early_death_legit,
+                troops_gen, troops_sent_net, troops_sent_qual, troops_recv,
+                gold_gen, gold_sent_net, gold_sent_qual, gold_recv,
+                allied_rail_gold, allied_trade_gold,
+                nation_kills_milli, nation_spawnkills_milli, bot_kills,
+                nation_troops_killed, tank_score, enemy_assets, naval_denial,
+                warships_built, warship_effectiveness,
+                net_enemy_nuke_dmg, sams_teammate, units_built, structures_fed_milli,
+                peak_tiles, active_ticks, unbordered_cap_ticks, unbordered_regen_waste,
+                killed_at, betrayals
+            ) ",
+        );
+        qb.push_values(batch, |mut b, (pid, f)| {
+            b.push_bind(TELEMETRY_VERSION)
+                .push_bind(game_id.to_string())
+                .push_bind(*pid)
+                .push_bind(i64::from(f.is_afk))
+                .push_bind(f.survival_secs)
+                .push_bind(i64::from(f.early_death_legit))
+                .push_bind(f.troops_gen)
+                .push_bind(f.troops_sent_net)
+                .push_bind(f.troops_sent_qual)
+                .push_bind(f.troops_recv)
+                .push_bind(f.gold_gen)
+                .push_bind(f.gold_sent_net)
+                .push_bind(f.gold_sent_qual)
+                .push_bind(f.gold_recv)
+                .push_bind(f.allied_rail_gold)
+                .push_bind(f.allied_trade_gold)
+                .push_bind(f.nation_kills_milli)
+                .push_bind(f.nation_spawnkills_milli)
+                .push_bind(f.bot_kills)
+                .push_bind(f.nation_troops_killed)
+                .push_bind(f.tank_score)
+                .push_bind(f.enemy_assets)
+                .push_bind(f.naval_denial)
+                .push_bind(f.warships_built)
+                .push_bind(f.warship_effectiveness)
+                .push_bind(f.net_enemy_nuke_dmg)
+                .push_bind(f.sams_teammate)
+                .push_bind(f.units_built)
+                .push_bind(f.structures_fed_milli)
+                .push_bind(f.peak_tiles)
+                .push_bind(f.active_ticks)
+                .push_bind(f.unbordered_cap_ticks)
+                .push_bind(f.unbordered_regen_waste)
+                .push_bind(f.killed_at)
+                .push_bind(f.betrayals);
+        });
+        qb.build().execute(&mut **tx).await?;
+    }
+    Ok(resolved.len())
+}
+
 pub async fn submit_replay_results(
     pool: &SqlitePool,
-    req: &WorkerSubmitRequest,
+    mut req: WorkerSubmitRequest,
 ) -> Result<WorkerSubmitResponse, sqlx::Error> {
     if req.results.is_empty() {
         return Ok(WorkerSubmitResponse {
@@ -3994,39 +4154,25 @@ pub async fn submit_replay_results(
         });
     }
 
+    // Checking, deriving and compressing is CPU work: do it before taking the write lock.
+    let submitted = std::mem::take(&mut req.results);
+    let results: Vec<PreparedResult> =
+        tokio::task::spawn_blocking(move || submitted.into_iter().map(prepare_result).collect())
+            .await
+            .map_err(|e| sqlx::Error::Protocol(format!("submit worker failed: {e}")))?;
+
     let worker_id = sanitize_label(&req.worker_id, "worker");
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut tx = pool.begin().await?;
 
-    // Collect distinct public_ids across the batch and resolve player_id in a single targeted query.
-    let mut distinct_pubs: HashSet<&str> = HashSet::new();
-    for item in &req.results {
-        if item.status == "verified" {
-            for f in &item.features {
-                let p = f.public_id.trim();
-                if !p.is_empty() {
-                    distinct_pubs.insert(p);
-                }
-            }
-        }
-    }
-
-    let mut pub_to_player_id: HashMap<String, i64> = HashMap::with_capacity(distinct_pubs.len());
-    let pub_vec: Vec<&str> = distinct_pubs.into_iter().collect();
-    for chunk in pub_vec.chunks(400) {
-        let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT id, external_id FROM players WHERE external_id IN (",
-        );
-        let mut sep = qb.separated(", ");
-        for p in chunk {
-            sep.push_bind(*p);
-        }
-        sep.push_unseparated(")");
-        let rows = qb.build().fetch_all(&mut *tx).await?;
-        for r in rows {
-            pub_to_player_id.insert(r.get("external_id"), r.get("id"));
-        }
-    }
+    let mut public_ids: Vec<&str> = results
+        .iter()
+        .filter_map(|r| r.verified.as_ref())
+        .flat_map(|v| v.derived.features.iter().map(|f| f.external_id.as_str()))
+        .collect();
+    public_ids.sort_unstable();
+    public_ids.dedup();
+    let ids = player_ids_by_public_id(&mut tx, &public_ids).await?;
 
     let mut accepted = 0usize;
     let mut skipped = 0usize;
@@ -4035,36 +4181,32 @@ pub async fn submit_replay_results(
     let mut desync_inc = 0_i64;
     let mut failed_inc = 0_i64;
     let mut unsupported_inc = 0_i64;
-    let mut finished_game_ids: Vec<&str> = Vec::with_capacity(req.results.len());
+    let mut finished_game_ids: Vec<&str> = Vec::with_capacity(results.len());
 
-    for item in &req.results {
-        let status = match item.status.as_str() {
-            "verified" => "verified",
-            "desync" => "desync",
-            "unsupported" => "unsupported",
-            _ => "failed",
-        };
-        let err_short = item
-            .error
-            .as_deref()
-            .map(|s| s.trim().chars().take(240).collect::<String>());
-
+    for item in &results {
+        let derived = item.verified.as_ref().map(|v| &v.derived);
         let res = sqlx::query(
             "UPDATE matches
-             SET telemetry_status = ?1,
+             SET telemetry_status = CASE
+                     WHEN ?1 = 'failed' AND telemetry_attempts + 1 < ?6 THEN 'pending'
+                     WHEN ?1 = 'desync' AND telemetry_attempts + 1 < ?7 THEN 'pending'
+                     ELSE ?1 END,
                  spawn_phase_end = COALESCE(?2, spawn_phase_end),
                  garbage_time_tick = COALESCE(?3, garbage_time_tick),
                  telemetry_error = ?4,
                  telemetry_attempts = telemetry_attempts + 1,
-                 schema_ver = 2
+                 telemetry_ver = ?8
              WHERE external_id = ?5
                AND telemetry_status IN ('pending', 'failed')",
         )
-        .bind(status)
-        .bind(item.spawn_phase_end)
-        .bind(item.garbage_time_tick)
-        .bind(&err_short)
+        .bind(item.status)
+        .bind(derived.map(|d| d.spawn_phase_end))
+        .bind(derived.map(|d| d.garbage_time_tick))
+        .bind(&item.error)
         .bind(&item.game_id)
+        .bind(MAX_FAILED_ATTEMPTS)
+        .bind(MAX_DESYNC_ATTEMPTS)
+        .bind(TELEMETRY_VERSION)
         .execute(&mut *tx)
         .await?;
 
@@ -4075,78 +4217,37 @@ pub async fn submit_replay_results(
             continue;
         }
         accepted += 1;
-        match status {
+        match item.status {
             "verified" => verified_inc += 1,
             "desync" => desync_inc += 1,
             "unsupported" => unsupported_inc += 1,
             _ => failed_inc += 1,
         }
 
-        if status == "verified" && !item.features.is_empty() {
-            let resolved: Vec<(i64, &SubmittedPlayerFeature)> = item
-                .features
-                .iter()
-                .filter_map(|f| {
-                    pub_to_player_id
-                        .get(f.public_id.trim())
-                        .copied()
-                        .map(|pid| (pid, f))
-                })
-                .collect();
-
-            for batch in resolved.chunks(25) {
-                let mut qb = QueryBuilder::<Sqlite>::new(
-                    "INSERT OR REPLACE INTO player_features (
-                        game_id, player_id, is_afk, survival_secs, early_death_legit,
-                        troops_gen, troops_sent_net, troops_sent_qual, troops_recv,
-                        gold_gen, gold_sent_net, gold_sent_qual, gold_recv,
-                        allied_rail_gold, allied_trade_gold,
-                        nation_kills_milli, nation_spawnkills_milli, bot_kills,
-                        nation_troops_killed, tank_score, enemy_assets, naval_denial,
-                        warships_built, warship_effectiveness,
-                        net_enemy_nuke_dmg, sams_teammate, units_built, structures_fed_milli,
-                        peak_tiles, active_ticks, unbordered_cap_ticks, unbordered_regen_waste,
-                        killed_at, betrayals
-                    ) ",
-                );
-                qb.push_values(batch, |mut b, (pid, f)| {
-                    b.push_bind(&item.game_id)
-                        .push_bind(*pid)
-                        .push_bind(f.is_afk)
-                        .push_bind(f.survival_secs)
-                        .push_bind(f.early_death_legit)
-                        .push_bind(f.troops_gen)
-                        .push_bind(f.troops_sent_net)
-                        .push_bind(f.troops_sent_qual)
-                        .push_bind(f.troops_recv)
-                        .push_bind(f.gold_gen)
-                        .push_bind(f.gold_sent_net)
-                        .push_bind(f.gold_sent_qual)
-                        .push_bind(f.gold_recv)
-                        .push_bind(f.allied_rail_gold)
-                        .push_bind(f.allied_trade_gold)
-                        .push_bind(f.nation_kills_milli)
-                        .push_bind(f.nation_spawnkills_milli)
-                        .push_bind(f.bot_kills)
-                        .push_bind(f.nation_troops_killed)
-                        .push_bind(f.tank_score)
-                        .push_bind(f.enemy_assets)
-                        .push_bind(f.naval_denial)
-                        .push_bind(f.warships_built)
-                        .push_bind(f.warship_effectiveness)
-                        .push_bind(f.net_enemy_nuke_dmg)
-                        .push_bind(f.sams_teammate)
-                        .push_bind(f.units_built)
-                        .push_bind(f.structures_fed_milli)
-                        .push_bind(f.peak_tiles)
-                        .push_bind(f.active_ticks)
-                        .push_bind(f.unbordered_cap_ticks)
-                        .push_bind(f.unbordered_regen_waste)
-                        .push_bind(f.killed_at)
-                        .push_bind(f.betrayals);
-                });
-                qb.build().execute(&mut *tx).await?;
-                feature_rows += batch.len();
+        if let Some(v) = &item.verified {
+            feature_rows +=
+                store_match_features(&mut tx, &item.game_id, &v.derived.features, &ids).await?;
+            sqlx::query("DELETE FROM facts.player_facts WHERE game_id = ?1")
+                .bind(&item.game_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT OR REPLACE INTO facts.match_facts (game_id, version, data) VALUES (?1, ?2, ?3)",
+            )
+            .bind(&item.game_id)
+            .bind(TELEMETRY_VERSION)
+            .bind(&v.match_blob)
+            .execute(&mut *tx)
+            .await?;
+            for (public_id, blob) in &v.player_blobs {
+                sqlx::query(
+                    "INSERT INTO facts.player_facts (game_id, public_id, data) VALUES (?1, ?2, ?3)",
+                )
+                .bind(&item.game_id)
+                .bind(public_id)
+                .bind(blob)
+                .execute(&mut *tx)
+                .await?;
             }
         }
     }
@@ -4365,7 +4466,7 @@ pub async fn requeue_replay_matches(
         del.build().execute(&mut *tx).await?;
 
         let mut upd = QueryBuilder::<Sqlite>::new(
-            "UPDATE matches SET telemetry_status = 'pending', telemetry_error = NULL WHERE external_id IN (",
+            "UPDATE matches SET telemetry_status = 'pending', telemetry_error = NULL, telemetry_attempts = 0 WHERE external_id IN (",
         );
         let mut usep = upd.separated(", ");
         for id in chunk {
@@ -4377,6 +4478,91 @@ pub async fn requeue_replay_matches(
 
     tx.commit().await?;
     Ok(WorkerRequeueResponse { requeued })
+}
+
+/// Send every match recorded before telemetry v3 back to the queue. Its old feature rows stay until
+/// a new result replaces them, but they no longer count. Run after a backup.
+pub async fn requeue_outdated_matches(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let requeued = sqlx::query(
+        "UPDATE matches
+         SET telemetry_status = 'pending', telemetry_error = NULL, telemetry_attempts = 0
+         WHERE telemetry_ver < ?1 AND telemetry_status != 'pending'
+           AND git_commit IS NOT NULL AND git_commit != ''",
+    )
+    .bind(TELEMETRY_VERSION)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
+    // Verdicts of older builders can be wrong; the current one decides again.
+    sqlx::query(
+        "UPDATE engine_commits SET status = 'PENDING', failure_count = 0, last_error = NULL
+         WHERE status = 'NEEDS_ADAPTER'",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM replay_leases")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(requeued)
+}
+
+/// Recompute every feature row from the stored facts, after a formula change.
+pub async fn rederive_features(pool: &SqlitePool) -> Result<(usize, usize), sqlx::Error> {
+    let games: Vec<String> = sqlx::query_scalar(
+        "SELECT mf.game_id FROM facts.match_facts mf
+         JOIN matches m ON m.external_id = mf.game_id
+         WHERE m.telemetry_status = 'verified' ORDER BY mf.game_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let decode = |e: String| sqlx::Error::Decode(e.into());
+    let (mut matches, mut rows) = (0usize, 0usize);
+    for chunk in games.chunks(50) {
+        let mut tx = pool.begin().await?;
+        for game_id in chunk {
+            let blob: Vec<u8> =
+                sqlx::query_scalar("SELECT data FROM facts.match_facts WHERE game_id = ?1")
+                    .bind(game_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let mut facts: MatchFacts =
+                replay_facts::unpack(&blob).map_err(|e| decode(format!("{game_id}: {e}")))?;
+            for r in
+                sqlx::query("SELECT public_id, data FROM facts.player_facts WHERE game_id = ?1")
+                    .bind(game_id)
+                    .fetch_all(&mut *tx)
+                    .await?
+            {
+                let mut p: PlayerFacts = replay_facts::unpack(&r.get::<Vec<u8>, _>("data"))
+                    .map_err(|e| decode(format!("{game_id}: {e}")))?;
+                p.public_id = r.get("public_id");
+                facts.players.push(p);
+            }
+            facts.players.sort_by_key(|p| p.i);
+            let derived =
+                replay_facts::derive(&facts).map_err(|e| decode(format!("{game_id}: {e}")))?;
+            let public_ids: Vec<&str> = derived
+                .features
+                .iter()
+                .map(|f| f.external_id.as_str())
+                .collect();
+            let ids = player_ids_by_public_id(&mut tx, &public_ids).await?;
+            rows += store_match_features(&mut tx, game_id, &derived.features, &ids).await?;
+            sqlx::query(
+                "UPDATE matches SET spawn_phase_end = ?1, garbage_time_tick = ?2 WHERE external_id = ?3",
+            )
+            .bind(derived.spawn_phase_end)
+            .bind(derived.garbage_time_tick)
+            .bind(game_id)
+            .execute(&mut *tx)
+            .await?;
+            matches += 1;
+        }
+        tx.commit().await?;
+    }
+    Ok((matches, rows))
 }
 
 pub async fn health_stats(pool: &SqlitePool) -> HealthStats {
@@ -7512,97 +7698,117 @@ mod tests {
                 .await
                 .unwrap();
 
-        // Submit verified telemetry for gOlder via coordinator API function.
-        let submit = submit_replay_results(
-            &pool,
-            &WorkerSubmitRequest {
+        // Rows from before telemetry v3 are never used for ratings.
+        sqlx::query(
+            "INSERT INTO player_features (game_id, player_id, survival_secs, troops_gen, troops_sent_net,
+                troops_sent_qual, troops_recv, gold_gen, gold_sent_net, gold_sent_qual, gold_recv,
+                allied_rail_gold, allied_trade_gold, nation_kills_milli, nation_spawnkills_milli, bot_kills,
+                nation_troops_killed, tank_score, enemy_assets, naval_denial, net_enemy_nuke_dmg, sams_teammate,
+                units_built, structures_fed_milli, peak_tiles, active_ticks, unbordered_cap_ticks,
+                unbordered_regen_waste, betrayals)
+             VALUES ('gOlder', ?1, 300, 9, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)",
+        )
+        .bind(id_before_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE matches SET telemetry_status = 'verified' WHERE external_id = 'gOlder'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        replay_all_matches(&pool).await.unwrap();
+        let mode_of = |id: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT elo_mode FROM matches WHERE external_id = ?1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(mode_of("gOlder").await, "lite");
+        let status_of = |id: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, Option<String>, i64)>(
+                    "SELECT telemetry_status, telemetry_error, telemetry_attempts FROM matches WHERE external_id = ?1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(requeue_outdated_matches(&pool).await.unwrap(), 1);
+        assert_eq!(status_of("gOlder").await.0, "pending");
+
+        let submit = |facts: Option<MatchFacts>, status: &str| {
+            let req = WorkerSubmitRequest {
                 worker_id: "w1".to_string(),
+                telemetry_version: TELEMETRY_VERSION,
                 matches_per_min: Some(12.5),
                 results: vec![SubmittedMatchResult {
                     game_id: "gOlder".to_string(),
-                    status: "verified".to_string(),
-                    spawn_phase_end: Some(350),
-                    garbage_time_tick: Some(2550),
+                    status: status.to_string(),
                     error: None,
-                    features: vec![
-                        SubmittedPlayerFeature {
-                            public_id: "pubA".to_string(),
-                            is_afk: 0,
-                            survival_secs: 300,
-                            early_death_legit: 0,
-                            troops_gen: 500_000,
-                            troops_sent_net: 100_000,
-                            troops_sent_qual: 120_000,
-                            troops_recv: 0,
-                            gold_gen: 250_000,
-                            gold_sent_net: 50_000,
-                            gold_sent_qual: 60_000,
-                            gold_recv: 0,
-                            allied_rail_gold: 15_000,
-                            allied_trade_gold: 10_000,
-                            nation_kills_milli: 2000,
-                            nation_spawnkills_milli: 0,
-                            bot_kills: 3,
-                            nation_troops_killed: 600_000,
-                            tank_score: 50_000,
-                            enemy_assets: 5,
-                            naval_denial: 2,
-                            warships_built: 2,
-                            warship_effectiveness: 6,
-                            net_enemy_nuke_dmg: 2,
-                            sams_teammate: 1,
-                            units_built: 10,
-                            structures_fed_milli: 0,
-                            peak_tiles: 50_000,
-                            active_ticks: 2000,
-                            unbordered_cap_ticks: 0,
-                            unbordered_regen_waste: 0,
-                            killed_at: None,
-                            betrayals: 0,
-                        },
-                        SubmittedPlayerFeature {
-                            public_id: "pubB".to_string(),
-                            is_afk: 0,
-                            survival_secs: 300,
-                            early_death_legit: 0,
-                            troops_gen: 250_000,
-                            troops_sent_net: 0,
-                            troops_sent_qual: 0,
-                            troops_recv: 100_000,
-                            gold_gen: 120_000,
-                            gold_sent_net: 0,
-                            gold_sent_qual: 0,
-                            gold_recv: 50_000,
-                            allied_rail_gold: 0,
-                            allied_trade_gold: 0,
-                            nation_kills_milli: 1000,
-                            nation_spawnkills_milli: 0,
-                            bot_kills: 1,
-                            nation_troops_killed: 300_000,
-                            tank_score: 0,
-                            enemy_assets: 1,
-                            naval_denial: 0,
-                            warships_built: 0,
-                            warship_effectiveness: 0,
-                            net_enemy_nuke_dmg: 0,
-                            sams_teammate: 0,
-                            units_built: 4,
-                            structures_fed_milli: 0,
-                            peak_tiles: 25_000,
-                            active_ticks: 2000,
-                            unbordered_cap_ticks: 0,
-                            unbordered_regen_waste: 0,
-                            killed_at: None,
-                            betrayals: 0,
-                        },
-                    ],
+                    facts: facts.map(Box::new),
                 }],
-            },
+            };
+            submit_replay_results(&pool, req)
+        };
+
+        // A "verified" result without facts, or with facts that do not add up, is quarantined.
+        submit(None, "verified").await.unwrap();
+        let (status, error, attempts) = status_of("gOlder").await;
+        assert_eq!((status.as_str(), attempts), ("pending", 1));
+        assert_eq!(error.as_deref(), Some("quarantined: no facts"));
+        let mut broken = replay_facts::test_facts("gOlder", &["pubA", "pubB"]);
+        broken.players[0].state.troops[39] += 1_000;
+        submit(Some(broken), "verified").await.unwrap();
+        submit(None, "failed").await.unwrap();
+        assert_eq!(
+            status_of("gOlder").await.0,
+            "failed",
+            "third failure is final"
+        );
+        let nothing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM facts.player_facts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(nothing, 0);
+
+        let ok = submit(
+            Some(replay_facts::test_facts("gOlder", &["pubA", "pubB"])),
+            "verified",
         )
         .await
         .unwrap();
-        assert_eq!(submit.accepted, 1);
-        assert_eq!(submit.feature_rows, 2);
+        assert_eq!((ok.accepted, ok.feature_rows), (1, 2));
+        assert_eq!(status_of("gOlder").await.0, "verified");
+
+        // Re-deriving from the stored facts gives the same rows.
+        let gen_sum = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT SUM(troops_gen) FROM player_features WHERE game_id = 'gOlder' AND telemetry_ver = 3",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let before = gen_sum().await;
+        assert!(before > 0);
+        sqlx::query("UPDATE player_features SET troops_gen = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rederive_features(&pool).await.unwrap(), (1, 2));
+        assert_eq!(gen_sum().await, before);
+        assert_eq!(requeue_outdated_matches(&pool).await.unwrap(), 0);
 
         // Run `--replay` TWICE — player IDs must remain identical and gOlder must promote to 'full'!
         for _ in 0..2 {
@@ -7647,6 +7853,12 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining_b_feats, 1);
+        let facts_left: Vec<String> =
+            sqlx::query_scalar("SELECT public_id FROM facts.player_facts ORDER BY public_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(facts_left, ["pubB"]);
     }
 
     #[tokio::test]
@@ -7670,6 +7882,7 @@ mod tests {
             &pool,
             &WorkerClaimRequest {
                 worker_id: "vm-1".to_string(),
+                telemetry_version: TELEMETRY_VERSION,
                 label: "vm-primary".to_string(),
                 platform: "linux-arm64".to_string(),
                 transport: "http".to_string(),
@@ -7697,6 +7910,7 @@ mod tests {
             &pool,
             &WorkerClaimRequest {
                 worker_id: "pc-1".to_string(),
+                telemetry_version: TELEMETRY_VERSION,
                 label: "local-pc".to_string(),
                 platform: "win32-x64".to_string(),
                 transport: "ssh-tunnel".to_string(),

@@ -2,8 +2,8 @@
 // Automated OpenFrontIO bare-repo mirror, sparse worktree builder & compact bundle cache (v2.2).
 // Cross-platform (Linux/Windows/macOS):
 // - Blobless partial bare mirror (--filter=blob:none) for fast, low-disk clones
-// - Per-tree-SHA map cache (git rev-parse <commit>:resources/maps) extracted directly via git archive
-//   (with sparse-checkout cpSync fallback) and shared via directory junctions/symlinks
+// - Per-commit map index (maps.json: git blob hash per file); map-store.mjs fetches files on demand
+// - Byte-exact checkouts on every OS (autocrlf off), so Windows never rewrites engine or map files
 // - Sparse git worktree checkout (/package*.json, /tsconfig*.json, /packages/) skipping client/server/tests/maps
 // - Per-build npm ci --prefer-offline --ignore-scripts + single-file esbuild pre-bundler (.hvn-engine-bundle.mjs)
 // - Compact self-contained bundle cache (engine-pool/bundles/<shortHash>/, <2 MB/commit) freeing ~150 MB
@@ -13,27 +13,25 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { ENGINE_POOL_DIR, MAP_INDEX_FILENAME, OPENFRONT_GIT_URL, parseMapIndex } from './map-store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
-const ENGINE_POOL_DIR = path.resolve(process.env.ENGINE_POOL_DIR || path.join(REPO_ROOT, 'engine-pool'));
 const BARE_REPO_DIR = path.join(ENGINE_POOL_DIR, 'repo.git');
 const WORKTREES_DIR = path.join(ENGINE_POOL_DIR, 'worktrees');
 const BUNDLES_DIR = path.join(ENGINE_POOL_DIR, 'bundles');
-const MAPS_CACHE_DIR = path.join(ENGINE_POOL_DIR, 'maps-cache');
 const SHARED_DEPS_DIR = path.join(ENGINE_POOL_DIR, 'shared-deps');
 const SHARED_DEPS_NODE_MODULES = path.join(SHARED_DEPS_DIR, 'node_modules');
 const COMMIT_MAP_PATH = path.join(ENGINE_POOL_DIR, 'commit-map.json');
-const OPENFRONT_GIT_URL = process.env.OPENFRONT_GIT_URL || 'https://github.com/openfrontio/OpenFrontIO.git';
 const GC_DAYS = Number(process.env.ENGINE_WORKTREE_GC_DAYS || 35);
 const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL || '';
 const IS_WIN = process.platform === 'win32';
 const NPM_BIN = IS_WIN ? 'npm.cmd' : 'npm';
 const BUNDLE_FILENAME = '.hvn-engine-bundle.mjs';
-const BUNDLE_VERSION = 3;
+const BUNDLE_VERSION = 4;
 
 const REQUIRED_ENGINE_FILES = [
   'packages/engine-api/src/game/GameTypes.ts',
@@ -51,9 +49,10 @@ const REQUIRED_ENGINE_FILES = [
 ];
 
 function runGit(args, cwd = REPO_ROOT) {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.eol=lf', ...args], {
     cwd,
     encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe']
   }).trim();
 }
@@ -100,9 +99,13 @@ export function saveCommitMap(map) {
 export function isCompactBundleReady(dirPath) {
   if (!dirPath || !fs.existsSync(dirPath)) return false;
   const bundleFile = path.join(dirPath, BUNDLE_FILENAME);
-  const mapsDir = path.join(dirPath, 'resources', 'maps');
   try {
-    return fs.existsSync(bundleFile) && fs.statSync(bundleFile).size > 1024 && fs.existsSync(mapsDir);
+    const meta = JSON.parse(fs.readFileSync(`${bundleFile}.meta.json`, 'utf8'));
+    return (
+      meta.version === BUNDLE_VERSION &&
+      fs.statSync(bundleFile).size > 1024 &&
+      fs.existsSync(path.join(dirPath, MAP_INDEX_FILENAME))
+    );
   } catch {
     return false;
   }
@@ -165,7 +168,6 @@ export function bootstrapOrFetchMirror({ forceFetch = false } = {}) {
   fs.mkdirSync(ENGINE_POOL_DIR, { recursive: true });
   fs.mkdirSync(WORKTREES_DIR, { recursive: true });
   fs.mkdirSync(BUNDLES_DIR, { recursive: true });
-  fs.mkdirSync(MAPS_CACHE_DIR, { recursive: true });
   fs.mkdirSync(SHARED_DEPS_DIR, { recursive: true });
 
   if (!fs.existsSync(BARE_REPO_DIR)) {
@@ -229,11 +231,6 @@ function acquireLock(shortHash) {
   throw new Error(`Lock busy for ${shortHash}`);
 }
 
-function linkDir(targetDir, linkPath) {
-  const type = IS_WIN ? 'junction' : 'dir';
-  fs.symlinkSync(targetDir, linkPath, type);
-}
-
 function isSymlinkOrJunction(p) {
   try {
     return fs.lstatSync(p).isSymbolicLink();
@@ -242,90 +239,13 @@ function isSymlinkOrJunction(p) {
   }
 }
 
-function extractMapsFromBareRepo(commitHash, destDir) {
-  const tarArchive = path.join(ENGINE_POOL_DIR, `.maps-${commitHash.slice(0, 12)}-${process.pid}.tar`);
-  try {
-    execFileSync(
-      'git',
-      ['--git-dir', BARE_REPO_DIR, 'archive', '--format=tar', '-o', tarArchive, `${commitHash}:resources/maps`],
-      { stdio: ['ignore', 'ignore', 'pipe'] }
-    );
-    fs.mkdirSync(destDir, { recursive: true });
-    const untar = spawnSync('tar', ['-xf', tarArchive, '-C', destDir], { stdio: 'ignore' });
-    return untar.status === 0;
-  } catch {
-    return false;
-  } finally {
-    try {
-      fs.rmSync(tarArchive, { force: true });
-    } catch {
-      // ignore
-    }
-  }
-}
-
-function ensureMapsCacheForCommit(commitHash, fallbackWorktreePath = '') {
-  let treeSha = '';
-  try {
-    treeSha = runGit(['--git-dir', BARE_REPO_DIR, 'rev-parse', `${commitHash}:resources/maps`]);
-  } catch {
-    return null;
-  }
-  if (!treeSha) return null;
-
-  const cachedRevDir = path.join(MAPS_CACHE_DIR, treeSha);
-  const readyMarker = path.join(cachedRevDir, '.ready');
-  if (fs.existsSync(readyMarker)) {
-    return cachedRevDir;
-  }
-
-  const tmpDir = `${cachedRevDir}.${process.pid}.tmp`;
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-
-  let populated = extractMapsFromBareRepo(commitHash, tmpDir);
-  if (!populated && fallbackWorktreePath) {
-    const wtMaps = path.join(fallbackWorktreePath, 'resources', 'maps');
-    if (!fs.existsSync(wtMaps)) {
-      try {
-        runGit(['-C', fallbackWorktreePath, 'sparse-checkout', 'add', '/resources/maps']);
-      } catch {
-        // ignore
-      }
-    }
-    if (fs.existsSync(wtMaps) && !isSymlinkOrJunction(wtMaps)) {
-      fs.cpSync(wtMaps, tmpDir, { recursive: true });
-      populated = true;
-    }
-  }
-
-  if (!populated) {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    return null;
-  }
-
-  fs.writeFileSync(path.join(tmpDir, '.ready'), `${commitHash}\n`, 'utf8');
-  try {
-    fs.renameSync(tmpDir, cachedRevDir);
-  } catch {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-  return fs.existsSync(readyMarker) ? cachedRevDir : null;
-}
-
-function linkMapsDirIntoTarget(targetRootDir, cachedRevDir) {
-  if (!cachedRevDir || !fs.existsSync(cachedRevDir)) return;
-  const resourcesDir = path.join(targetRootDir, 'resources');
-  const mapsDir = path.join(resourcesDir, 'maps');
-  fs.mkdirSync(resourcesDir, { recursive: true });
-  if (fs.existsSync(mapsDir) || isSymlinkOrJunction(mapsDir)) {
-    fs.rmSync(mapsDir, { recursive: true, force: true });
-  }
-  try {
-    linkDir(cachedRevDir, mapsDir);
-  } catch (err) {
-    console.warn(`[engine-updater] map cache link failed (${err.message}); copying maps into ${mapsDir}`);
-    fs.cpSync(cachedRevDir, mapsDir, { recursive: true });
-  }
+/** Record which git blob every map file has at this commit; the files are fetched when needed. */
+function writeMapIndex(commitHash, engineDir) {
+  const index = parseMapIndex(
+    runGit(['--git-dir', BARE_REPO_DIR, 'ls-tree', '-r', commitHash, '--', 'resources/maps/'])
+  );
+  if (Object.keys(index).length === 0) throw new Error(`no maps found at commit ${commitHash.slice(0, 12)}`);
+  fs.writeFileSync(path.join(engineDir, MAP_INDEX_FILENAME), JSON.stringify(index) + '\n', 'utf8');
 }
 
 export function verifyWorktreeDependencies(worktreePath) {
@@ -840,11 +760,6 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
       throw new Error(`missing expected engine files: ${missing.slice(0, 3).join(', ')}`);
     }
 
-    const cachedMapsDir = ensureMapsCacheForCommit(fullCommit, buildWorktreePath);
-    if (!cachedMapsDir) {
-      throw new Error(`failed to populate maps-cache for commit ${shortHash}`);
-    }
-
     let finalEngineDir = buildWorktreePath;
     let bundlePath = null;
     let isCompact = false;
@@ -860,7 +775,7 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
       });
       if (fastBundle) {
         bundlePath = fastBundle;
-        linkMapsDirIntoTarget(compactDir, cachedMapsDir);
+        writeMapIndex(fullCommit, compactDir);
         const srcTsconfig = path.join(buildWorktreePath, 'tsconfig.json');
         if (fs.existsSync(srcTsconfig)) {
           fs.copyFileSync(srcTsconfig, path.join(compactDir, 'tsconfig.json'));
@@ -882,7 +797,7 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
           fs.mkdirSync(compactDir, { recursive: true });
           bundlePath = await prebundleEngineWorktree(buildWorktreePath, compactDir, { directResolve: true });
           if (bundlePath) {
-            linkMapsDirIntoTarget(compactDir, cachedMapsDir);
+            writeMapIndex(fullCommit, compactDir);
             const srcTsconfig = path.join(buildWorktreePath, 'tsconfig.json');
             if (fs.existsSync(srcTsconfig)) {
               fs.copyFileSync(srcTsconfig, path.join(compactDir, 'tsconfig.json'));
@@ -897,12 +812,12 @@ export async function ensureCommitWorktree(gitCommit, opts = {}) {
         }
 
         if (!isCompact) {
-          linkMapsDirIntoTarget(buildWorktreePath, cachedMapsDir);
+          writeMapIndex(fullCommit, buildWorktreePath);
           bundlePath = await prebundleEngineWorktree(buildWorktreePath, buildWorktreePath, { directResolve: true });
           finalEngineDir = buildWorktreePath;
         }
       } else {
-        linkMapsDirIntoTarget(buildWorktreePath, cachedMapsDir);
+        writeMapIndex(fullCommit, buildWorktreePath);
       }
     }
 

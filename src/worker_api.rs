@@ -19,6 +19,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
+use tower_http::decompression::RequestDecompressionLayer;
 use tracing::warn;
 
 use crate::api::{AppState, REPLAY_STATUS_CACHE_KEY};
@@ -26,8 +27,10 @@ use crate::db::{
     self, WorkerClaimRequest, WorkerCommitStatusRequest, WorkerHeartbeatRequest,
     WorkerReleaseRequest, WorkerRequeueRequest, WorkerSubmitRequest,
 };
+use crate::replay_facts::TELEMETRY_VERSION;
 
-const MAX_SUBMIT_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+/// Limit after decompression: a large match is about 0.5 MiB of JSON facts.
+const MAX_SUBMIT_BODY_BYTES: usize = 48 * 1024 * 1024;
 const RATE_WINDOW: Duration = Duration::from_secs(300);
 const MAX_FAILS_PER_IP: usize = 5;
 const MAX_FAILS_GLOBAL: usize = 20;
@@ -215,6 +218,16 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     if tok.is_empty() { None } else { Some(tok) }
 }
 
+/// Workers that record older telemetry would only add wrong stats, so they get no work.
+fn reject_outdated(telemetry_version: i64) -> Option<Response> {
+    (telemetry_version < TELEMETRY_VERSION).then(|| {
+        err_response(
+            StatusCode::UPGRADE_REQUIRED,
+            "This worker records outdated telemetry. Update your worker and start it again.",
+        )
+    })
+}
+
 fn err_response(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
 }
@@ -253,7 +266,8 @@ async fn authorize_worker(auth: &Arc<WorkerAuth>, headers: &HeaderMap) -> Result
 pub fn router() -> Router<AppState> {
     let submit_route = Router::new()
         .route("/api/worker/submit", post(worker_submit))
-        .layer(DefaultBodyLimit::max(MAX_SUBMIT_BODY_BYTES));
+        .layer(DefaultBodyLimit::max(MAX_SUBMIT_BODY_BYTES))
+        .layer(RequestDecompressionLayer::new());
 
     Router::new()
         .route("/api/worker/claim", post(worker_claim))
@@ -274,6 +288,9 @@ async fn worker_claim(
     }
     if req.worker_id.trim().is_empty() {
         return err_response(StatusCode::BAD_REQUEST, "workerId is required.");
+    }
+    if let Some(res) = reject_outdated(req.telemetry_version) {
+        return res;
     }
     match db::claim_replay_batch(&state.pool, &req, state.worker_auth.global_max_req_per_10s).await
     {
@@ -318,13 +335,16 @@ async fn worker_submit(
     if req.worker_id.trim().is_empty() {
         return err_response(StatusCode::BAD_REQUEST, "workerId is required.");
     }
+    if let Some(res) = reject_outdated(req.telemetry_version) {
+        return res;
+    }
     if req.results.len() > 250 {
         return err_response(
             StatusCode::BAD_REQUEST,
             "Batch too large (max 250 matches per submit).",
         );
     }
-    match db::submit_replay_results(&state.pool, &req).await {
+    match db::submit_replay_results(&state.pool, req).await {
         Ok(resp) => {
             state.cache.invalidate_key(REPLAY_STATUS_CACHE_KEY).await;
             (StatusCode::OK, Json(resp)).into_response()
@@ -483,6 +503,50 @@ mod tests {
             .unwrap();
         assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
 
+        // A worker from before telemetry v3 gets no work and cannot submit.
+        for (uri, body) in [
+            ("/api/worker/claim", r#"{"workerId":"old"}"#),
+            ("/api/worker/submit", r#"{"workerId":"old","results":[]}"#),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .header("authorization", "Bearer primary-secret")
+                        .header("x-real-ip", "198.51.100.9")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UPGRADE_REQUIRED);
+        }
+
+        // Submissions may be gzip-compressed.
+        let zipped = crate::replay_facts::pack(
+            &json!({ "workerId": "w3", "telemetryVersion": 3, "results": [] }),
+        )
+        .unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/worker/submit")
+                    .header("content-type", "application/json")
+                    .header("content-encoding", "gzip")
+                    .header("authorization", "Bearer primary-secret")
+                    .header("x-real-ip", "198.51.100.9")
+                    .body(Body::from(zipped))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
         // Different IP with secondary rotation token succeeds
         let ok_res = app
             .oneshot(
@@ -493,7 +557,7 @@ mod tests {
                     .header("authorization", "Bearer secondary-secret")
                     .header("x-real-ip", "198.51.100.8")
                     .body(Body::from(
-                        r#"{"workerId":"w2","label":"helper-1","concurrency":4}"#,
+                        r#"{"workerId":"w2","telemetryVersion":3,"label":"helper-1","concurrency":4}"#,
                     ))
                     .unwrap(),
             )

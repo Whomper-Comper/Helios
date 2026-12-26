@@ -27,7 +27,12 @@ async fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    let is_local_cli = args.iter().any(|a| a == "--tuner" || a == "--replay");
+    let is_local_cli = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--tuner" | "--replay" | "--requeue-outdated" | "--rederive-features"
+        )
+    });
     if !is_local_cli && let Err(msg) = OpenFrontAuth::from_env() {
         error!(error = %msg, "FATAL: mandatory OpenFront API authentication missing or invalid");
         std::process::exit(1);
@@ -145,6 +150,28 @@ async fn main() {
             matches_scrubbed = summary.matches_scrubbed,
             nations_updated = summary.nations_updated,
             "recently-deleted players purge complete"
+        );
+        return;
+    }
+
+    if args.iter().any(|a| a == "--requeue-outdated") {
+        let requeued = db::requeue_outdated_matches(&pool)
+            .await
+            .expect("failed to requeue outdated matches");
+        info!(
+            requeued,
+            "matches recorded before telemetry v3 are pending again"
+        );
+        return;
+    }
+
+    if args.iter().any(|a| a == "--rederive-features") {
+        let (matches, rows) = db::rederive_features(&pool)
+            .await
+            .expect("failed to re-derive features");
+        info!(
+            matches,
+            rows, "features re-derived from stored replay facts"
         );
         return;
     }

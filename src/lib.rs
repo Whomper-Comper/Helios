@@ -7,6 +7,7 @@ pub mod elo;
 pub mod elo_v2;
 pub mod ingest;
 pub mod openfront;
+pub mod replay_facts;
 pub mod tuner;
 pub mod worker_api;
 
