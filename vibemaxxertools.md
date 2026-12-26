@@ -1,6 +1,6 @@
 # Vibemaxxer Tools Context (`Vibecode-QOL`)
 
-> **Mandatory First Step (Temporary Workflow):** Do **not** assume Vibemaxxer (`Vibecode-QOL`) tools are on `PATH` or at any fixed/hardcoded path. **Ask the user every time where their Vibemaxxer tools are located** before running `tesla`, `radiant`, `pharos`, `magnetar`, `finish-push`, `antigravity-sync`, `czkawka-lite-cli`, or `ant`. *(A permanent portable lookup fix will be added later.)*
+> **First step:** Check whether the tools are on `PATH` (`Get-Command tesla,radiant,pharos,magnetar,finish-push,ant` or `command -v tesla`) and use them from there. `finish-push` and `vibemaxxer` are `.cmd` shims: on Windows, run them from PowerShell, not Git Bash. Ask the user where they are **only if they are missing**. Do not skip them silently.
 >
 > Once the user provides the location (`<VIBEMAXXER_ROOT>` / `<VIBEMAXXER_BIN>`), invoke the tools from there and consult `<VIBEMAXXER_ROOT>/docs/USING-VIBEMAXXER.md` if full flag details are needed. If Vibemaxxer is unavailable on the current machine, use the standard Rust/Git/JS fallbacks in the table below.
 
@@ -8,7 +8,7 @@ Always pass `--json` when parsing structured CLI output to minimize token usage.
 
 ## 1. Task -> Tool Quick Router
 
-*(Ask the user where the Vibemaxxer binaries/scripts live first, then run from that location.)*
+*(Run from `PATH`; ask for the location only if a tool is missing.)*
 
 | Goal | Vibemaxxer Command | Standard Fallback (No Vibemaxxer) | Mutates Disk/Git? |
 | :--- | :--- | :--- | :---: |
@@ -36,7 +36,7 @@ Always pass `--json` when parsing structured CLI output to minimize token usage.
 
 ## 2. Core CLI Notes
 
-* **Location Policy:** Never hardcode a directory or rely blindly on `PATH`. Ask the user where the Vibemaxxer binaries (`tesla`, `radiant`, `pharos`, `magnetar`, `finish-push`, `antigravity-sync`, `czkawka-lite-cli`) and `ant` runtime are located at the start of any task that uses them.
+* **Location Policy:** Never hardcode a directory. Check `PATH` for the binaries (`tesla`, `radiant`, `pharos`, `magnetar`, `finish-push`, `antigravity-sync`, `czkawka-lite-cli`) and the `ant` runtime, and ask the user only when one is missing.
 * **Tesla (`tesla`)**: Multi-stack test runner, static hygiene scanner, and log compactor (`run`, `hygiene`, `detect`, `init`, `roll`, `log-stats`). Auto-strips ANSI, folds external stack frames, collapses repeats into `[xN]`, mechanically blocks Rule 3 EXE builders, and kills hung trees via Windows Job Objects. Inline suppression: `// tesla:ignore`.
 * **Radiant (`radiant`)**: `.gitignore`-aware repo mapper (`map`), Git diff summary (`diff`), parallel multi-repo sentinel (`watch`), and Rule 8 handoff generator (`trail`).
 * **Pharos (`pharos`)**: 100% read-only diagnostics (`env`, `sync-status`, `doctor`, `tokens`). Never prints or stores secret values.
@@ -48,7 +48,7 @@ Always pass `--json` when parsing structured CLI output to minimize token usage.
 * **Rule 2 (GitHub Push):** Local commits allowed; push only when explicitly asked. `"work is finished"` runs full ship flow (final EXE if applicable + `docs-sync` + `finish-push push --clean-builds`, still asking before logs/worktrees).
 * **Rule 3 (EXE Gate):** Never run release `.exe` builders locally unless explicitly requested.
 * **Rule 5 (`docs-sync`):** Update `README.md`, relevant docs, and project `AGENTS.md` before every push.
-* **Rule 7 (ANT Default):** Prefer `ant` for JS/TS scripts when available (ask user for its location first) instead of Node/Bun/Deno unless blocked.
+* **Rule 7 (ANT Default):** Prefer `ant` for JS/TS scripts when available (check `PATH` first) instead of Node/Bun/Deno unless blocked.
 * **Rule 8 (`session-handoff`):** Write/update `HANDOFF.md`, auto-delete only Tier A session temps, and list Tier B uncertain files in `Delete-Request` (never delete without approval).
 * **Rule 12 (Windows PS 5.1 & Browser):** On Windows PowerShell 5.1, use `;` + `$LASTEXITCODE` (no `&&`/`||`); prefer Firefox for local UI previews when available.
 * **Rule 15 Override (HvN Elo):** `HvN Elo` explicitly overrides the global flat-black rule in [AGENTS.md](./AGENTS.md) to use the Midnight Liquid-Glass & Balatro Shader aesthetic.
