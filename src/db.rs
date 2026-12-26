@@ -197,7 +197,7 @@ pub async fn ingest_match(pool: &SqlitePool, parsed: &ParsedMatch) -> Result<boo
         return Ok(false);
     }
 
-    apply_match_in_tx(&mut tx, parsed, None).await?;
+    apply_match_in_tx(&mut tx, parsed, None, elo_v2::active_config()).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -705,9 +705,15 @@ pub async fn player_handles(
 }
 
 pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx::Error> {
+    replay_all_matches_v2(pool, elo_v2::active_config()).await
+}
+
+async fn replay_all_matches_v2(
+    pool: &SqlitePool,
+    cfg: &WeightsConfig,
+) -> Result<ReplaySummary, sqlx::Error> {
     let mut tx = begin_write(pool).await?;
-    let cfg = elo_v2::active_config();
-    let elo_version = elo_v2::active_elo_version();
+    let elo_version = cfg.elo_version.as_str();
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let match_order = sqlx::query(
@@ -756,6 +762,16 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
     sqlx::query("DELETE FROM ai_nations")
         .execute(&mut *tx)
         .await?;
+
+    // A player whose matches are not verified yet has no row, but may still own feature rows: their
+    // id must never go to someone else.
+    let used_ids: i64 = sqlx::query_scalar(
+        "SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'players'), 0),
+                    COALESCE((SELECT MAX(player_id) FROM player_features), 0))",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    max_existing_player_id = max_existing_player_id.max(used_ids);
 
     let mut nations_by_tag: HashMap<String, i64> = HashMap::new();
     let mut players_by_ext: HashMap<String, ReplayV2Player> = HashMap::new();
@@ -861,6 +877,10 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
             };
 
             let active_humans = contributions.iter().filter(|c| !c.is_afk).count();
+            // Counts once its replay is verified; until then it changes no rating.
+            let waiting = elo_mode == EloMode::Lite
+                && !cfg.rate_unverified
+                && elo_v2::is_eligible(&meta, active_humans, cfg);
             let match_day = utc_day_str(&parsed.started_at);
             let size_bucket = elo_v2::lobby_size_bucket(active_humans);
             let offset_key = (match_day.clone(), parsed.difficulty.clone(), size_bucket);
@@ -895,7 +915,11 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
                 contributions,
             };
             let deltas = elo_v2::rate_match(&rate_input, &current_ratings, lobby_offset, cfg);
-            let rating_swing = elo_v2::format_rating_swing(&deltas);
+            let rating_swing = if waiting {
+                elo_v2::PENDING_SWING.to_string()
+            } else {
+                elo_v2::format_rating_swing(&deltas)
+            };
             let any_rated = deltas.iter().any(|d| d.rated);
 
             sqlx::query(
@@ -921,6 +945,11 @@ pub async fn replay_all_matches(pool: &SqlitePool) -> Result<ReplaySummary, sqlx
             .bind(*match_id)
             .execute(&mut *tx)
             .await?;
+
+            if waiting {
+                unrated_matches += 1;
+                continue;
+            }
 
             let human_avg_rating = if current_ratings.is_empty() {
                 cfg.initial_rating
@@ -2436,11 +2465,11 @@ async fn apply_match_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     parsed: &ParsedMatch,
     existing_match_id: Option<i64>,
+    cfg: &WeightsConfig,
 ) -> Result<(), sqlx::Error> {
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut touched_nations: HashSet<i64> = HashSet::new();
-    let cfg = elo_v2::active_config();
-    let elo_version = elo_v2::active_elo_version();
+    let elo_version = cfg.elo_version.as_str();
 
     // 1. Load existing player state for participants.
     let mut existing_ids: HashMap<String, (Option<i64>, Option<i64>, V2PlayerRatingState)> =
@@ -2530,6 +2559,10 @@ async fn apply_match_in_tx(
     };
 
     let active_humans = contributions.iter().filter(|c| !c.is_afk).count();
+    // Counts once its replay is verified; until then it changes no rating.
+    let waiting = elo_mode == EloMode::Lite
+        && !cfg.rate_unverified
+        && elo_v2::is_eligible(&meta, active_humans, cfg);
     let match_day = utc_day_str(&parsed.started_at);
     let size_bucket = elo_v2::lobby_size_bucket(active_humans);
     let lobby_offset =
@@ -2541,7 +2574,11 @@ async fn apply_match_in_tx(
         contributions,
     };
     let deltas = elo_v2::rate_match(&rate_input, &current_ratings, lobby_offset, cfg);
-    let rating_swing = elo_v2::format_rating_swing(&deltas);
+    let rating_swing = if waiting {
+        elo_v2::PENDING_SWING.to_string()
+    } else {
+        elo_v2::format_rating_swing(&deltas)
+    };
     let any_rated = deltas.iter().any(|d| d.rated);
 
     // 3. Insert or update `matches` row (always persisted with full raw_json for replay).
@@ -2603,6 +2640,10 @@ async fn apply_match_in_tx(
         .await?;
         res.last_insert_rowid()
     };
+
+    if waiting {
+        return Ok(());
+    }
 
     // 3b. Persist per-name AI Nation standings and match history when `info.tribes` is present.
     if !parsed.ai_nations.is_empty() {
@@ -6691,6 +6732,9 @@ pub async fn get_match_detail(
         if parsed.is_modded_rules {
             unrated_reason = "Unrated lobby (modded game rules enabled).";
         }
+        if m_row.rating_swing == elo_v2::PENDING_SWING {
+            unrated_reason = "Not rated yet. This match counts once its replay is verified.";
+        }
         for p in parsed.participants {
             participants.push(MatchParticipantDetail {
                 external_id: p.external_id,
@@ -7768,6 +7812,96 @@ mod tests {
         let summary = replay_all_matches(&pool).await.unwrap();
         assert_eq!(summary.ai_nations, 2);
         assert_eq!(summary.rated_matches, 1);
+    }
+
+    #[tokio::test]
+    async fn only_verified_matches_change_ratings() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let cfg = WeightsConfig::default();
+        assert!(!cfg.rate_unverified);
+        let raw = |game: &str, a: &str, b: &str, start: i64| {
+            let player = |id: &str| {
+                format!(
+                    r#"{{ "clientID": "c{id}", "username": "{id}", "team": "Humans", "publicID": "{id}", "stats": {{ "attacks": ["600000","100000","0"], "conquests": ["0","2","3"], "tiles": ["50000"], "finalTiles": "40000", "peakTroops": "500000", "gold": ["250000","50000","120000","0","0","0"] }} }}"#
+                )
+            };
+            format!(
+                r#"{{ "gitCommit": "commitA", "info": {{ "gameID": "{game}", "num_turns": 3000,
+                    "config": {{ "gameMap": "World", "difficulty": "Hard", "maxPlayers": 10 }},
+                    "tribes": [{{ "name": "ROYS" }}], "players": [{}, {}],
+                    "start": {start}, "end": {}, "duration": 300, "winner": ["team", "Humans"] }} }}"#,
+                player(a),
+                player(b),
+                start + 300_000
+            )
+        };
+        for (game, a, b, start) in [
+            ("gDone", "pubA", "pubB", 1_793_500_000_000),
+            ("gWaits", "pubB", "pubC", 1_793_600_000_000),
+        ] {
+            let parsed = openfront::parse_game_detail(&raw(game, a, b, start), None).unwrap();
+            let mut tx = begin_write(&pool).await.unwrap();
+            apply_match_in_tx(&mut tx, &parsed, None, &cfg)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let count = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        // New matches are stored, but nobody gets a rating from them yet.
+        assert_eq!(
+            count("SELECT COUNT(*) FROM matches WHERE rating_swing = 'Pending'").await,
+            2
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM players").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM ai_nations").await, 0);
+        let detail = get_match_detail(&pool, "gWaits").await.unwrap().unwrap();
+        assert!(!detail.summary.rated);
+        assert!(detail.summary.unrated_reason.unwrap().contains("verified"));
+
+        let req = WorkerSubmitRequest {
+            worker_id: "w1".to_string(),
+            telemetry_version: TELEMETRY_VERSION,
+            matches_per_min: None,
+            results: vec![SubmittedMatchResult {
+                game_id: "gDone".to_string(),
+                status: "verified".to_string(),
+                error: None,
+                facts: Some(Box::new(replay_facts::test_facts(
+                    "gDone",
+                    &["pubA", "pubB"],
+                ))),
+            }],
+        };
+        assert_eq!(submit_replay_results(&pool, req).await.unwrap().accepted, 1);
+
+        // An id that feature rows still use is not given to another player.
+        sqlx::query("UPDATE player_features SET player_id = 500 WHERE public_id = 'pubA'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let summary = replay_all_matches_v2(&pool, &cfg).await.unwrap();
+            assert_eq!((summary.rated_matches, summary.players), (1, 2));
+            assert_eq!(
+                count("SELECT COUNT(*) FROM players WHERE external_id = 'pubC'").await,
+                0
+            );
+            assert_eq!(count("SELECT MIN(id) FROM players").await, 501);
+            assert_eq!(count("SELECT MAX(games_played) FROM players").await, 1);
+            assert_eq!(count("SELECT games_played FROM ai_nations").await, 1);
+            assert_eq!(
+                count("SELECT COUNT(*) FROM matches WHERE elo_mode = 'full' AND rating_swing <> 'Pending'").await,
+                1
+            );
+        }
     }
 
     #[tokio::test]

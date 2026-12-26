@@ -38,6 +38,9 @@ pub struct WeightsConfig {
     pub min_active_humans: usize,
     pub min_duration_secs: i64,
     pub skip_modded_rules: bool,
+    /// Also rate matches whose replay is not verified yet, from the summary stats alone. Off: only
+    /// verified matches change a rating.
+    pub rate_unverified: bool,
     pub min_clan_players: i64,
     pub clan_active_days: i64,
 
@@ -144,6 +147,7 @@ impl Default for WeightsConfig {
             min_active_humans: 2,
             min_duration_secs: 120,
             skip_modded_rules: true,
+            rate_unverified: false,
             min_clan_players: 11,
             clan_active_days: 30,
 
@@ -308,6 +312,7 @@ impl WeightsConfig {
             min_active_humans: env_usize("ELO_MIN_ACTIVE_HUMANS", base.min_active_humans).max(2),
             min_duration_secs: env_i64("ELO_MIN_DURATION_SECS", base.min_duration_secs).max(0),
             skip_modded_rules: env_bool("ELO_SKIP_MODDED_RULES", base.skip_modded_rules),
+            rate_unverified: env_bool("ELO_RATE_UNVERIFIED", base.rate_unverified),
             min_clan_players: env_i64("MIN_CLAN_PLAYERS", base.min_clan_players).max(1),
             clan_active_days: env_i64("CLAN_ACTIVE_DAYS", base.clan_active_days).max(0),
             ..base
@@ -362,7 +367,16 @@ pub fn init_active_config(toml_override: Option<&str>) -> Result<&'static Weight
 
 /// Global process-wide Elo configuration.
 pub fn active_config() -> &'static WeightsConfig {
-    ACTIVE_CONFIG.get_or_init(WeightsConfig::from_env)
+    ACTIVE_CONFIG.get_or_init(|| {
+        let cfg = WeightsConfig::from_env();
+        // Most unit tests rate short summary-only fixtures; the verified-only rule has its own.
+        #[cfg(test)]
+        let cfg = WeightsConfig {
+            rate_unverified: true,
+            ..cfg
+        };
+        cfg
+    })
 }
 
 /// Active Elo formula version string (default `hvn-elo-v2`).
@@ -1157,6 +1171,16 @@ pub fn compute_lite_warship_effectiveness(
     raw_impact * eff_factor + 0.25 * warships_built.min(raw_impact)
 }
 
+/// Whether a match counts for ratings at all: long enough, enough active humans, standard rules.
+pub fn is_eligible(meta: &MatchMeta, active_humans: usize, w: &WeightsConfig) -> bool {
+    meta.duration_secs >= w.min_duration_secs
+        && active_humans >= w.min_active_humans
+        && !(w.skip_modded_rules && meta.is_modded_rules)
+}
+
+/// `rating_swing` of an eligible match that waits for its replay to be verified.
+pub const PENDING_SWING: &str = "Pending";
+
 /// Apply the `hvn-elo-v2` outer chronological rating equation to a single match (Section 1.3).
 pub fn rate_match(
     input: &RateMatchInput,
@@ -1173,9 +1197,8 @@ pub fn rate_match(
         .collect();
     let active_humans = active_indices.len();
 
-    let is_rated = input.meta.duration_secs >= w.min_duration_secs
-        && active_humans >= w.min_active_humans
-        && !(w.skip_modded_rules && input.meta.is_modded_rules);
+    let is_rated = is_eligible(&input.meta, active_humans, w)
+        && (input.mode == EloMode::Full || w.rate_unverified);
 
     if !is_rated {
         return input
@@ -1891,7 +1914,10 @@ mod tests {
 
     #[test]
     fn test_7_daily_offsets_cap_swing_anon_identical_and_lite_fallback_clean() {
-        let w = WeightsConfig::default();
+        let w = WeightsConfig {
+            rate_unverified: true,
+            ..Default::default()
+        };
 
         // Daily offset never exceeds +/- 6.0 per day
         let res = compute_next_day_offset(0.0, 2, 100, 70, 100, &w);

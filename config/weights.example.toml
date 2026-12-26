@@ -7,6 +7,8 @@ elo_version = "hvn-elo-v2"
 min_active_humans = 2
 min_duration_secs = 120
 skip_modded_rules = true
+# false: a match changes ratings only after its replay is verified.
+rate_unverified = false
 min_clan_players = 11
 
 # Outer Rating Equation

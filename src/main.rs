@@ -404,6 +404,8 @@ mod tests {
     use tower::ServiceExt;
 
     async fn test_app() -> (axum::Router, sqlx::SqlitePool) {
+        // The sample matches have no replay, so rate them from their summary.
+        elo_v2::init_active_config(Some("rate_unverified = true")).unwrap();
         let pool = db::init_pool("sqlite::memory:").await.unwrap();
         let cache = Arc::new(ResponseCache::default());
         let admin = Arc::new(AdminAuth::for_tests("admin", "test-pass-123"));

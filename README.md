@@ -72,7 +72,7 @@ Settings are read from the process environment, optionally loaded from a `.env` 
 | `CLAN_ACTIVE_DAYS` | `30` | Days since a member's last rated match for them to count as active (`0` = no window) |
 | `HVN_WEIGHTS_PATH` | `config/weights.private.toml` | Optional TOML file overriding `hvn-elo-v2` weights (gitignored; see `config/weights.example.toml`). An invalid file, or a missing file named here, stops startup |
 | `REPLAY_WORKER_BUNDLE_PATH` | `data/worker-bundle.tar.gz` | Archive served to remote workers at `/api/worker/bundle` |
-| `ELO_VERSION`, `ELO_MIN_DURATION_SECS`, `ELO_MIN_ACTIVE_HUMANS`, `ELO_SKIP_MODDED_RULES` | see `src/elo_v2.rs` | Which matches v2 rates. All other `ELO_*` variables only affect the legacy v1 formula in the tuner |
+| `ELO_VERSION`, `ELO_MIN_DURATION_SECS`, `ELO_MIN_ACTIVE_HUMANS`, `ELO_SKIP_MODDED_RULES`, `ELO_RATE_UNVERIFIED` (default `false`) | see `src/elo_v2.rs` | Which matches v2 rates. All other `ELO_*` variables only affect the legacy v1 formula in the tuner |
 | `REPLAY_WORKER_TOKEN_SHA256`, `REPLAY_WORKER_TOKEN_2_SHA256`, `REPLAY_GLOBAL_MAX_REQ_PER_10S` | unset (`503`) / `90` | Fail-closed coordinator Bearer hashes (supports rotation) & shared OpenFront API req/10s worker budget |
 | `REPLAY_SERVER_URL`, `REPLAY_WORKER_TOKEN`, `WORKER_LABEL`, `WORKER_MODE`, `WORKER_CONCURRENCY`, `WORKER_MAX_WORKTREES` | see `.env.example` | Distributed worker/tether connection, `live-edge`/`backfill` mode, memory-aware concurrency, and worktree LRU cap |
 | `FEATURE_ARCHIVE_ENABLED` | `false` | Opt-in archival of >30-day `elo_mode='full'` `player_features` (keep `false` to re-run weight tweaks via `--replay` without re-backfilling) |
@@ -86,6 +86,8 @@ Settings are read from the process environment, optionally loaded from a `.env` 
 | `hvn-elo --requeue-outdated` | Queue every match simulated before telemetry v3 again. Old features stay until they are replaced. Back up first |
 | `hvn-elo --rederive-features` | Recalculate features from stored facts after a formula change. No simulation |
 | `hvn-elo --calibrate [--out FILE]` | Fit the v2 weights on older matches and test them on newer ones. Writes the file only if they predict unseen matches better. Only reads the database; needs 3,000 matches with v3 telemetry |
+
+**Only verified matches count.** A new match is stored as `Pending` and changes no rating until its replay is verified and `--replay` has run. Players without a verified match are not listed yet. `ELO_RATE_UNVERIFIED=true` also rates the others from their summary stats.
 
 `hvn-elo-rerate.timer` can run `--replay` every night after the backup. It is installed but **off**; turn it on with `systemctl enable --now hvn-elo-rerate.timer`.
 
