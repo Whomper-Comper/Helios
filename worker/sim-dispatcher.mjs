@@ -113,7 +113,7 @@ function parseCliArgs(argv) {
     cpuDuty: Number(process.env.WORKER_CPU_DUTY || 0),
     cooldownMs: Number(process.env.WORKER_COOLDOWN_MS || 0),
     saveDesyncSamples: String(process.env.WORKER_SAVE_DESYNC_SAMPLES || 'true').toLowerCase() !== 'false',
-    matchTimeoutMs: Number(process.env.WORKER_MATCH_TIMEOUT_MS || 480_000),
+    matchTimeoutMs: Number(process.env.WORKER_MATCH_TIMEOUT_MS || 1_800_000),
     progressStallMs: Number(process.env.WORKER_PROGRESS_STALL_MS || 180_000),
     recycleAfter: Number(process.env.WORKER_RECYCLE_AFTER || 300),
     maxRssMb: Number(process.env.WORKER_MAX_RSS_MB || Math.max(1024, Math.floor(totalMb * 0.55))),
@@ -747,7 +747,7 @@ export class ReplayDispatcher {
   runSlotTask(slot, task) {
     return new Promise((resolve, reject) => {
       let settled = false;
-      const hardTimeoutMs = Math.max(60_000, this.opts.matchTimeoutMs || 480_000);
+      const hardTimeoutMs = Math.max(60_000, this.opts.matchTimeoutMs || 1_800_000);
       const stallTimeoutMs = Math.min(hardTimeoutMs, Math.max(45_000, this.opts.progressStallMs || 180_000));
 
       const hardTimer = setTimeout(() => {

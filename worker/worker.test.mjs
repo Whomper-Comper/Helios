@@ -175,3 +175,19 @@ test('classifyBuildError treats unverified/transient checkouts as transient and 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('attacks sent in the tick that ends the spawn phase are counted', async () => {
+  const { ReplayFactsRecorder, FLOWS } = await import('./replay-facts.ts');
+  const player = {
+    numTilesOwned: () => 52, troops: () => 1000, gold: () => 0n, outgoingAttacks: () => [{ troops: () => 700 }], units: () => []
+  };
+  const human = { player, cur: FLOWS.map(() => 5), state: { tiles: [], tilesMax: [], troops: [], max: [], gold: [] } };
+  const recorder = Object.assign(Object.create(ReplayFactsRecorder.prototype), {
+    now: 201, humans: [human], global: {}, indexPlayers() {}, opts: { UnitType: { TransportShip: 'Transport' } }
+  });
+  recorder.start();
+  const kept = FLOWS.filter((_, i) => human.cur[i] === 5);
+  // Everything else is already part of the opening balance.
+  assert.deepEqual(kept, ['intents', 'atkSentN', 'atkSentB', 'atkSentH', 'atkSentT', 'atkCancel']);
+  assert.equal(human.pool, 700);
+});

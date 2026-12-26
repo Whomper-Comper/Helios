@@ -69,7 +69,7 @@ function parseArgs(argv) {
     cpuDuty: Number(process.env.WORKER_CPU_DUTY || 0),
     cooldownMs: Number(process.env.WORKER_COOLDOWN_MS || 0),
     saveDesyncSamples: String(process.env.WORKER_SAVE_DESYNC_SAMPLES || 'true').toLowerCase() !== 'false',
-    matchTimeoutMs: Number(process.env.WORKER_MATCH_TIMEOUT_MS || 480_000),
+    matchTimeoutMs: Number(process.env.WORKER_MATCH_TIMEOUT_MS || 1_800_000),
     progressStallMs: Number(process.env.WORKER_PROGRESS_STALL_MS || 180_000),
     recycleAfter: Number(process.env.WORKER_RECYCLE_AFTER || 300),
     maxRssMb: Number(process.env.WORKER_MAX_RSS_MB || Math.max(1024, Math.floor((os.totalmem() / 1048576) * 0.55))),

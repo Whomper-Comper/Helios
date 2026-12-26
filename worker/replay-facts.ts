@@ -46,6 +46,8 @@ export const FLOWS = [
   'botKills', 'tradeSent', 'tradeArrive', 'tradeRaidGoldCount'
 ] as const;
 export type FlowName = (typeof FLOWS)[number];
+/** Counts that survive the reset at the end of the spawn phase (see `start`). */
+const START_TICK_FLOWS = ['intents', 'atkSentN', 'atkSentB', 'atkSentH', 'atkSentT', 'atkCancel'] as const;
 const F = Object.fromEntries(FLOWS.map((n, i) => [n, i])) as Record<FlowName, number>;
 
 /** Stable unit codes used in events (independent of engine enum strings). */
@@ -1000,9 +1002,10 @@ export class ReplayFactsRecorder {
     for (const h of this.humans) {
       h.start = { tiles: h.player.numTilesOwned(), troops: h.player.troops(), gold: num(h.player.gold()) };
       // Regen and work income of this same tick are already in the opening balance.
-      const intents = h.cur[F.intents];
+      // Attacks sent in it are not part of any balance and stay.
+      const kept = START_TICK_FLOWS.map(f => h.cur[F[f]]);
       h.cur.fill(0);
-      h.cur[F.intents] = intents;
+      START_TICK_FLOWS.forEach((f, i) => (h.cur[F[f]] = kept[i]));
       h.pool = this.fieldTroops(h);
     }
     for (const h of this.humans) for (const k of ['tiles', 'tilesMax', 'troops', 'max', 'gold'] as const) {
