@@ -789,31 +789,45 @@ export async function simulateReplay(
           : undefined;
 
       let actualHash: number | undefined;
-      if (canUseHeadlessFastTick) {
-        if (matchedTurn && Array.isArray(matchedTurn.intents) && matchedTurn.intents.length > 0) {
-          const execsToAdd = executor.createExecs(matchedTurn);
-          if (execsToAdd.length > 0) game.addExecution(...execsToAdd);
+      try {
+        if (canUseHeadlessFastTick) {
+          if (matchedTurn && Array.isArray(matchedTurn.intents) && matchedTurn.intents.length > 0) {
+            const execsToAdd = executor.createExecs(matchedTurn);
+            if (execsToAdd.length > 0) game.addExecution(...execsToAdd);
+          }
+          const { updates, hash } = executeHeadlessTick(expectedHash !== undefined);
+          actualHash = hash;
+          readUpdates(updates);
+        } else if (canUseDirectTick) {
+          latestLegacyComputedHash = undefined;
+          if (matchedTurn) {
+            game.addExecution(...executor.createExecs(matchedTurn));
+          }
+          const updates = game.executeNextTick();
+          game.drainPackedPlayerUpdates();
+          drainUnusedQueues();
+          readUpdates(updates);
+          actualHash = latestLegacyComputedHash;
+        } else {
+          latestLegacyComputedHash = undefined;
+          runner.addTurn(matchedTurn ?? { turnNumber: tick, intents: [] });
+          if (!runner.executeNextTick()) {
+            throw new Error(`OpenFront engine tick failed at turn ${tick}: ${fatalError ?? 'unknown error'}`);
+          }
+          actualHash = latestLegacyComputedHash;
         }
-        const { updates, hash } = executeHeadlessTick(expectedHash !== undefined);
-        actualHash = hash;
-        readUpdates(updates);
-      } else if (canUseDirectTick) {
-        latestLegacyComputedHash = undefined;
-        if (matchedTurn) {
-          game.addExecution(...executor.createExecs(matchedTurn));
-        }
-        const updates = game.executeNextTick();
-        game.drainPackedPlayerUpdates();
-        drainUnusedQueues();
-        readUpdates(updates);
-        actualHash = latestLegacyComputedHash;
-      } else {
-        latestLegacyComputedHash = undefined;
-        runner.addTurn(matchedTurn ?? { turnNumber: tick, intents: [] });
-        if (!runner.executeNextTick()) {
-          throw new Error(`OpenFront engine tick failed at turn ${tick}: ${fatalError ?? 'unknown error'}`);
-        }
-        actualHash = latestLegacyComputedHash;
+      } catch (err: any) {
+        // Every client reports state hashes while a match runs. Without a single one, the engine
+        // crashed for the players as well: there is no match to replay, and retrying cannot help.
+        const played = sparseTurns.some(t => t?.hash !== null && t?.hash !== undefined);
+        if (played || String(err?.message).includes('transient:')) throw err;
+        return {
+          status: 'unsupported',
+          gameId: task.gameId,
+          reason: `never played: OpenFront's engine crashed at turn ${tick} (${err?.message || err})`,
+          elapsedMs: Math.round(performance.now() - startedAt),
+          turnsCount: tick + 1
+        };
       }
 
       recorder.afterTick();

@@ -18,6 +18,11 @@ Facts live in `hvn-elo-facts.db` beside the main database, compressed, one row p
 
 A hook that throws fails the match. It never becomes a silent zero.
 
+Matches nobody played:
+
+- **OpenFront's engine crashed.** If the engine throws and the replay holds no state hash at all, it crashed for the players too. The match becomes `unsupported` with the reason `never played: ...` and is not retried. Known cause: New Zealand's team spawn area ends two columns outside the map (`Invalid coordinates`).
+- **No human ever spawned.** The match is verified, every player counts as AFK, and it is not rated.
+
 ## Features
 
 Unless noted, only events before **garbage time** count: from the point where humans hold 70% of the land, or fewer than two nations are left (if there ever were two), and at the latest at 85% of the match. "Nation" never includes tribes (bots). A human's **front** means touching a living nation.

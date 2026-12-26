@@ -54,7 +54,15 @@ loadDotEnvIfPresent(path.join(REPO_ROOT, '.env'));
 /** Memory this process may use: the container limit when there is one, else the machine's RAM. */
 export function memoryLimitMb(readFile = f => fs.readFileSync(f, 'utf8')) {
   let limit = os.totalmem() / 1048576;
-  for (const f of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+  const files = ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'];
+  try {
+    // A systemd service (MemoryMax=) has its limit in its own group, not in the root one.
+    const own = /^0::(\/.+)$/m.exec(readFile('/proc/self/cgroup'));
+    if (own) files.push(`/sys/fs/cgroup${own[1]}/memory.max`);
+  } catch {
+    // not Linux
+  }
+  for (const f of files) {
     try {
       const v = Number(readFile(f).trim());
       if (Number.isFinite(v) && v > 0) limit = Math.min(limit, v / 1048576);
@@ -68,6 +76,15 @@ export function memoryLimitMb(readFile = f => fs.readFileSync(f, 'utf8')) {
 /** One thread per CPU for a machine that does nothing else, if the memory allows it. */
 export function dedicatedConcurrency(cpus, limitMb) {
   return Math.max(1, Math.min(64, cpus, Math.floor((limitMb * 0.85 - 500) / 700)));
+}
+
+/**
+ * Threads an autoscaled worker needs: enough to finish what waits in about ten minutes, up to
+ * `max`, and none when nothing waits.
+ */
+export function autoscaleThreads(waiting, avgSimMs, max, drainMs = 600_000) {
+  if (waiting <= 0) return 0;
+  return Math.max(1, Math.min(max, Math.ceil((waiting * avgSimMs) / drainMs)));
 }
 
 export function computeMemoryAwareConcurrency(explicitVal, { quiet = false, spread = false, dedicated = false } = {}) {
@@ -104,6 +121,9 @@ function parseCliArgs(argv) {
     ownApiKey: String(process.env.OPENFRONT_SHARED_KEY || 'true').toLowerCase() === 'false',
     prebuiltOnly: String(process.env.WORKER_PREBUILT_ONLY || 'false').toLowerCase() === 'true',
     dedicated: String(process.env.WORKER_DEDICATED || 'false').toLowerCase() === 'true',
+    autoscale: String(process.env.WORKER_AUTOSCALE || 'false').toLowerCase() === 'true',
+    restAfterMs: Math.max(0, Number(process.env.WORKER_REST_AFTER_SECS || 120)) * 1000,
+    restPollMs: Math.max(5, Number(process.env.WORKER_REST_POLL_SECS || 30)) * 1000,
     maxRuntimeSecs: Number(process.env.WORKER_MAX_RUNTIME_SECS || 0),
     runOnce: false,
     isLocalVm: String(process.env.WORKER_IS_LOCAL_VM || 'false').toLowerCase() === 'true',
@@ -136,6 +156,7 @@ function parseCliArgs(argv) {
     else if (a === '--own-api-key') opts.ownApiKey = true;
     else if (a === '--prebuilt-only') opts.prebuiltOnly = true;
     else if (a === '--dedicated') opts.dedicated = true;
+    else if (a === '--autoscale') opts.autoscale = true;
     else if (a === '--max-runtime-secs' && argv[i + 1]) opts.maxRuntimeSecs = Number(argv[++i]);
     else if (a === '--once') opts.runOnce = true;
     else if (a === '--local-vm') opts.isLocalVm = true;
@@ -473,6 +494,11 @@ export class ReplayDispatcher {
       spread: this.spread,
       dedicated: this.dedicated
     });
+    // Autoscaling moves targetConcurrency between 0 (resting) and this many threads.
+    this.maxThreads = this.targetConcurrency;
+    this.avgSimMs = 60_000;
+    this.idleSince = Date.now();
+    if (opts.autoscale) this.targetConcurrency = 0;
     this.maxReqCap = Math.min(opts.ownApiKey ? 180 : 120, Math.max(4, Number(opts.maxReqPer10s) || 70));
     this.pendingCooldownReportMs = 0;
 
@@ -616,11 +642,39 @@ export class ReplayDispatcher {
 
   adjustConcurrency(delta) {
     const maxCpus = Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length);
+    if (this.opts.autoscale) {
+      this.maxThreads = Math.max(1, Math.min(maxCpus, this.maxThreads + delta));
+      console.log(`[sim-dispatcher] autoscaling up to ${this.maxThreads} thread(s)`);
+      this.autoscale();
+      return this.maxThreads;
+    }
     this.targetConcurrency = Math.max(1, Math.min(maxCpus, this.targetConcurrency + delta));
     console.log(`[sim-dispatcher] target concurrency -> ${this.targetConcurrency}`);
     this.syncWorkerSlots();
     this.notifyPipeline();
     return this.targetConcurrency;
+  }
+
+  /** Match the threads to the work. Threads that are not needed end and free their memory. */
+  autoscale() {
+    if (!this.opts.autoscale || this.stopping || this.draining) return;
+    // Only matches this worker could claim count: others may wait for an engine it cannot run.
+    const own = this.inFlightGameIds.size;
+    const waiting = own > 0 ? Math.max(own, this.totals.pendingTotal) : 0;
+    let want = autoscaleThreads(waiting, this.avgSimMs, this.maxThreads);
+    // Grow at any time, shrink only to rest: restarting threads halfway costs more than it saves.
+    if (want > 0) want = Math.max(want, Math.min(this.targetConcurrency, this.maxThreads));
+    if (want > 0) this.idleSince = Date.now();
+    else if (Date.now() - this.idleSince < this.opts.restAfterMs) return;
+    if (want === this.targetConcurrency) return;
+    this.targetConcurrency = want;
+    console.log(
+      want > 0
+        ? `[sim-dispatcher] autoscale: ${waiting} waiting -> ${want} thread(s)`
+        : '[sim-dispatcher] autoscale: nothing to do, resting'
+    );
+    this.syncWorkerSlots();
+    this.notifyPipeline();
   }
 
   /** Finish the running matches, take no new ones, and give everything else back. */
@@ -970,6 +1024,7 @@ export class ReplayDispatcher {
   async runClaimerLoop() {
     let claimedOnce = false;
     while (!this.stopping && !this.draining) {
+      this.autoscale();
       if (this.paused || Date.now() < this.breakerUntil) {
         const left = this.paused ? 2_000 : this.breakerUntil - Date.now();
         await this.waitForPipeline(Math.max(5, Math.min(2_000, left)));
@@ -1037,7 +1092,8 @@ export class ReplayDispatcher {
           this.notifyPipeline();
           return;
         }
-        await this.waitForPipeline(this.opts.pollMs);
+        const resting = this.opts.autoscale && this.targetConcurrency === 0;
+        await this.waitForPipeline(resting ? this.opts.restPollMs : this.opts.pollMs);
         continue;
       }
 
@@ -1213,6 +1269,7 @@ export class ReplayDispatcher {
         this.activeSimCount++;
         if (heavy) this.activeHeavySimCount++;
         const wantDesyncBuffer = this.wantDesyncSample(commit);
+        const simStart = Date.now();
         try {
           const result = await this.runSlotTask(slot, {
             gameId: item.gameId,
@@ -1223,6 +1280,7 @@ export class ReplayDispatcher {
             dutyStaggerMs: this.cpuDuty < 100 ? ((slot.id * 19) % 100) : 0
           });
           slot.jobsRun += 1;
+          this.avgSimMs += (Date.now() - simStart - this.avgSimMs) / 10;
           this.noteDownloadOk('map');
           slot.lastWorktreePath = worktreePath;
           slot.lastMap = item.map || null;
@@ -1305,9 +1363,10 @@ export class ReplayDispatcher {
   }
 
   async waitForAllSlots() {
-    while (this.workers.length > 0) {
-      const current = [...this.workers];
-      await Promise.all(current.map(s => s.loopPromise));
+    // A resting worker has no threads, but its claimer still looks for new matches.
+    while (this.workers.length > 0 || (this.opts.autoscale && !this.claimerExhausted)) {
+      if (this.workers.length === 0) await this.waitForPipeline(1_000);
+      else await Promise.all(this.workers.map(s => s.loopPromise));
     }
   }
 
@@ -1324,7 +1383,7 @@ export class ReplayDispatcher {
     }
 
     console.log(
-      `[sim-dispatcher] started label=${this.opts.label} mode=${this.opts.mode} backend=${this.opts.serverUrl} concurrency=${this.targetConcurrency} cpuDuty=${this.cpuDuty}% cooldownMs=${this.cooldownMs} maxReq10s=${this.maxReqCap} maxRssMb=${this.opts.maxRssMb} oldGenMb=${this.opts.workerOldGenMb}`
+      `[sim-dispatcher] started label=${this.opts.label} mode=${this.opts.mode} backend=${this.opts.serverUrl} concurrency=${this.opts.autoscale ? `0-${this.maxThreads} (autoscale)` : this.targetConcurrency} cpuDuty=${this.cpuDuty}% cooldownMs=${this.cooldownMs} maxReq10s=${this.maxReqCap} maxRssMb=${this.opts.maxRssMb} oldGenMb=${this.opts.workerOldGenMb}`
     );
 
     const hbTimer = setInterval(() => void this.sendHeartbeat(), 45_000);

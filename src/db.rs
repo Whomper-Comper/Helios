@@ -8328,7 +8328,8 @@ mod tests {
             done.unwrap().unwrap();
         }
         pool.close().await;
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Windows can hold the files a moment longer; leftovers in the temp folder do no harm.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `HVN_DB_COPY=<sqlite url of a disposable copy> HVN_FACTS_DIR=<audit output> \

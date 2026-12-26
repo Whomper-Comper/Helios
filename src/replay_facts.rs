@@ -272,7 +272,15 @@ pub fn validate(f: &MatchFacts, game_id: &str) -> Result<(), String> {
         }
     }
     // Matches can end during the spawn phase, before anyone has troops to grow.
-    if f.num_turns > f.start_tick + f.bucket && f.players.iter().all(|p| p.flow("regen") == 0) {
+    // Humans who never spawned have no land, so nothing to grow either.
+    let anyone_spawned = f
+        .players
+        .iter()
+        .any(|p| p.state.tiles_max.iter().any(|&t| t > 0));
+    if anyone_spawned
+        && f.num_turns > f.start_tick + f.bucket
+        && f.players.iter().all(|p| p.flow("regen") == 0)
+    {
         return Err("no player generated any troops".into());
     }
     Ok(())
@@ -870,6 +878,22 @@ mod tests {
         assert!(!r.is_afk && !r.early_death_legit);
         assert_eq!(r.troops_gen, 34 * 100);
         assert_eq!(r.peak_tiles, 10 + 33);
+    }
+
+    #[test]
+    fn a_match_nobody_spawned_in_is_valid_but_missing_growth_is_not() {
+        let mut f = game();
+        for p in &mut f.players {
+            p.flows.clear();
+            p.start.troops = 25_000;
+            p.state.troops = vec![25_000; BUCKETS];
+        }
+        assert!(validate(&f, "g").unwrap_err().contains("any troops"));
+        for p in &mut f.players {
+            p.state.tiles = vec![0; BUCKETS];
+            p.state.tiles_max = vec![0; BUCKETS];
+        }
+        assert!(row(&f, 0).is_afk);
     }
 
     #[test]

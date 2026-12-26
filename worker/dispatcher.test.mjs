@@ -11,7 +11,9 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hvn-dispatcher-test-'));
 process.env.ENGINE_POOL_DIR = path.join(tmp, 'pool');
 process.env.OPENFRONT_API_KEY = 'ofdata_test';
 process.env.OPENFRONT_USER_AGENT = 'test-bot';
-const { ReplayDispatcher, classifyFetchError, dedicatedConcurrency, memoryLimitMb } = await import('./sim-dispatcher.mjs');
+const { ReplayDispatcher, autoscaleThreads, classifyFetchError, dedicatedConcurrency, memoryLimitMb } = await import(
+  './sim-dispatcher.mjs'
+);
 const { BUNDLE_FILENAME, BUNDLE_VERSION, getReadyCommitsOnDisk } = await import('./engine-updater.mjs');
 
 const COMMIT = 'c'.repeat(40);
@@ -46,7 +48,7 @@ const listen = handler =>
   });
 
 /** Run the dispatcher until it stops by itself or `until(log)` is true. */
-async function scenario({ api, submit = () => [200, {}], claim, until, games = ['g1', 'g2', 'g3'], apiUrl }) {
+async function scenario({ api, submit = () => [200, {}], claim, until, games = ['g1', 'g2', 'g3'], apiUrl, opts = {} }) {
   const log = { submitted: [], released: [], claims: [], submits: 0 };
   const queue = [...games];
   const coord = await listen((url, body) => {
@@ -76,14 +78,14 @@ async function scenario({ api, submit = () => [200, {}], claim, until, games = [
   const d = new ReplayDispatcher({
     serverUrl: coord.url, workerToken: 't', label: 'test', mode: 'backfill', transport: 'http',
     concurrency: 1, maxReqPer10s: 1000, ownApiKey: true, pollMs: 20, recycleAfter: 300,
-    maxRssMb: 1e6, workerOldGenMb: 384, maxWorktrees: 0, prebuiltOnly: true, highPriority: true
+    maxRssMb: 1e6, workerOldGenMb: 384, maxWorktrees: 0, prebuiltOnly: true, highPriority: true, ...opts
   });
   d.workerScript = simStub;
   d.breakerBaseMs = 5;
   d.fetchAttempts = 1;
   d.limiter.maxReq = 1e6;
   const timer = setInterval(() => {
-    if (until?.(log)) void d.requestStop();
+    if (until?.(log, d, queue)) void d.requestStop();
   }, 10);
   const guard = setTimeout(() => void d.requestStop(), 20_000);
   process.exitCode = 0;
@@ -172,8 +174,37 @@ test('sizing for a dedicated machine respects CPUs and the container memory limi
   assert.equal(dedicatedConcurrency(4, 1024), 1);
   assert.equal(memoryLimitMb(() => '536870912\n'), 512);
   assert.ok(memoryLimitMb(() => 'max\n') > 512);
+  // A systemd service: no limit on the root group, 256 MB on its own.
+  const systemd = {
+    '/proc/self/cgroup': '0::/system.slice/worker.service\n',
+    '/sys/fs/cgroup/memory.max': 'max\n',
+    '/sys/fs/cgroup/system.slice/worker.service/memory.max': '268435456\n'
+  };
+  assert.equal(memoryLimitMb(f => systemd[f] ?? assert.fail(f)), 256);
   assert.equal(classifyFetchError({ status: 404 }), 'missing');
   assert.equal(classifyFetchError({ status: 401 }), 'key');
   assert.equal(classifyFetchError(new Error('fetch failed')), 'transient');
   assert.deepEqual(getReadyCommitsOnDisk(), [COMMIT]);
+});
+
+test('an autoscaled worker grows with the queue and rests when it is empty', async () => {
+  assert.deepEqual(
+    [0, 1, 5, 6, 11, 500].map(n => autoscaleThreads(n, 120_000, 4)),
+    [0, 1, 1, 2, 3, 4]
+  );
+  const awake = []; // changes between "has threads" and "has none"
+  let late = false;
+  const { log, d } = await scenario({
+    opts: { autoscale: true, concurrency: 2, restAfterMs: 50, restPollMs: 20 },
+    until: (l, disp, queue) => {
+      const on = disp.workers.length > 0;
+      if (awake.at(-1) !== on) awake.push(on);
+      // A match that arrives while the worker rests wakes it up again.
+      if (!on && disp.totals.verified === 3 && !late) late = queue.push('g4') > 0;
+      return !on && disp.totals.verified === 4;
+    }
+  });
+  assert.deepEqual(log.submitted.map(r => r.gameId).sort(), ['g1', 'g2', 'g3', 'g4']);
+  assert.equal(d.targetConcurrency, 0);
+  assert.deepEqual(awake.slice(-4), [true, false, true, false]);
 });
