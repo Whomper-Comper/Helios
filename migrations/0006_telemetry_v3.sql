@@ -4,3 +4,8 @@
 
 ALTER TABLE matches ADD COLUMN telemetry_ver INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE player_features ADD COLUMN telemetry_ver INTEGER NOT NULL DEFAULT 0;
+
+-- A player without a rated match has no row in `players`, so v3 rows name their player themselves.
+-- For those players `player_id` is a negative placeholder.
+ALTER TABLE player_features ADD COLUMN public_id TEXT;
+CREATE INDEX idx_player_features_public ON player_features (public_id) WHERE public_id IS NOT NULL;

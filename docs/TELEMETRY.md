@@ -104,4 +104,13 @@ Causes: `c` shells, `n` other attacker, `q` defense post lost with its land, `f`
 | Real matches: hashes, cross-check, OpenFront's stats | `node worker/audit-facts.mjs --out <folder>` |
 | Fast loop against the engine's normal loop | `node worker/audit-facts.mjs --parity` |
 
-@@AUDIT@@
+### Audit of 2026-12-26
+
+133 real matches from all 31 engine versions in use and 124 maps, with 3,578 players:
+
+- Every state hash matched, and every match passed the cross-check and the balance rules.
+- For 48 matches OpenFront's stored stats were taken at the same tick as ours: 1,014 players, 16,224 counters, no difference.
+- For the others OpenFront's stats were taken earlier in the match. No counter of ours was ever lower.
+- In 6 matches from 6 engine versions the fast loop and the engine's normal loop gave byte-identical facts.
+
+This proves the counters the engine also keeps. Those it does not keep, such as front contact, idle growth and donation quality, rest on the balance rules and the unit tests. If one of their formulas turns out to be wrong, `--rederive-features` corrects it from the stored facts.

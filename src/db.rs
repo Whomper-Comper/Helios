@@ -225,7 +225,7 @@ async fn load_batch_match_features(
     }
     for chunk in game_ids.chunks(200) {
         let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT pf.game_id, pf.player_id,
+            "SELECT pf.game_id, pf.player_id, pf.public_id,
                     pf.is_afk, pf.survival_secs, pf.early_death_legit,
                     pf.troops_gen, pf.troops_sent_net, pf.troops_sent_qual, pf.troops_recv,
                     pf.gold_gen, pf.gold_sent_net, pf.gold_sent_qual, pf.gold_recv,
@@ -249,9 +249,9 @@ async fn load_batch_match_features(
         for r in rows {
             let game_id: String = r.get("game_id");
             let player_id: i64 = r.get("player_id");
-            let external_id = id_to_ext
-                .get(&player_id)
-                .cloned()
+            let external_id = r
+                .get::<Option<String>, _>("public_id")
+                .or_else(|| id_to_ext.get(&player_id).cloned())
                 .unwrap_or_else(|| player_id.to_string());
             out.entry(game_id).or_default().push(PlayerFeatureRow {
                 external_id,
@@ -299,7 +299,7 @@ async fn load_match_features(
     game_id: &str,
 ) -> Result<Vec<PlayerFeatureRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT pf.player_id, COALESCE(p.external_id, CAST(pf.player_id AS TEXT)) AS external_id,
+        "SELECT pf.player_id, COALESCE(pf.public_id, p.external_id, CAST(pf.player_id AS TEXT)) AS external_id,
                 pf.is_afk, pf.survival_secs, pf.early_death_legit,
                 pf.troops_gen, pf.troops_sent_net, pf.troops_sent_qual, pf.troops_recv,
                 pf.gold_gen, pf.gold_sent_net, pf.gold_sent_qual, pf.gold_recv,
@@ -3045,8 +3045,9 @@ pub async fn purge_deleted_players(
 
     // 4. Delete player_features & player rows (FK cascade removes `match_participants`, `rating_history`, `role_ladders`).
     for chunk in player_ids.chunks(400) {
-        let mut qb =
-            QueryBuilder::<Sqlite>::new("DELETE FROM player_features WHERE player_id IN (");
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "DELETE FROM player_features WHERE public_id IS NULL AND player_id IN (",
+        );
         let mut sep = qb.separated(", ");
         for pid in chunk {
             sep.push_bind(*pid);
@@ -3067,15 +3068,17 @@ pub async fn purge_deleted_players(
         players_deleted += res.rows_affected() as usize;
     }
 
-    for chunk in ordered_ids.chunks(400) {
-        let mut qb =
-            QueryBuilder::<Sqlite>::new("DELETE FROM facts.player_facts WHERE public_id IN (");
-        let mut sep = qb.separated(", ");
-        for id in chunk {
-            sep.push_bind(id);
+    for table in ["player_features", "facts.player_facts"] {
+        for chunk in ordered_ids.chunks(400) {
+            let mut qb =
+                QueryBuilder::<Sqlite>::new(format!("DELETE FROM {table} WHERE public_id IN ("));
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            qb.build().execute(&mut *tx).await?;
         }
-        sep.push_unseparated(")");
-        qb.build().execute(&mut *tx).await?;
     }
 
     // 5. Recompute affected clan aggregates and drop empty clans.
@@ -4165,12 +4168,13 @@ async fn store_match_features(
         .await?;
     let resolved: Vec<(i64, &PlayerFeatureRow)> = features
         .iter()
-        .filter_map(|f| ids.get(&f.external_id).map(|pid| (*pid, f)))
+        .zip(1_i64..)
+        .map(|(f, n)| (ids.get(&f.external_id).copied().unwrap_or(-n), f))
         .collect();
     for batch in resolved.chunks(25) {
         let mut qb = QueryBuilder::<Sqlite>::new(
             "INSERT INTO player_features (
-                telemetry_ver, game_id, player_id, is_afk, survival_secs, early_death_legit,
+                telemetry_ver, game_id, player_id, public_id, is_afk, survival_secs, early_death_legit,
                 troops_gen, troops_sent_net, troops_sent_qual, troops_recv,
                 gold_gen, gold_sent_net, gold_sent_qual, gold_recv,
                 allied_rail_gold, allied_trade_gold,
@@ -4186,6 +4190,7 @@ async fn store_match_features(
             b.push_bind(TELEMETRY_VERSION)
                 .push_bind(game_id.to_string())
                 .push_bind(*pid)
+                .push_bind(&f.external_id)
                 .push_bind(i64::from(f.is_afk))
                 .push_bind(f.survival_secs)
                 .push_bind(i64::from(f.early_death_legit))
@@ -8056,7 +8061,82 @@ mod tests {
         assert!(!st.active_workers.is_empty());
     }
 
-    /// `HVN_DB_COPY=<sqlite url of a disposable copy> cargo test real_database -- --ignored`
+    /// OpenFront's summary can miss that a player was active. Their telemetry must still count.
+    #[tokio::test]
+    async fn telemetry_counts_for_players_who_had_no_rating_yet() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let raw = r#"{
+            "info": {
+                "gameID": "gSolo",
+                "num_turns": 4000,
+                "config": { "gameMap": "World", "difficulty": "Hard", "maxPlayers": 10 },
+                "players": [
+                    { "clientID": "c1", "username": "A", "team": "Humans", "publicID": "pubA", "stats": { "attacks": ["600000","100000","0"], "tiles": ["50000"], "finalTiles": "40000", "gold": ["250000"] } },
+                    { "clientID": "c2", "username": "Late", "team": "Humans", "publicID": "pubLate" }
+                ],
+                "start": 1793500000000, "end": 1793500400000, "duration": 400,
+                "winner": ["team", "Humans"]
+            }
+        }"#;
+        ingest_match(&pool, &openfront::parse_game_detail(raw, None).unwrap())
+            .await
+            .unwrap();
+        let count = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(count("SELECT COUNT(*) FROM players").await, 0);
+
+        let facts = replay_facts::test_facts("gSolo", &["pubA", "pubLate"]);
+        let sent = submit_replay_results(
+            &pool,
+            WorkerSubmitRequest {
+                worker_id: "w1".to_string(),
+                telemetry_version: TELEMETRY_VERSION,
+                matches_per_min: None,
+                results: vec![SubmittedMatchResult {
+                    game_id: "gSolo".to_string(),
+                    status: "verified".to_string(),
+                    error: None,
+                    facts: Some(Box::new(facts)),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.feature_rows, 2);
+        for _ in 0..2 {
+            replay_all_matches(&pool).await.unwrap();
+            let rated: Vec<(String, i64)> =
+                sqlx::query_as("SELECT external_id, wins FROM players ORDER BY external_id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(rated, [("pubA".into(), 1), ("pubLate".into(), 1)]);
+        }
+        let loaded = load_calibration_matches(&pool).await.unwrap();
+        assert_eq!(loaded[0].features[0].external_id, "pubLate");
+        assert_eq!(loaded[0].features[1].external_id, "pubA");
+
+        // Deletion must not depend on a row in `players` either.
+        sqlx::query("DELETE FROM players")
+            .execute(&pool)
+            .await
+            .unwrap();
+        purge_deleted_players(&pool, &["pubLate".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM player_features").await, 1);
+        assert_eq!(count("SELECT COUNT(*) FROM facts.player_facts").await, 1);
+    }
+
+    /// `HVN_DB_COPY=<sqlite url of a disposable copy> HVN_FACTS_DIR=<audit output> \
+    ///  cargo test real_database -- --ignored`
     #[tokio::test]
     #[ignore = "changes the database it is given; needs a copy of a real one"]
     async fn real_database_replays_repeatably_and_forgets_deleted_players() {
@@ -8071,6 +8151,34 @@ mod tests {
             .await
             .unwrap()
         };
+        requeue_outdated_matches(&pool).await.unwrap();
+        for file in std::fs::read_dir(std::env::var("HVN_FACTS_DIR").unwrap()).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            let mut recorded: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let facts: MatchFacts = serde_json::from_value(recorded["facts"].take()).unwrap();
+            let (game_id, players) = (facts.game_id.clone(), facts.players.len());
+            let sent = submit_replay_results(
+                &pool,
+                WorkerSubmitRequest {
+                    worker_id: "test".to_string(),
+                    telemetry_version: TELEMETRY_VERSION,
+                    matches_per_min: None,
+                    results: vec![SubmittedMatchResult {
+                        game_id: game_id.clone(),
+                        status: "verified".to_string(),
+                        error: None,
+                        facts: Some(Box::new(facts)),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (sent.accepted, sent.feature_rows),
+                (1, players),
+                "{game_id}"
+            );
+        }
         let started = std::time::Instant::now();
         let first = replay_all_matches(&pool).await.unwrap();
         eprintln!("replay took {:?}: {first:?}", started.elapsed());
@@ -8107,6 +8215,7 @@ mod tests {
             for sql in [
                 "SELECT COUNT(*) FROM players WHERE external_id = ?1",
                 "SELECT COUNT(*) FROM facts.player_facts WHERE public_id = ?1",
+                "SELECT COUNT(*) FROM player_features WHERE public_id = ?1",
                 "SELECT COUNT(*) FROM matches WHERE instr(raw_json, ?1) > 0",
             ] {
                 let left: i64 = sqlx::query_scalar(sql)
@@ -8117,12 +8226,5 @@ mod tests {
                 assert_eq!(left, 0, "{sql}");
             }
         }
-        let orphans: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM player_features WHERE player_id NOT IN (SELECT id FROM players)",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        eprintln!("features without a rated player: {orphans}");
     }
 }

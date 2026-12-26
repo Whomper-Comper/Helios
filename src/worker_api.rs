@@ -39,6 +39,16 @@ const MAX_IP_BUCKETS: usize = 256;
 /// With the poller's 150 this stays below OpenFront's 250 requests per 10 s.
 pub const DEFAULT_GLOBAL_MAX_REQ_PER_10S: i64 = 90;
 
+/// The most the workers may use, whatever is configured: the poller's share and a margin of 10 stay
+/// free of OpenFront's 250 requests per 10 s.
+fn worker_budget_limit(poller: Option<&str>) -> i64 {
+    let poller = poller
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(150)
+        .clamp(1, 150);
+    (240 - poller).min(180)
+}
+
 #[derive(Debug)]
 pub struct WorkerAuth {
     token_hashes: Vec<[u8; 32]>,
@@ -67,7 +77,10 @@ impl WorkerAuth {
             .ok()
             .and_then(|v| v.trim().parse::<i64>().ok())
             .unwrap_or(DEFAULT_GLOBAL_MAX_REQ_PER_10S)
-            .clamp(10, 180);
+            .clamp(
+                10,
+                worker_budget_limit(std::env::var("INGEST_MAX_REQ_PER_10S").ok().as_deref()),
+            );
 
         Self {
             token_hashes,
@@ -472,6 +485,15 @@ mod tests {
     use crate::admin::AdminAuth;
     use crate::api::ResponseCache;
     use crate::build_app_with_auth;
+
+    #[test]
+    fn workers_and_poller_together_stay_below_the_openfront_limit() {
+        for poller in [None, Some("150"), Some("40"), Some("9999"), Some("x")] {
+            let used = poller.and_then(|p| p.parse().ok()).unwrap_or(150).min(150);
+            assert!(worker_budget_limit(poller) + used < 250, "{poller:?}");
+            assert!(worker_budget_limit(poller) >= DEFAULT_GLOBAL_MAX_REQ_PER_10S);
+        }
+    }
 
     #[tokio::test]
     async fn worker_api_enforces_fail_closed_auth_rotation_and_rate_limit() {
