@@ -101,6 +101,10 @@
       .replace(/'/g, '&#39;');
   }
 
+  function notifyPage(name, detail) {
+    window.dispatchEvent(new CustomEvent(name, { detail }));
+  }
+
   function saveFavorites() {
     localStorage.setItem('hvn_favorites', JSON.stringify([...favorites]));
   }
@@ -1011,7 +1015,7 @@
   }
 
   function renderPlayerChart(canvas, history) {
-    if (!canvas || typeof window.Chart === 'undefined' || !history || history.length === 0) return;
+    if (!canvas || typeof window.Chart === 'undefined' || !history || history.length === 0) return null;
     const tc = themeColors();
     const ctx = canvas.getContext('2d');
     const gradient = ctx.createLinearGradient(0, 0, 0, 210);
@@ -1021,7 +1025,7 @@
     const labels = history.map((pt, i) => formatShortDate(pt.recordedAt) || `#${i + 1}`);
     const values = history.map(pt => Number(pt.rating));
 
-    state.modal.chart = new window.Chart(ctx, {
+    return new window.Chart(ctx, {
       type: 'line',
       data: {
         labels,
@@ -1201,12 +1205,15 @@
     const normalizedId = String(id || '').trim();
     if (!normalizedId) return;
 
+    const wasOpen = state.modal.open;
     state.modal.open = true;
     state.modal.type = type;
     state.modal.id = normalizedId;
     const MODAL_SEGMENTS = { nation: 'nations', clan: 'clans', aimap: 'ai-maps', match: 'matches', player: 'players' };
     const segment = MODAL_SEGMENTS[type] || 'players';
-    state.modal.returnPath = `/${segment}`;
+    // Details opened from the account page close back to it.
+    if (window.location.pathname === '/me') state.modal.returnPath = '/me';
+    else if (!wasOpen || state.modal.returnPath !== '/me') state.modal.returnPath = `/${segment}`;
     const targetPath = `/${segment}/${encodeURIComponent(normalizedId)}`;
     if (pushUrl && window.location.pathname !== targetPath) {
       window.history.pushState({ path: targetPath }, '', targetPath);
@@ -1308,7 +1315,8 @@
           </div>
           ${matchesHtml}
         `;
-        renderPlayerChart(document.getElementById('modal-trend-chart'), history);
+        state.modal.chart = renderPlayerChart(document.getElementById('modal-trend-chart'), history);
+        notifyPage('hvn:player-opened', { player: p, account: detail.account || null, summary: modalSummary, body: modalBody });
         modalBody.querySelectorAll('tr[data-open-match]').forEach(row => {
           row.addEventListener('click', () => openModal('match', row.dataset.openMatch, true));
         });
@@ -1648,6 +1656,7 @@
     '/clans': { panel: 'clans', title: 'Clan Standings — HvN Elo' },
     '/matches': { panel: 'matches', title: 'Recent Matches — HvN Elo' },
     '/replay': { panel: 'replay', title: 'Replay Engine Progress — HvN Elo' },
+    '/me': { panel: 'me', title: 'My Account — HvN Elo' },
     '/legal': { panel: 'legal', title: 'Legal & Disclaimer — HvN Elo' },
     '/cookies': { panel: 'cookies', title: 'Cookies & Storage — HvN Elo' },
     '/admin': { panel: 'admin', title: 'Admin & Theme Studio — HvN Elo' }
@@ -1810,6 +1819,7 @@
     if (favorites.has(id)) favorites.delete(id);
     else favorites.add(id);
     saveFavorites();
+    notifyPage('hvn:star-changed', { key: id, starred: favorites.has(id) });
     if (state.players.loaded) renderPlayers();
     if (state.clans.loaded) renderClans();
   });
@@ -1843,12 +1853,12 @@
     if (state.players.loaded) renderPlayers();
   });
 
-  // On small screens the handle tracker moves from the header to the Players panel,
+  // Unless the screen is wide, the handle tracker moves from the header to the Players panel,
   // the only place it affects, so the sticky header stays short.
   const handleGroup = profileInput.closest('.inline-input-group');
   const handleHome = handleGroup.nextElementSibling;
   const playersControls = document.querySelector('#panel-players .panel-controls');
-  const smallScreen = window.matchMedia('(max-width: 860px)');
+  const smallScreen = window.matchMedia('(max-width: 1440px)');
   function placeHandleGroup() {
     if (smallScreen.matches) playersControls.append(handleGroup);
     else handleHome.before(handleGroup);
@@ -2371,6 +2381,7 @@
       if (typeof window.setAmbientBgEnabled === 'function') {
         window.setAmbientBgEnabled(bgFxEnabled);
       }
+      notifyPage('hvn:background-changed', { enabled: bgFxEnabled });
     });
   }
 
@@ -2450,6 +2461,38 @@
       if (iso) el.textContent = formatRelativeTime(iso);
     });
   }
+
+  // ── Shared with account.js ──────────────────────────────────────
+  window.hvnUi = {
+    escapeHtml,
+    formatInt,
+    formatRating,
+    formatDelta,
+    formatRelativeTime,
+    tierBadge,
+    streakBadge,
+    openModal,
+    openCompareModal,
+    renderPlayerChart,
+    getFavorites: () => [...favorites],
+    setFavorites(keys) {
+      favorites.clear();
+      keys.forEach(key => favorites.add(key));
+      saveFavorites();
+      if (state.players.loaded) renderPlayers();
+      if (state.clans.loaded) renderClans();
+    },
+    setBackground(enabled) {
+      if (enabled === bgFxEnabled) return;
+      localStorage.setItem('hvn_bg_fx', enabled ? 'on' : 'off');
+      window.syncBgToggleUiExternal(enabled);
+      if (typeof window.setAmbientBgEnabled === 'function') window.setAmbientBgEnabled(enabled);
+    },
+    reloadPlayers() {
+      if (state.players.loaded) loadPlayers();
+      if (state.matches.loaded) loadMatches();
+    }
+  };
 
   // ── Initial Boot & Periodic Health Refresh ──────────────────────
   loadHealth();

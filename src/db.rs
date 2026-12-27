@@ -5004,9 +5004,12 @@ pub async fn list_players(
         _ => format!("r.rating {dir_sql}, r.wins DESC, r.id ASC"),
     };
 
-    let mut count_qb = QueryBuilder::<Sqlite>::new(
-        "SELECT COUNT(*) FROM public_players p LEFT JOIN nations n ON n.id = p.nation_id WHERE 1=1",
-    );
+    // Hiding changes names, not the number of players, so a plain count skips the masked view.
+    let mut count_qb = QueryBuilder::<Sqlite>::new(if search.is_some() || id_list.is_some() {
+        "SELECT COUNT(*) FROM public_players p LEFT JOIN nations n ON n.id = p.nation_id WHERE 1=1"
+    } else {
+        "SELECT COUNT(*) FROM players p WHERE 1=1"
+    });
     if let Some(reg) = region {
         count_qb.push(" AND p.region = ").push_bind(reg);
     }

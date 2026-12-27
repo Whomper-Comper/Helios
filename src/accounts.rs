@@ -1004,6 +1004,7 @@ pub async fn set_goal(
     let Some(rating) = current_rating(pool, &session.public_id).await? else {
         return Ok(Err("Play a rated match first, then set a goal."));
     };
+    let target = target.round();
     if !target.is_finite() || target > 5000.0 || target <= rating {
         return Ok(Err("The goal must be above your current rating."));
     }
@@ -1015,7 +1016,7 @@ pub async fn set_goal(
             reached_at = NULL",
     )
     .bind(session.account_id)
-    .bind(target.round())
+    .bind(target)
     .bind(rating)
     .bind(now_iso())
     .execute(pool)
@@ -1751,15 +1752,25 @@ pub async fn public_profile(
             .map(|f| json!({ "externalId": f["externalId"], "name": f["name"] }))
             .collect();
     }
-    Ok(Some(out))
+    // Without a badge and content, do not reveal that the player has an account.
+    let empty = |key: &str| match &out[key] {
+        Value::String(text) => text.is_empty() || text == "default",
+        Value::Array(list) => list.is_empty(),
+        _ => true,
+    };
+    let shares_nothing = out["verified"] == false
+        && ["bio", "accent", "pins", "achievements", "follows"]
+            .into_iter()
+            .all(empty);
+    Ok((!shares_nothing).then_some(out))
 }
 
 // ---------------------------------------------------------------------------
 // Admin
 // ---------------------------------------------------------------------------
 
-/// Accounts for the admin page, newest bios first. Admins see the public id, because removing a
-/// bio needs a target.
+/// Accounts for the admin page, newest bios first. The public id of a hidden player is left out;
+/// actions use the account's own id.
 pub async fn admin_list(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
         .fetch_one(pool)

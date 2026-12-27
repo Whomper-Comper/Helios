@@ -931,8 +931,10 @@
         document.querySelectorAll('.admin-nav-btn').forEach(b => b.setAttribute('aria-selected', b === btn ? 'true' : 'false'));
         document.querySelectorAll('.admin-tab-pane').forEach(pane => pane.classList.toggle('active', pane.id === `admin-tab-${target}`));
         if (target === 'typography') renderFontBrowser();
+        if (target === 'accounts') loadAccounts();
       });
     });
+    document.getElementById('admin-accounts-tbody')?.addEventListener('click', onAccountAction);
 
     document.getElementById('admin-revoke-sessions-btn')?.addEventListener('click', async () => {
       try {
@@ -1112,6 +1114,50 @@
     const data = await res.json().catch(() => null);
     if (!res.ok) { const err = new Error((data && data.error) || `Request failed (${res.status})`); err.status = res.status; throw err; }
     return data;
+  }
+
+  async function loadAccounts() {
+    const meta = document.getElementById('admin-accounts-meta');
+    const tbody = document.getElementById('admin-accounts-tbody');
+    try {
+      const data = await apiJson('/api/admin/accounts');
+      meta.textContent = !data.enabled
+        ? 'Sign-in is off. Set OPENFRONT_IDENTITY_AUDIENCE in .env and restart to turn it on.'
+        : `Accounts: ${data.total.toLocaleString()}. The 100 with the newest bios are shown.`;
+      tbody.innerHTML = data.items.length
+        ? data.items.map(a => `
+          <tr>
+            <td class="td-left"><strong>${escapeHtml(a.name || a.publicId || 'Anonymous')}</strong>${a.locked ? ' <span class="badge badge-status-paused">locked</span>' : ''}</td>
+            <td class="td-left account-bio-cell">${a.bio ? escapeHtml(a.bio) : '<span style="color:var(--text-muted)">None</span>'}</td>
+            <td class="td-left mobile-hide">${a.bioUpdatedAt ? escapeHtml(new Date(a.bioUpdatedAt).toLocaleString()) : '—'}</td>
+            <td class="td-right account-actions-cell">
+              <button type="button" class="page-btn" data-account-id="${a.id}" data-account-action="clear-bio" ${a.bio ? '' : 'disabled'}>Clear bio</button>
+              <button type="button" class="page-btn" data-account-id="${a.id}" data-account-action="${a.locked ? 'unlock' : 'lock'}">${a.locked ? 'Unlock' : 'Lock'} editing</button>
+            </td>
+          </tr>`).join('')
+        : '<tr><td colspan="4" class="td-center" style="color:var(--text-muted)">No accounts yet.</td></tr>';
+    } catch (err) {
+      meta.textContent = `Could not load accounts: ${err.message}`;
+    }
+  }
+
+  async function onAccountAction(event) {
+    const btn = event.target.closest('[data-account-action]');
+    if (!btn) return;
+    const { accountId, accountAction } = btn.dataset;
+    btn.disabled = true;
+    try {
+      if (accountAction === 'clear-bio') {
+        await apiJson(`/api/admin/accounts/${accountId}/clear-bio`, { method: 'POST' });
+      } else {
+        await apiJson(`/api/admin/accounts/${accountId}/lock`, { method: 'PUT', body: JSON.stringify({ locked: accountAction === 'lock' }) });
+      }
+      await loadAccounts();
+      await refreshDiagnostics();
+    } catch (err) {
+      btn.disabled = false;
+      showFeedback(`Account change failed: ${err.message}`, 'error');
+    }
   }
 
   async function refreshDiagnostics() {

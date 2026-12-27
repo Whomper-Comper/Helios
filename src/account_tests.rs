@@ -378,7 +378,10 @@ async fn sign_in_accepts_only_fresh_tokens_for_this_site() {
 
 #[tokio::test]
 async fn accounts_stay_off_without_a_site_name() {
-    let site = Site::new().await;
+    let site = Site::with_matches().await;
+    site.sign_in("pubB").await;
+    let shown = site.get("/api/players/pubB", None).await.json["account"].clone();
+    assert_eq!(shown["verified"], true);
     let app = build_app_with_auth(
         PathBuf::from("public"),
         site.pool.clone(),
@@ -395,6 +398,8 @@ async fn accounts_stay_off_without_a_site_name() {
         off.get("/api/me", None).await.json,
         json!({ "enabled": false })
     );
+    let shown = off.get("/api/players/pubB", None).await.json["account"].clone();
+    assert_eq!(shown, Value::Null);
     let res = off.try_token(&token("pubA", SITE, 600, "ok")).await;
     assert_eq!(res.status, StatusCode::NOT_FOUND);
 }
@@ -868,7 +873,7 @@ async fn a_profile_shows_only_what_its_owner_shares() {
     site.send("PUT", "/api/me/settings", private, Some(&me))
         .await;
     let shown = site.get("/api/players/pubB", None).await.json["account"].clone();
-    assert_eq!(shown, json!({ "verified": false }));
+    assert_eq!(shown, Value::Null, "nothing shows that an account exists");
 
     // Admin tools need an admin, not a player.
     assert_eq!(

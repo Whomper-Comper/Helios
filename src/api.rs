@@ -325,7 +325,11 @@ async fn player_detail(
     let detail = db::get_player_detail(&state.pool, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("player '{id}' not found")))?;
-    let account = accounts::public_profile(&state.pool, &detail.player.external_id).await?;
+    // With accounts off, players cannot change what they share, so nothing is shown.
+    let account = match state.accounts.audience() {
+        Some(_) => accounts::public_profile(&state.pool, &detail.player.external_id).await?,
+        None => None,
+    };
     let mut val = serde_json::to_value(detail)?;
     if let Some(account) = account {
         val["account"] = account;

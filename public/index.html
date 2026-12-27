@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0" rel="stylesheet" />
-  <link rel="stylesheet" href="/css/theme.css?v=5.3" />
+  <link rel="stylesheet" href="/css/theme.css?v=5.4" />
 </head>
 <body>
   <div class="app-container">
@@ -79,6 +79,21 @@
           <button type="button" id="theme-mode-btn" class="compact-btn theme-mode-btn" aria-pressed="false" title="Switch to Light Mode" aria-label="Switch to Light Mode">
             <span class="material-symbols-outlined" style="font-size:18px" aria-hidden="true">light_mode</span>
           </button>
+          <button type="button" id="inbox-btn" class="compact-btn theme-mode-btn inbox-btn hidden" popovertarget="inbox-popover" title="Notifications" aria-label="Notifications">
+            <span class="material-symbols-outlined" style="font-size:18px" aria-hidden="true">notifications</span>
+            <span id="inbox-count" class="inbox-count hidden"></span>
+          </button>
+          <div id="inbox-popover" popover="auto" class="sync-popover inbox-popover sleek-card" aria-label="Notifications">
+            <div class="sync-popover-head">
+              <strong>Notifications</strong>
+              <button type="button" class="page-btn" data-me-tab="settings" data-route="/me">Settings</button>
+            </div>
+            <div id="inbox-list" class="inbox-list" aria-live="polite"></div>
+          </div>
+          <a id="account-btn" class="sync-pill account-btn hidden" href="/me" data-route="/me">
+            <span class="material-symbols-outlined" style="font-size:16px" aria-hidden="true">account_circle</span>
+            <span id="account-btn-label">Sign in</span>
+          </a>
         </div>
       </div>
     </header>
@@ -530,6 +545,11 @@
         </div>
       </section>
 
+      <!-- Account Panel (filled by account.js) -->
+      <section id="panel-me" class="tab-panel">
+        <div id="me-root"></div>
+      </section>
+
       <!-- Legal, Disclaimer & Cookies Panel -->
       <section id="panel-legal" class="tab-panel">
         <div class="panel-header">
@@ -552,13 +572,26 @@
           <article class="legal-card sleek-card">
             <h3><span class="material-symbols-outlined" style="color:var(--gold)" aria-hidden="true">cookie</span> Cookies &amp; Local Storage</h3>
             <p>This site does <strong>not</strong> use advertising cookies, cross-site trackers, or third-party analytics.</p>
-            <p>We only use essential browser storage to remember your local preferences (starred favorites, tracked handle, and background display setting). See the <a href="/cookies" data-route="/cookies" class="inline-link">Cookies &amp; Storage</a> page for more details or to reset your preferences.</p>
+            <p>We only use essential browser storage to remember your preferences (stars, tracked handle, theme and background) and, if you sign in, one cookie that keeps you signed in. See the <a href="/cookies" data-route="/cookies" class="inline-link">Cookies &amp; Storage</a> page for more details or to reset your preferences.</p>
           </article>
 
           <article class="legal-card sleek-card">
             <h3><span class="material-symbols-outlined" style="color:var(--accent-purp)">shield</span> Public API Caching, Deletion &amp; Privacy</h3>
             <p>HvN Elo caches public Humans vs Nations match summaries (<code>?turns=false</code>), clan tags, and derived leaderboard statistics from OpenFront.io's public API within their rate limits and Terms of Service. Raw match payloads are retained internally only for deterministic Elo recalculation — never exported or redistributed in bulk, and never used for AI/ML training or evaluation.</p>
-            <p>In compliance with OpenFront.io's data-deletion policy, we automatically sync with <code>/public/players/recently-deleted</code> and purge deleted accounts from player profiles, ratings, and stored match records. No user accounts, passwords, emails, or personal tracking profiles are collected. Content is provided "as is" without warranty regarding uptime or rating accuracy.</p>
+            <p>In compliance with OpenFront.io's data-deletion policy, we automatically sync with <code>/public/players/recently-deleted</code> and purge deleted accounts from player profiles, ratings, and stored match records. Content is provided "as is" without warranty regarding uptime or rating accuracy.</p>
+          </article>
+
+          <article class="legal-card sleek-card">
+            <h3><span class="material-symbols-outlined" style="color:var(--accent-blue)" aria-hidden="true">account_circle</span> Accounts &amp; Your Data</h3>
+            <p>An account is optional. You sign in with a one-time token from OpenFront that only tells us your public player ID. We never receive your password, email or OpenFront login, and we do not store the token.</p>
+            <ul>
+              <li><strong>What an account stores:</strong> your public player ID, stars, followed players, goal, achievements, notifications (kept for 30 days), bio, accent, pinned matches, settings, and the browser type and last use of each signed-in device.</li>
+              <li><strong>What others see:</strong> only what you share. You choose this on your account page, and your follow list is private by default.</li>
+              <li><strong>Anonymous mode</strong> replaces your name, hides your clan and gives your profile a new address on this site. Match results stay public on OpenFront, so someone who compares them could still work out who you are.</li>
+              <li><strong>Deleting your HvN Elo account</strong> removes everything it stored at once. Your public rating stays, as for any player without an account. If you ask us to keep your name hidden, we keep only your player ID and the replacement name.</li>
+              <li><strong>Deleting your OpenFront account</strong> also removes your player profile and your account here, normally within a day.</li>
+              <li><strong>Backups</strong> can still hold deleted data for up to 14 days.</li>
+            </ul>
           </article>
 
           <article class="legal-card sleek-card">
@@ -584,7 +617,8 @@
           <article class="legal-card sleek-card">
             <h3><span class="material-symbols-outlined" style="color:var(--gold)" aria-hidden="true">cookie</span> No Tracking or Ad Cookies</h3>
             <p>HvN Elo does <strong>not</strong> use advertising cookies, cross-site trackers, or third-party analytics.</p>
-            <p>Essential browser storage is used strictly on your device to remember your local preferences, such as starred players and clans, your optional tracked handle, and your background display setting.</p>
+            <p>Essential browser storage remembers your preferences on this device: starred players and clans, your optional tracked handle, and your theme and background settings.</p>
+            <p>If you sign in, one essential cookie keeps you signed in for up to 90 days, and your stars, theme and background are also saved to your account so they follow you to other devices. Signing out removes the cookie.</p>
             <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:8px;">
               <button type="button" id="clear-storage-btn" class="btn-hero btn-hero-secondary">Clear Local Preferences</button>
               <span id="clear-storage-status" class="panel-meta" aria-live="polite"></span>
@@ -716,6 +750,10 @@
               <button type="button" class="admin-nav-btn" role="tab" aria-selected="false" data-admin-tab="security">
                 <span class="material-symbols-outlined" aria-hidden="true">security</span>
                 <span>Security &amp; Server</span>
+              </button>
+              <button type="button" class="admin-nav-btn" role="tab" aria-selected="false" data-admin-tab="accounts">
+                <span class="material-symbols-outlined" aria-hidden="true">group</span>
+                <span>Accounts</span>
               </button>
             </nav>
 
@@ -1346,6 +1384,26 @@
                 </div>
               </div>
 
+              <!-- Accounts -->
+              <div id="admin-tab-accounts" class="admin-tab-pane" role="tabpanel">
+                <div class="sleek-card admin-section">
+                  <h3>Player Accounts</h3>
+                  <p class="panel-meta" id="admin-accounts-meta">Loading accounts…</p>
+                  <div class="modal-mini-table-wrap">
+                    <table class="modal-mini-table">
+                      <thead>
+                        <tr>
+                          <th class="th-left">Player</th>
+                          <th class="th-left">Bio</th>
+                          <th class="th-left mobile-hide">Bio changed</th>
+                          <th class="th-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody id="admin-accounts-tbody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
               <!-- Tab 6: Security, Audit Log & Server -->
               <div id="admin-tab-security" class="admin-tab-pane" role="tabpanel">
                 <div class="admin-grid">
@@ -1513,8 +1571,9 @@
   <script src="/js/vendor/chart.umd.js"></script>
   <script src="/js/ambient-shader.js?v=5.0"></script>
   <script src="/js/geminify-bg.js?v=5.3"></script>
-  <script src="/js/theme-runtime.js?v=5.0"></script>
-  <script src="/js/ui.js?v=5.3"></script>
-  <script src="/js/admin.js?v=5.0"></script>
+  <script src="/js/theme-runtime.js?v=5.4"></script>
+  <script src="/js/account.js?v=5.4"></script>
+  <script src="/js/ui.js?v=5.4"></script>
+  <script src="/js/admin.js?v=5.4"></script>
 </body>
 </html>

@@ -896,6 +896,12 @@
     return next;
   }
 
+  function setUserScheme(scheme) {
+    if (scheme !== 'light' && scheme !== 'dark') return;
+    if (resolveEffectiveScheme(activeConfig) !== scheme) toggleUserScheme();
+    else localStorage.setItem('hvn_theme_scheme', scheme);
+  }
+
   function clearUserScheme() {
     localStorage.removeItem('hvn_theme_scheme');
     localStorage.removeItem('hvn_visitor_preset');
@@ -922,6 +928,7 @@
     isPreviewMode: () => previewMode,
     getEffectiveScheme: () => resolveEffectiveScheme(activeConfig),
     toggleUserScheme,
+    setUserScheme,
     clearUserScheme,
     loadPreviewFontBatch,
     generateDualPaletteFromSeed,
