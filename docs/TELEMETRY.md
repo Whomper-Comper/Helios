@@ -36,9 +36,9 @@ Unless noted, only events before **garbage time** count: from the point where hu
 | `troops_gen` | Troops grown | Balance change in the engine's growth step |
 | `troops_recv` | Troops received, without troops passed on within 200 ticks | Donation events |
 | `troops_sent_net` | Troops given minus received, at least 0 | Donation events |
-| `troops_sent_qual` | The same, weighted: less to an almost full player, more to one at the front or in danger | Donation events with the receiver's state |
+| `troops_sent_qual` | The same, weighted: less to an almost full player, more to one at the front or in danger, and discounted smoothly by human land share (`1.0` up to 30% of map land held by humans, falling linearly to `0.25` at 70%) | Donation events with the receiver's state |
 | `gold_gen` | Workers, own trade, own and other players' trains. No donations, no captured gold | The engine's gold sources |
-| `gold_recv`, `gold_sent_net`, `gold_sent_qual` | As for troops; weighted by how poor the receiver was | Donation events |
+| `gold_recv`, `gold_sent_net`, `gold_sent_qual` | As for troops; weighted by how poor the receiver was and discounted smoothly by human land share (`1.0` up to 30%, falling linearly to `0.25` at 70%) | Donation events |
 | `allied_rail_gold` | Half of what teammates earned at this player's stations | Train payouts |
 | `allied_trade_gold` | What teammates earned from trade with this player's ports | Trade ship arrivals |
 | `nation_kills_milli` | Nations eliminated ×1000: 60% to the conqueror, 40% by troops killed | Deaths, troops killed |
