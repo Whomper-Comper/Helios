@@ -731,15 +731,47 @@ pub fn compute_v2_contributions(
         .iter()
         .map(|p| (p.gold_sent_qual.max(0)) as f64)
         .collect();
-    let e_ally: Vec<f64> = players
+    let rail_trade: Vec<f64> = players
         .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            d_gold[i]
-                + w.allied_rail_gold_weight * (p.allied_rail_gold.max(0) as f64)
+        .map(|p| {
+            w.allied_rail_gold_weight * (p.allied_rail_gold.max(0) as f64)
                 + w.allied_trade_gold_weight * (p.allied_trade_gold.max(0) as f64)
         })
         .collect();
+    let e_ally: Vec<f64> = (0..n).map(|i| d_gold[i] + rail_trade[i]).collect();
+
+    // Lobby-level support timeliness retention over active players so late/discounted
+    // donations cannot re-inflate back to 1.0 under within-lobby normalization.
+    let mut sum_d_troop = 0.0_f64;
+    let mut sum_net_troop = 0.0_f64;
+    let mut sum_d_gold = 0.0_f64;
+    let mut sum_net_gold = 0.0_f64;
+    let mut sum_rail_trade = 0.0_f64;
+    for (i, p) in players.iter().enumerate() {
+        if active_mask[i] {
+            sum_d_troop += d_troop[i];
+            sum_net_troop += (p.troops_sent_net.max(0)) as f64;
+            sum_d_gold += d_gold[i];
+            sum_net_gold += (p.gold_sent_net.max(0)) as f64;
+            sum_rail_trade += rail_trade[i];
+        }
+    }
+    let troop_retention = if sum_net_troop > 0.0 {
+        (sum_d_troop / sum_net_troop).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let gold_retention = if sum_net_gold > 0.0 {
+        (sum_d_gold / sum_net_gold).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let sum_e_ally = sum_d_gold + sum_rail_trade;
+    let eco_retention = if sum_e_ally > 0.0 {
+        ((sum_d_gold * gold_retention + sum_rail_trade) / sum_e_ally).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
 
     // B. Support Score (S_sup) & Eco Support (S_eco)
     let g_bar_troop = mean_active(&troops_gen, &active_mask);
@@ -760,23 +792,29 @@ pub fn compute_v2_contributions(
 
     let norm_r_troop = normalize_stat_masked(&r_troop, &active_mask, w.max_stat_ratio);
     let norm_d_troop = normalize_stat_masked(&d_troop, &active_mask, w.max_stat_ratio);
-    let troop_sup = combine_weighted(
+    let mut troop_sup = combine_weighted(
         n,
         &[
             (w.support_rate_weight, norm_r_troop),
             (w.support_volume_weight, norm_d_troop),
         ],
     );
+    for v in &mut troop_sup {
+        *v *= troop_retention;
+    }
 
     let norm_r_gold = normalize_stat_masked(&r_gold, &active_mask, w.max_stat_ratio);
     let norm_e_ally = normalize_stat_masked(&e_ally, &active_mask, w.max_stat_ratio);
-    let eco_sup = combine_weighted(
+    let mut eco_sup = combine_weighted(
         n,
         &[
             (w.support_rate_weight, norm_r_gold),
             (w.support_volume_weight, norm_e_ally),
         ],
     );
+    for v in &mut eco_sup {
+        *v *= eco_retention;
+    }
 
     let sams_vec: Vec<f64> = players
         .iter()
@@ -784,8 +822,11 @@ pub fn compute_v2_contributions(
         .collect();
     let norm_sams = normalize_stat_masked(&sams_vec, &active_mask, w.max_stat_ratio);
 
-    let has_troop_sup = troop_sup.iter().any(|&v| v > 0.0);
-    let has_eco_sup = eco_sup.iter().any(|&v| v > 0.0);
+    let has_troop_sup = d_troop
+        .iter()
+        .zip(&active_mask)
+        .any(|(&v, &a)| a && v > 0.0);
+    let has_eco_sup = e_ally.iter().zip(&active_mask).any(|(&v, &a)| a && v > 0.0);
     let s_sup = combine_weighted(
         n,
         &[
@@ -2111,6 +2152,101 @@ mod tests {
         assert_eq!(format_streak(3), "W3");
         assert_eq!(format_streak(-2), "L2");
         assert_eq!(format_streak(0), "—");
+    }
+
+    #[test]
+    fn late_donor_is_dampened_while_early_front_donor_and_rail_builder_keep_full_credit() {
+        let w = WeightsConfig::default();
+        let meta = default_meta();
+        let solo_norm = 3.0_f64.log2(); // 2-player match: ratio = 2.0 -> log2(1 + 2.0)
+
+        // 1. Single late donor in a 2-player match cannot tie frontline slayer.
+        let mut slayer = base_feature("slayer");
+        slayer.nation_kills_milli = 2_000;
+        slayer.nation_troops_killed = 500_000;
+        slayer.tank_score = 150_000;
+        slayer.enemy_assets = 10;
+
+        let mut late_donor = base_feature("late_donor");
+        late_donor.troops_sent_net = 200_000;
+        late_donor.troops_sent_qual = 50_000; // troop_retention = 0.25
+
+        let late_res = compute_v2_contributions(&meta, &[slayer.clone(), late_donor], &w);
+        assert!(
+            (late_res[1].s_sup - 0.25 * solo_norm).abs() < 1e-9,
+            "late donor s_sup must stay dampened at 0.25 * log2(3), got {}",
+            late_res[1].s_sup
+        );
+        assert!(
+            late_res[0].s_slay > late_res[1].s_sup * 3.5,
+            "frontline slayer ({}) must strongly outscore single late donor ({})",
+            late_res[0].s_slay,
+            late_res[1].s_sup
+        );
+        assert!(
+            late_res[0].contribution > late_res[1].contribution,
+            "frontline slayer ({}) must beat late donor ({}) in contribution",
+            late_res[0].contribution,
+            late_res[1].contribution
+        );
+
+        // 2. Early frontline donor (troops_sent_qual >= troops_sent_net) gets troop_retention == 1.0.
+        let mut early_donor = base_feature("early_donor");
+        early_donor.troops_sent_net = 200_000;
+        early_donor.troops_sent_qual = 240_000;
+
+        // Include an AFK low-quality donor to confirm active_mask excludes AFK from retention.
+        let mut afk_donor = base_feature("afk_donor");
+        afk_donor.is_afk = true;
+        afk_donor.troops_sent_net = 500_000;
+        afk_donor.troops_sent_qual = 10_000;
+
+        let early_res = compute_v2_contributions(&meta, &[slayer, early_donor, afk_donor], &w);
+        assert!(
+            (early_res[1].s_sup - solo_norm).abs() < 1e-9,
+            "early frontline donor must have zero penalty (expected {solo_norm}, got {})",
+            early_res[1].s_sup
+        );
+        assert!(early_res[1].contribution > late_res[1].contribution);
+
+        // 3. Rail/trade builder with d_gold == 0 has eco_retention == 1.0 (zero penalty).
+        let mut rail_builder = base_feature("rail_builder");
+        rail_builder.allied_rail_gold = 200_000;
+        rail_builder.allied_trade_gold = 100_000;
+        let idle = base_feature("idle");
+        let rail_only = compute_v2_contributions(&meta, &[rail_builder.clone(), idle], &w);
+        assert!(
+            (rail_only[0].s_eco - solo_norm).abs() < 1e-9,
+            "rail/trade builder with d_gold == 0 must get eco_retention == 1.0 (got {})",
+            rail_only[0].s_eco
+        );
+
+        // 4. Rail/trade builder preserves eco credit alongside a late gold donor.
+        let mut late_gold = base_feature("late_gold");
+        late_gold.gold_sent_net = 100_000;
+        late_gold.gold_sent_qual = 25_000; // gold_retention = 0.25
+        let mixed = compute_v2_contributions(&meta, &[rail_builder, late_gold.clone()], &w);
+        // rail_trade = 0.65 * 200_000 + 0.50 * 100_000 = 180_000; d_gold = 25_000.
+        let expected_eco_retention = (25_000.0 * 0.25 + 180_000.0) / 205_000.0;
+        let expected_rail_unscaled = (1.0 + 180_000.0 / 102_500.0_f64).log2();
+        assert!(
+            (mixed[0].s_eco - expected_rail_unscaled * expected_eco_retention).abs() < 1e-9,
+            "rail/trade builder s_eco ({}) should match blended eco_retention ({expected_eco_retention})",
+            mixed[0].s_eco
+        );
+        assert!(
+            mixed[0].s_eco > mixed[1].s_eco && mixed[0].contribution > mixed[1].contribution,
+            "rail/trade builder must clearly outscore late gold donor"
+        );
+
+        // Pure late gold donor without rail/trade is dampened to 0.25.
+        let pure_late_gold =
+            compute_v2_contributions(&meta, &[base_feature("other"), late_gold], &w);
+        assert!(
+            (pure_late_gold[1].s_eco - 0.25 * solo_norm).abs() < 1e-9,
+            "pure late gold donor must be dampened to 0.25 * log2(3), got {}",
+            pure_late_gold[1].s_eco
+        );
     }
 
     #[test]

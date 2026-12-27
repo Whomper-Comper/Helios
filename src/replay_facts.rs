@@ -374,11 +374,13 @@ struct Giving {
     gold_recv: f64,
 }
 
-/// Donation quality (cap, front, clutch, need) and net giving across the whole lobby.
+/// Donation quality (cap, front, clutch, need, land-share timeliness) and net giving across the whole lobby.
 fn donations(
     views: &[View],
     by_actor: &HashMap<i64, usize>,
     until: i64,
+    land_tiles: i64,
+    h_tiles: &[i64],
 ) -> (Vec<Giving>, Vec<Vec<i64>>) {
     let mut out = vec![Giving::default(); views.len()];
     let mut received_at: Vec<Vec<i64>> = vec![Vec::new(); views.len()];
@@ -398,40 +400,52 @@ fn donations(
             continue;
         }
         let counts = tick < until && !views[d].is_offline(tick);
-        if counts && troops {
-            let max = e.int(5) as f64;
-            let fill = if max > 0.0 { before / max } else { 0.0 };
-            let cap = if fill < 0.75 {
-                1.0
-            } else if fill >= 0.95 {
-                0.20
+        if counts {
+            let land_share = if land_tiles <= 0 || tick < BUCKET {
+                0.0
             } else {
-                1.0 - (fill - 0.75) / 0.20 * 0.80
+                let prev_b = usize::try_from(tick / BUCKET - 1).unwrap_or(0);
+                let h = h_tiles.get(prev_b).copied().unwrap_or(0).max(0);
+                h as f64 / land_tiles as f64
             };
-            let flags = e.int(6) as u8;
-            let front = if flags & (FLAG_FRONT | FLAG_NAVAL) != 0 {
-                1.20
+            let land_factor =
+                1.0 - 0.75 * ((land_share - 0.30) / (DECIDED_LAND_SHARE - 0.30)).clamp(0.0, 1.0);
+            if troops {
+                let max = e.int(5) as f64;
+                let fill = if max > 0.0 { before / max } else { 0.0 };
+                let cap = if fill < 0.75 {
+                    1.0
+                } else if fill >= 0.95 {
+                    0.20
+                } else {
+                    1.0 - (fill - 0.75) / 0.20 * 0.80
+                };
+                let flags = e.int(6) as u8;
+                let front = if flags & (FLAG_FRONT | FLAG_NAVAL) != 0 {
+                    1.20
+                } else {
+                    1.0
+                };
+                let mut quality = cap * front;
+                if flags & FLAG_FRONT != 0 && fill < 0.25 && views[r].alive_at(tick + CLUTCH_TICKS)
+                {
+                    quality = cap * 1.50;
+                }
+                out[d].troops_raw += amount;
+                out[d].troops_weighted += amount * quality * land_factor;
+                // Passing received troops on is not a gift from the middleman to the last player.
+                let relay = received_at[d]
+                    .last()
+                    .is_some_and(|t| tick - t <= RELAY_TICKS);
+                if !relay {
+                    out[r].troops_recv += amount;
+                }
             } else {
-                1.0
-            };
-            let mut quality = cap * front;
-            if flags & FLAG_FRONT != 0 && fill < 0.25 && views[r].alive_at(tick + CLUTCH_TICKS) {
-                quality = cap * 1.50;
+                let need = (e.int(5) as f64 / before.max(1.0)).clamp(0.5, 2.5);
+                out[d].gold_raw += amount;
+                out[d].gold_weighted += amount * need * land_factor;
+                out[r].gold_recv += amount;
             }
-            out[d].troops_raw += amount;
-            out[d].troops_weighted += amount * quality;
-            // Passing received troops on is not a gift from the middleman to the last player.
-            let relay = received_at[d]
-                .last()
-                .is_some_and(|t| tick - t <= RELAY_TICKS);
-            if !relay {
-                out[r].troops_recv += amount;
-            }
-        } else if counts {
-            let need = (e.int(5) as f64 / before.max(1.0)).clamp(0.5, 2.5);
-            out[d].gold_raw += amount;
-            out[d].gold_weighted += amount * need;
-            out[r].gold_recv += amount;
         }
         if troops {
             received_at[r].push(tick);
@@ -614,7 +628,8 @@ pub fn derive(f: &MatchFacts) -> Result<Derived, String> {
             .is_some_and(|c| *c == b'N')
     };
 
-    let (giving, received_at) = donations(&views, &by_actor, until);
+    let h_tiles = f.global.get("hTiles").map_or(&[][..], Vec::as_slice);
+    let (giving, received_at) = donations(&views, &by_actor, until, f.land_tiles, h_tiles);
     let kills = nation_kills(f, &by_actor, opening_end);
     let idle = idle_time(&views, &received_at, opening_end, until);
 
@@ -1097,6 +1112,99 @@ mod tests {
         let r = row(&f, 0);
         assert_eq!((r.gold_sent_net, r.gold_sent_qual), (200, 450));
         assert_eq!(row(&f, 1).gold_recv, 100);
+    }
+
+    #[test]
+    fn donation_land_share_discounts_late_troops_and_gold() {
+        let mut f = game();
+        // Bucket 9 closes at tick 999 (used for tick 1_000): 30% land -> factor 1.0.
+        // Bucket 19 closes at tick 1999 (used for tick 2_000): 60% land -> factor 0.4375.
+        let h_tiles = f.global.get_mut("hTiles").unwrap();
+        h_tiles[9] = 300;
+        h_tiles[19] = 600;
+
+        // Early donor at 30% human land: neutral quality = 1.0 for troops and gold.
+        f.players[0]
+            .ev
+            .push(ev(json!([1_000, "t", 2, 1_000, 10, 100, 0])));
+        f.players[0]
+            .ev
+            .push(ev(json!([1_000, "g", 2, 1_000, 1_000, 1_000])));
+
+        // Late donor at 60% human land: identical gifts discounted by 1 - 0.75 * (0.30 / 0.40) = 0.4375.
+        f.players[1]
+            .ev
+            .push(ev(json!([2_000, "t", 2, 1_000, 10, 100, 0])));
+        f.players[1]
+            .ev
+            .push(ev(json!([2_000, "g", 2, 1_000, 1_000, 1_000])));
+
+        let (early, late, recv) = (row(&f, 0), row(&f, 1), row(&f, 2));
+        assert_eq!(
+            (early.troops_sent_net, early.troops_sent_qual),
+            (1_000, 1_000)
+        );
+        assert_eq!((early.gold_sent_net, early.gold_sent_qual), (1_000, 1_000));
+        assert_eq!((late.troops_sent_net, late.troops_sent_qual), (1_000, 438));
+        assert_eq!((late.gold_sent_net, late.gold_sent_qual), (1_000, 438));
+        // Receiver still accounts for full raw troop and gold receipts.
+        assert_eq!((recv.troops_recv, recv.gold_recv), (2_000, 2_000));
+    }
+
+    #[test]
+    fn donation_land_share_defaults_and_preserves_relay_clutch_and_recv() {
+        // land_tiles == 0 defaults land_factor to 1.0 even with high hTiles.
+        let mut f = game();
+        f.land_tiles = 0;
+        f.global.insert("hTiles".into(), vec![1_000; BUCKETS]);
+        f.players[0]
+            .ev
+            .push(ev(json!([1_000, "t", 1, 1_000, 10, 100, 0])));
+        f.players[0]
+            .ev
+            .push(ev(json!([1_000, "g", 1, 1_000, 1_000, 1_000])));
+        let r0 = row(&f, 0);
+        assert_eq!((r0.troops_sent_qual, r0.gold_sent_qual), (1_000, 1_000));
+
+        // tick < BUCKET defaults land_factor to 1.0 regardless of bucket 0 hTiles.
+        let mut f = game();
+        f.global.get_mut("hTiles").unwrap()[0] = 650;
+        f.players[0]
+            .ev
+            .push(ev(json!([50, "t", 1, 1_000, 10, 100, 0])));
+        f.players[0]
+            .ev
+            .push(ev(json!([50, "g", 1, 1_000, 1_000, 1_000])));
+        let r0 = row(&f, 0);
+        assert_eq!((r0.troops_sent_qual, r0.gold_sent_qual), (1_000, 1_000));
+
+        // Relay, clutch, and full troops_recv remain intact under 60% land discount (factor 0.4375).
+        let mut f = game();
+        let h_tiles = f.global.get_mut("hTiles").unwrap();
+        h_tiles[19] = 600;
+        h_tiles[20] = 600;
+        // Clutch gift: front flag + fill 10% < 25% + receiver survives >= CLUTCH_TICKS (300).
+        f.players[0]
+            .ev
+            .push(ev(json!([2_000, "t", 1, 1_000, 10, 100, 1])));
+        // Player 1 relays 500 troops to Player 2 within RELAY_TICKS (200).
+        f.players[1]
+            .ev
+            .push(ev(json!([2_100, "t", 2, 500, 10, 100, 0])));
+        let (donor, middle, final_recv) = (row(&f, 0), row(&f, 1), row(&f, 2));
+        // 1_000 * 1.50 (clutch) * 0.4375 (60% land) = 656.25 -> 656.
+        assert_eq!(
+            (donor.troops_sent_net, donor.troops_sent_qual),
+            (1_000, 656)
+        );
+        // Full troops_recv funnel accountability is unchanged.
+        assert_eq!(middle.troops_recv, 1_000);
+        // Relayed gift is not counted as troops_recv on the final recipient.
+        assert_eq!(final_recv.troops_recv, 0);
+
+        // If receiver dies within CLUTCH_TICKS, clutch drops to 1.20 * 0.4375 = 0.525 -> 525.
+        f.players[1].death = Some((2_200, 3));
+        assert_eq!(row(&f, 0).troops_sent_qual, 525);
     }
 
     #[test]
