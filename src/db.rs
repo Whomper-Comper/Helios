@@ -4738,15 +4738,22 @@ pub async fn requeue_outdated_matches(pool: &SqlitePool) -> Result<i64, sqlx::Er
     Ok(requeued)
 }
 
-/// Recompute every feature row from the stored facts, after a formula change.
-pub async fn rederive_features(pool: &SqlitePool) -> Result<(usize, usize), sqlx::Error> {
-    let games: Vec<String> = sqlx::query_scalar(
+/// Recompute feature rows from the stored facts, after a formula change. `only` limits it to
+/// those matches; empty means all of them.
+pub async fn rederive_features(
+    pool: &SqlitePool,
+    only: &[String],
+) -> Result<(usize, usize), sqlx::Error> {
+    let mut games: Vec<String> = sqlx::query_scalar(
         "SELECT mf.game_id FROM facts.match_facts mf
          JOIN matches m ON m.external_id = mf.game_id
          WHERE m.telemetry_status = 'verified' ORDER BY mf.game_id",
     )
     .fetch_all(pool)
     .await?;
+    if !only.is_empty() {
+        games.retain(|g| only.contains(g));
+    }
     let decode = |e: String| sqlx::Error::Decode(e.into());
     let (mut matches, mut rows) = (0usize, 0usize);
     for chunk in games.chunks(50) {
@@ -8258,7 +8265,12 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(rederive_features(&pool).await.unwrap(), (1, 2));
+        let other = ["gOther".to_string()];
+        assert_eq!(rederive_features(&pool, &other).await.unwrap(), (0, 0));
+        assert_eq!(gen_sum().await, 0, "other matches stay as they are");
+        let this = ["gOlder".to_string()];
+        assert_eq!(rederive_features(&pool, &this).await.unwrap(), (1, 2));
+        assert_eq!(rederive_features(&pool, &[]).await.unwrap(), (1, 2));
         assert_eq!(gen_sum().await, before);
         assert_eq!(requeue_outdated_matches(&pool).await.unwrap(), 0);
 

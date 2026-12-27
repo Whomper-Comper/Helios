@@ -5,7 +5,7 @@ A worker replays a match with the original game engine and records **facts**: wh
 | Change | What it needs |
 | :--- | :--- |
 | A weight | `hvn-elo --replay` |
-| A formula in `derive` | `hvn-elo --rederive-features`, then `--replay` |
+| A formula in `derive` | `hvn-elo --rederive-features` (add match IDs to limit it), then `--replay` |
 | A fact that was never recorded | A new telemetry version and a new simulation of every match |
 
 Facts live in `hvn-elo-facts.db` beside the main database, compressed, one row per match and one per player. Deleting an account deletes its rows there too.
@@ -25,7 +25,7 @@ Matches nobody played:
 
 ## Features
 
-Unless noted, only events before **garbage time** count: from the point where humans hold 70% of the land, or fewer than two nations are left (if there ever were two), and at the latest at 85% of the match. "Nation" never includes tribes (bots). A human's **front** means touching a living nation.
+Unless noted, only events before **garbage time** count: from the point where humans hold 70% of the land, or fewer than two nations are left (if there ever were two, counting nations that already fell), and at the latest at 85% of the match. "Nation" never includes tribes (bots). A human's **front** means touching a living nation.
 
 | Feature | Meaning | Source in the engine |
 | :--- | :--- | :--- |

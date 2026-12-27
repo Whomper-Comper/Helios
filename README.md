@@ -89,7 +89,7 @@ Settings are read from the process environment, optionally loaded from a `.env` 
 | Command | Purpose |
 | :--- | :--- |
 | `hvn-elo --requeue-outdated` | Queue every match simulated before telemetry v3 again. Old features stay until they are replaced. Back up first |
-| `hvn-elo --rederive-features` | Recalculate features from stored facts after a formula change. No simulation |
+| `hvn-elo --rederive-features [MATCH_ID…]` | Recalculate features from stored facts after a formula change, for all matches or only those listed. No simulation |
 | `hvn-elo --calibrate [--out FILE]` | Fit the v2 weights on older matches and test them on newer ones. Writes the file only if they predict unseen matches better. Only reads the database; needs 3,000 matches with v3 telemetry |
 
 **Only verified matches count.** A new match is stored as `Pending`. When a worker submits its verified replay, the server rates it at once and changes only the players in it (and their clans and AI nations). Players without a verified match are not listed yet. `ELO_RATE_UNVERIFIED=true` also rates the others from their summary stats.

@@ -294,8 +294,15 @@ fn garbage_time(f: &MatchFacts) -> i64 {
     let alive = f.global.get("nAlive").unwrap_or(&empty);
     let mut had_two = false;
     for (b, (&h, &n)) in land.iter().zip(alive.iter()).enumerate() {
-        had_two |= n >= 2;
         let end = (b as i64 + 1) * BUCKET;
+        // `nAlive` is one sample per bucket, so a nation can fall before it is ever counted there.
+        let fallen = f
+            .nations
+            .iter()
+            .filter_map(|x| x.death)
+            .filter(|&(tick, _)| tick > f.start_tick && tick < end)
+            .count() as i64;
+        had_two |= n + fallen >= 2;
         if end <= f.start_tick {
             continue;
         }
@@ -910,6 +917,29 @@ mod tests {
         let mut f = game();
         f.global.insert("nAlive".into(), vec![1; BUCKETS]);
         assert_eq!(garbage_time(&f), 3_400);
+        // Also when that nation falls, and while nobody has spawned yet.
+        f.nations[0].death = Some((1_450, 0));
+        let alive = f.global.get_mut("nAlive").unwrap();
+        alive[..3].fill(0);
+        alive[14..].fill(0);
+        assert_eq!(garbage_time(&f), 3_400);
+    }
+
+    #[test]
+    fn garbage_time_sees_nations_that_fall_before_the_first_count() {
+        // Match fwRuhgPKYy: two nations, the first dead before the first sample saw both.
+        let mut f = game();
+        f.nations.truncate(2);
+        f.nations[0].death = Some((376, 1));
+        f.nations[1].death = Some((289, 0));
+        let mut alive = vec![0; BUCKETS];
+        alive[2] = 1;
+        f.global.insert("nAlive".into(), alive);
+        assert_eq!(garbage_time(&f), 300);
+        // Both within one sample.
+        f.nations[0].death = Some((295, 1));
+        f.global.insert("nAlive".into(), vec![0; BUCKETS]);
+        assert_eq!(garbage_time(&f), 300);
     }
 
     #[test]

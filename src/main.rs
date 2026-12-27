@@ -193,8 +193,14 @@ async fn main() {
         std::process::exit(run_calibration(&pool, &args, v2_cfg).await);
     }
 
-    if args.iter().any(|a| a == "--rederive-features") {
-        let (matches, rows) = db::rederive_features(&pool)
+    if let Some(at) = args.iter().position(|a| a == "--rederive-features") {
+        // Optional match ids after the flag limit it to those matches.
+        let only: Vec<String> = args[at + 1..]
+            .iter()
+            .take_while(|a| !a.starts_with("--"))
+            .cloned()
+            .collect();
+        let (matches, rows) = db::rederive_features(&pool, &only)
             .await
             .expect("failed to re-derive features");
         info!(
