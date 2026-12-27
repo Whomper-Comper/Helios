@@ -4,7 +4,7 @@
 - **SSH Config:** Use `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_PORT`, and `DEPLOY_SSH_KEY` (stored as GitHub Actions secrets for CI or in local gitignored `.env` for `--tuner`).
 - **Host / User:** `<DEPLOY_USER>@<DEPLOY_HOST>` (Oracle Cloud Ampere `aarch64`, Oracle Linux 9)
 - **Service:** `hvn-elo.service` (`systemd`, behind Nginx HTTPS on port `8080`)
-- **Required Runtime Env (fail-fast on server boot):** `OPENFRONT_API_KEY` (`ofdata_*`) and `OPENFRONT_USER_AGENT` must be set in `/etc/hvn-elo/env` or `/opt/hvn-elo/.env`.
+- **Required Runtime Env (fail-fast on server boot):** `OPENFRONT_API_KEY` (`ofdata_*`) and `OPENFRONT_USER_AGENT` must be set in `/etc/hvn-elo/env` or `/opt/hvn-elo/.env`. Optional: `OPENFRONT_IDENTITY_AUDIENCE=helios.numb.dev` turns player accounts on (unset = off).
 - **Paths on VM:**
   - Source directory: `~/hvn-elo`
   - Installed runtime: `/opt/hvn-elo/bin/hvn-elo` and `/opt/hvn-elo/public`
