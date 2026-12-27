@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::sync::RwLock;
 
+use crate::account_api;
+use crate::accounts::{self, AccountService};
 use crate::admin::{self, AdminAuth};
 use crate::assets::{self, AssetSlot};
 use crate::config::{self, SiteConfig};
@@ -105,6 +107,7 @@ pub struct AppState {
     pub cache: Arc<ResponseCache>,
     pub admin: Arc<AdminAuth>,
     pub worker_auth: Arc<WorkerAuth>,
+    pub accounts: Arc<AccountService>,
 }
 
 impl AppState {
@@ -113,12 +116,14 @@ impl AppState {
         cache: Arc<ResponseCache>,
         admin: Arc<AdminAuth>,
         worker_auth: Arc<WorkerAuth>,
+        accounts: Arc<AccountService>,
     ) -> Self {
         Self {
             pool,
             cache,
             admin,
             worker_auth,
+            accounts,
         }
     }
 }
@@ -165,6 +170,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/admin/audit", get(admin_audit_list))
         .merge(asset_upload_route)
         .merge(worker_api::router())
+        .merge(account_api::router())
         .with_state(state)
 }
 
@@ -319,7 +325,11 @@ async fn player_detail(
     let detail = db::get_player_detail(&state.pool, &id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("player '{id}' not found")))?;
-    let val = serde_json::to_value(detail)?;
+    let account = accounts::public_profile(&state.pool, &detail.player.external_id).await?;
+    let mut val = serde_json::to_value(detail)?;
+    if let Some(account) = account {
+        val["account"] = account;
+    }
     state.cache.insert(cache_key, val.clone()).await;
     Ok(Json(val))
 }
@@ -642,7 +652,7 @@ async fn public_config(State(state): State<AppState>) -> Result<Json<serde_json:
     Ok(Json(val))
 }
 
-fn no_store_json(status: StatusCode, body: serde_json::Value) -> Response {
+pub(crate) fn no_store_json(status: StatusCode, body: serde_json::Value) -> Response {
     let mut res = (status, Json(body)).into_response();
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -780,7 +790,7 @@ async fn admin_logout(
     Ok(res)
 }
 
-async fn require_admin(
+pub(crate) async fn require_admin(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<admin::SessionInfo, ApiError> {
@@ -791,7 +801,7 @@ async fn require_admin(
         .ok_or_else(|| ApiError::Unauthorized("Admin sign-in required.".to_string()))
 }
 
-async fn require_admin_mutating(
+pub(crate) async fn require_admin_mutating(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<admin::SessionInfo, ApiError> {
@@ -1098,7 +1108,7 @@ async fn match_detail(
 }
 
 #[derive(Debug)]
-enum ApiError {
+pub(crate) enum ApiError {
     BadRequest(String),
     Unauthorized(String),
     Forbidden(String),
@@ -1129,7 +1139,7 @@ impl IntoResponse for ApiError {
                 let mut res = no_store_json(
                     StatusCode::TOO_MANY_REQUESTS,
                     serde_json::json!({
-                        "error": format!("Too many failed login attempts. Try again in {retry_after}s.")
+                        "error": format!("Too many attempts. Try again in {retry_after}s.")
                     }),
                 );
                 if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {

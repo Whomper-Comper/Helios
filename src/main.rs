@@ -6,7 +6,7 @@ use std::time::Duration;
 use hvn_elo::admin::AdminAuth;
 use hvn_elo::api::ResponseCache;
 use hvn_elo::{
-    build_app_with_admin, calibrate, db, elo, elo_v2,
+    accounts, build_app_with_admin, calibrate, db, elo, elo_v2,
     ingest::{self, IngestConfig, OpenFrontAuth, OpenFrontClient},
     tuner,
 };
@@ -241,6 +241,7 @@ async fn main() {
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .expect("valid HOST:PORT socket address");
+    tokio::spawn(accounts::run_sweeper(pool.clone(), cache.clone()));
     let admin = Arc::new(AdminAuth::from_env());
     info!(
         admin_configured = admin.is_configured(),

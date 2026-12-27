@@ -65,6 +65,20 @@ const MAX_RETRY_CYCLES: u32 = 10;
 const MAX_RETRY_IDS: usize = 5000;
 const RETRY_PER_CYCLE: usize = 200;
 
+/// Requests per 10 s for checking identity tokens. With the poller (150) and the replay workers
+/// (90) this stays below OpenFront's limit of 250.
+pub const IDENTITY_MAX_REQ_PER_10S: u32 = 8;
+const IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why OpenFront did not confirm an identity token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityError {
+    /// Invalid, expired, or made for another site.
+    Rejected,
+    /// OpenFront did not answer; the token may be fine.
+    Unavailable,
+}
+
 /// Mandatory OpenFront authenticated API credentials (Section 0.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenFrontAuth {
@@ -473,6 +487,63 @@ impl OpenFrontClient {
         }
     }
 
+    /// Ask OpenFront which player an identity token belongs to
+    /// (`POST /public/identity_token/validate`). One attempt: the player is waiting.
+    pub async fn validate_identity_token(
+        &self,
+        token: &str,
+        audience: &str,
+    ) -> Result<String, IdentityError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Validated {
+            public_id: String,
+        }
+
+        let (_keep, mut never) = watch::channel(false);
+        let slot = tokio::time::timeout(IDENTITY_TIMEOUT, self.limiter.acquire(&mut never)).await;
+        if !matches!(slot, Ok(true)) {
+            return Err(IdentityError::Unavailable);
+        }
+        let url = format!("{}/public/identity_token/validate", self.api_base);
+        let sent = self
+            .http
+            .post(&url)
+            .timeout(IDENTITY_TIMEOUT)
+            .json(&serde_json::json!({ "token": token, "audience": audience }))
+            .send()
+            .await;
+        let resp = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "could not reach OpenFront to check an identity token");
+                return Err(IdentityError::Unavailable);
+            }
+        };
+        let status = resp.status();
+        if status == StatusCode::BAD_REQUEST {
+            return Err(IdentityError::Rejected);
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            self.limiter.trigger_cooldown(RATE_WINDOW).await;
+        }
+        if !status.is_success() {
+            warn!(%status, "OpenFront could not check an identity token");
+            return Err(IdentityError::Unavailable);
+        }
+        let public_id = resp
+            .json::<Validated>()
+            .await
+            .map(|v| v.public_id.trim().to_string())
+            .map_err(|_| IdentityError::Unavailable)?;
+        let usable = (1..=64).contains(&public_id.len())
+            && public_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && !public_id.eq_ignore_ascii_case("REDACTED");
+        usable.then_some(public_id).ok_or(IdentityError::Rejected)
+    }
+
     /// Paginate `GET /public/games?type=Public&playerTeams=Humans+Vs+Nations&limit=1000`
     /// using `after=${start},${game}` cursor pagination over `[window_start, window_end]`.
     pub async fn fetch_games_window(
@@ -636,7 +707,7 @@ pub async fn sync_recently_deleted_players(
         .await
         .map_err(|e| format!("failed to purge deleted players from SQLite: {e}"))?;
 
-    if summary.players_deleted > 0 || summary.matches_scrubbed > 0 {
+    if summary.players_deleted > 0 || summary.matches_scrubbed > 0 || summary.accounts_deleted > 0 {
         cache.invalidate_all().await;
     }
 
@@ -652,6 +723,7 @@ pub async fn sync_recently_deleted_players(
         players_deleted = summary.players_deleted,
         matches_scrubbed = summary.matches_scrubbed,
         nations_updated = summary.nations_updated,
+        accounts_deleted = summary.accounts_deleted,
         cursor = %cursor_iso,
         "completed recently-deleted players sync"
     );

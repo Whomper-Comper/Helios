@@ -1,3 +1,7 @@
+pub mod account_api;
+#[cfg(test)]
+mod account_tests;
+pub mod accounts;
 pub mod admin;
 pub mod api;
 pub mod assets;
@@ -22,6 +26,7 @@ use sqlx::SqlitePool;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::accounts::AccountService;
 use crate::admin::AdminAuth;
 use crate::api::{AppState, ResponseCache};
 use crate::worker_api::WorkerAuth;
@@ -51,7 +56,8 @@ pub fn build_app_with_admin(
     admin: Arc<AdminAuth>,
 ) -> Router {
     let worker_auth = Arc::new(WorkerAuth::from_env());
-    build_app_with_auth(public_dir, pool, cache, admin, worker_auth)
+    let accounts = Arc::new(AccountService::from_env());
+    build_app_with_auth(public_dir, pool, cache, admin, worker_auth, accounts)
 }
 
 pub fn build_app_with_auth(
@@ -60,10 +66,11 @@ pub fn build_app_with_auth(
     cache: Arc<ResponseCache>,
     admin: Arc<AdminAuth>,
     worker_auth: Arc<WorkerAuth>,
+    accounts: Arc<AccountService>,
 ) -> Router {
     let index_file = public_dir.join("index.html");
     let static_service = ServeDir::new(public_dir).fallback(ServeFile::new(index_file));
-    let state = AppState::new(pool, cache, admin, worker_auth);
+    let state = AppState::new(pool, cache, admin, worker_auth, accounts);
 
     api::router(state)
         .fallback_service(static_service)

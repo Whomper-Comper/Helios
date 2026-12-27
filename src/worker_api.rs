@@ -494,6 +494,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    use crate::accounts::AccountService;
     use crate::admin::AdminAuth;
     use crate::api::ResponseCache;
     use crate::build_app_with_auth;
@@ -521,6 +522,7 @@ mod tests {
             cache.clone(),
             admin.clone(),
             unconf,
+            Arc::new(AccountService::disabled()),
         );
         let res = app_off
             .oneshot(
@@ -540,7 +542,14 @@ mod tests {
             &["primary-secret", "secondary-secret"],
             120,
         ));
-        let app = build_app_with_auth(PathBuf::from("public"), pool, cache, admin, auth);
+        let app = build_app_with_auth(
+            PathBuf::from("public"),
+            pool,
+            cache,
+            admin,
+            auth,
+            Arc::new(AccountService::disabled()),
+        );
 
         for _ in 0..5 {
             let res = app

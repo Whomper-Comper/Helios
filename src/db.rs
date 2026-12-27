@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
+use crate::accounts;
 use crate::calibrate::CalibrationMatch;
 use crate::elo::{self, MatchContext, MatchParticipantInput, PlayerRatingState};
 use crate::elo_v2::{
@@ -55,7 +56,9 @@ pub async fn init_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
 
 /// Start a transaction that will write. It takes the write lock up front: a transaction that reads
 /// first and writes later fails at once, without waiting, when another one committed in between.
-async fn begin_write(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
+pub(crate) async fn begin_write(
+    pool: &SqlitePool,
+) -> Result<Transaction<'static, Sqlite>, sqlx::Error> {
     pool.begin_with("BEGIN IMMEDIATE").await
 }
 
@@ -2640,6 +2643,7 @@ async fn apply_match_in_tx(
         .await?;
         res.last_insert_rowid()
     };
+    accounts::refresh_match_label(tx, parsed).await?;
 
     if waiting {
         return Ok(());
@@ -2921,6 +2925,7 @@ pub struct PurgeSummary {
     pub players_deleted: usize,
     pub matches_scrubbed: usize,
     pub nations_updated: usize,
+    pub accounts_deleted: u64,
 }
 
 /// Redact matching `publicID`/`persistentID` entries inside raw OpenFront match JSON.
@@ -2972,7 +2977,7 @@ fn scrub_match_raw_json(raw_json: &str, target_ids: &HashSet<String>) -> Option<
 
 /// Matches with an id in `after+1..=up_to` whose raw JSON names one of the players. This also finds
 /// unrated lobbies, which have no participant rows.
-async fn matches_naming_players<'e>(
+pub(crate) async fn matches_naming_players<'e>(
     db: impl sqlx::Executor<'e, Database = Sqlite>,
     public_ids: &[String],
     after: i64,
@@ -3097,6 +3102,8 @@ pub async fn purge_deleted_players(
                 .bind(mid)
                 .execute(&mut *tx)
                 .await?;
+                // Another player in this match may be hidden.
+                accounts::refresh_match_label(&mut tx, &parsed).await?;
             } else {
                 sqlx::query("UPDATE matches SET raw_json = ?1 WHERE id = ?2")
                     .bind(&scrubbed)
@@ -3107,6 +3114,9 @@ pub async fn purge_deleted_players(
             matches_scrubbed += 1;
         }
     }
+
+    // Accounts, aliases, stars, follows and notifications.
+    let accounts_deleted = accounts::purge_players(&mut tx, &ordered_ids).await?;
 
     // 4. Delete player_features & player rows (FK cascade removes `match_participants`, `rating_history`, `role_ladders`).
     for chunk in player_ids.chunks(400) {
@@ -3171,6 +3181,7 @@ pub async fn purge_deleted_players(
         players_deleted,
         matches_scrubbed,
         nations_updated,
+        accounts_deleted,
     })
 }
 
@@ -4994,7 +5005,7 @@ pub async fn list_players(
     };
 
     let mut count_qb = QueryBuilder::<Sqlite>::new(
-        "SELECT COUNT(*) FROM players p LEFT JOIN nations n ON n.id = p.nation_id WHERE 1=1",
+        "SELECT COUNT(*) FROM public_players p LEFT JOIN nations n ON n.id = p.nation_id WHERE 1=1",
     );
     if let Some(reg) = region {
         count_qb.push(" AND p.region = ").push_bind(reg);
@@ -5027,7 +5038,7 @@ pub async fn list_players(
                 n.name AS nation_name,
                 CASE WHEN p.games_played > 0 THEN (CAST(p.wins AS REAL) * 100.0 / p.games_played) ELSE 0.0 END AS win_rate,
                 ROW_NUMBER() OVER (ORDER BY p.rating DESC, p.wins DESC, p.id ASC) AS rank
-            FROM players p
+            FROM public_players p
             LEFT JOIN nations n ON n.id = p.nation_id
         )
         SELECT id, external_id, rank, handle, nation_name, rating, rd, last_delta,
@@ -5067,9 +5078,10 @@ pub async fn list_players(
             let rating: f64 = r.get("rating");
             let streak_num: i64 = r.get("streak");
             let win_rate_raw: f64 = r.get("win_rate");
+            let external_id: String = r.get("external_id");
             PlayerRow {
-                id: r.get("id"),
-                external_id: r.get("external_id"),
+                id: accounts::public_row_id(&external_id, r.get("id")),
+                external_id,
                 rank: r.get("rank"),
                 name: r.get("handle"),
                 nation: r
@@ -5150,25 +5162,42 @@ pub struct PlayerDetailResponse {
     pub rating_history: Vec<RatingPoint>,
 }
 
+/// Public profile. Hidden players are found by their alias and shown without name and clan.
 pub async fn get_player_detail(
     pool: &SqlitePool,
-    id_or_external: &str,
+    id: &str,
 ) -> Result<Option<PlayerDetailResponse>, sqlx::Error> {
-    let parsed_id = id_or_external.parse::<i64>().ok();
+    match accounts::resolve_public_player(pool, id).await? {
+        Some(row_id) => player_detail(pool, "public_players", row_id).await,
+        None => Ok(None),
+    }
+}
+
+/// The player's own page: real name and clan, also in anonymous mode.
+pub async fn own_player_detail(
+    pool: &SqlitePool,
+    row_id: i64,
+) -> Result<Option<PlayerDetailResponse>, sqlx::Error> {
+    player_detail(pool, "players", row_id).await
+}
+
+async fn player_detail(
+    pool: &SqlitePool,
+    source: &'static str,
+    row_id: i64,
+) -> Result<Option<PlayerDetailResponse>, sqlx::Error> {
     // Rank is computed only for the requested player (rows ahead of it in the
     // global order, using idx_players_rating) instead of numbering every player.
-    let row = sqlx::query(
+    let row = sqlx::query(&format!(
         "WITH target AS (
             SELECT
                 p.id, p.external_id, p.handle, p.region, p.rating, p.rd, p.last_delta,
                 p.wins, p.losses, p.streak, p.games_played, p.updated_at,
                 n.name AS nation_name,
                 CASE WHEN p.games_played > 0 THEN (CAST(p.wins AS REAL) * 100.0 / p.games_played) ELSE 0.0 END AS win_rate
-            FROM players p
+            FROM {source} p
             LEFT JOIN nations n ON n.id = p.nation_id
-            WHERE p.external_id = ?1 OR (?2 IS NOT NULL AND p.id = ?2)
-            ORDER BY (p.external_id = ?1) DESC
-            LIMIT 1
+            WHERE p.id = ?1
         )
         SELECT p.id, p.external_id, p.handle, p.nation_name, p.rating, p.rd, p.last_delta,
                p.wins, p.losses, p.streak, p.games_played, p.win_rate, p.region, p.updated_at,
@@ -5176,10 +5205,9 @@ pub async fn get_player_detail(
                       WHERE q.rating > p.rating
                          OR (q.rating = p.rating AND (q.wins > p.wins
                              OR (q.wins = p.wins AND q.id < p.id))))) AS rank
-        FROM target p",
-    )
-    .bind(id_or_external)
-    .bind(parsed_id)
+        FROM target p"
+    ))
+    .bind(row_id)
     .fetch_optional(pool)
     .await?;
 
@@ -5191,9 +5219,10 @@ pub async fn get_player_detail(
     let rating: f64 = r.get("rating");
     let streak_num: i64 = r.get("streak");
     let win_rate_raw: f64 = r.get("win_rate");
+    let external_id: String = r.get("external_id");
     let player = PlayerRow {
-        id: pid,
-        external_id: r.get("external_id"),
+        id: accounts::public_row_id(&external_id, pid),
+        external_id,
         rank: r.get("rank"),
         name: r.get("handle"),
         nation: r
@@ -5352,7 +5381,7 @@ pub async fn list_role_leaderboard(
 
     let mut count_qb = QueryBuilder::<Sqlite>::new(
         "SELECT COUNT(*) FROM role_ladders rl
-         JOIN players p ON p.id = rl.player_id
+         JOIN public_players p ON p.id = rl.player_id
          LEFT JOIN nations n ON n.id = p.nation_id
          WHERE rl.role = ",
     );
@@ -5376,7 +5405,7 @@ pub async fn list_role_leaderboard(
                 rl.rating, rl.games_played, rl.avg_role_score, rl.updated_at,
                 ROW_NUMBER() OVER (ORDER BY rl.rating DESC, rl.games_played DESC, p.id ASC) AS rank
             FROM role_ladders rl
-            JOIN players p ON p.id = rl.player_id
+            JOIN public_players p ON p.id = rl.player_id
             LEFT JOIN nations n ON n.id = p.nation_id
             WHERE rl.role = ",
     );
@@ -5406,9 +5435,10 @@ pub async fn list_role_leaderboard(
         .into_iter()
         .map(|r| {
             let rating: f64 = r.get("rating");
+            let external_id: String = r.get("external_id");
             RoleLeaderboardRow {
-                id: r.get("id"),
-                external_id: r.get("external_id"),
+                id: accounts::public_row_id(&external_id, r.get("id")),
+                external_id,
                 rank: r.get("rank"),
                 name: r.get("handle"),
                 nation: r
@@ -5788,7 +5818,7 @@ pub async fn get_clan_detail_with(
                 p.id, p.external_id, p.handle, p.region, p.rating, p.rd, p.last_delta,
                 p.wins, p.losses, p.streak, p.games_played, p.updated_at,
                 CASE WHEN p.games_played > 0 THEN (CAST(p.wins AS REAL) * 100.0 / p.games_played) ELSE 0.0 END AS win_rate
-            FROM players p
+            FROM public_players p
             WHERE p.nation_id = ?1
             ORDER BY p.rating DESC, p.wins DESC, p.id ASC
             LIMIT 25
@@ -6152,7 +6182,7 @@ pub async fn get_ai_nation_detail(
                     COALESCE(m.lobby_offset, 0.0) AS lobby_offset,
                     COALESCE(m.telemetry_status, 'pending') AS telemetry_status,
                     m.num_players, m.max_players,
-                    m.humans_won, m.winner_label, m.runner_up_label, m.rating_swing,
+                    m.humans_won, COALESCE((SELECT o.winner_label FROM match_label_overrides o WHERE o.game_id = m.external_id), m.winner_label) AS winner_label, COALESCE((SELECT o.runner_up_label FROM match_label_overrides o WHERE o.game_id = m.external_id), m.runner_up_label) AS runner_up_label, m.rating_swing,
                     m.started_at, m.ended_at, m.duration_secs
              FROM ai_nation_matches anm
              JOIN matches m ON m.id = anm.match_id
@@ -6185,7 +6215,7 @@ pub async fn get_ai_nation_detail(
                 COALESCE(lobby_offset, 0.0) AS lobby_offset,
                 COALESCE(telemetry_status, 'pending') AS telemetry_status,
                 num_players, max_players,
-                humans_won, winner_label, runner_up_label, rating_swing,
+                humans_won, COALESCE((SELECT o.winner_label FROM match_label_overrides o WHERE o.game_id = matches.external_id), matches.winner_label) AS winner_label, COALESCE((SELECT o.runner_up_label FROM match_label_overrides o WHERE o.game_id = matches.external_id), matches.runner_up_label) AS runner_up_label, rating_swing,
                 started_at, ended_at, duration_secs
          FROM matches
          WHERE UPPER(difficulty) = ?1
@@ -6431,7 +6461,7 @@ pub async fn get_ai_map_detail(
                 COALESCE(lobby_offset, 0.0) AS lobby_offset,
                 COALESCE(telemetry_status, 'pending') AS telemetry_status,
                 num_players, max_players,
-                humans_won, winner_label, runner_up_label, rating_swing,
+                humans_won, COALESCE((SELECT o.winner_label FROM match_label_overrides o WHERE o.game_id = matches.external_id), matches.winner_label) AS winner_label, COALESCE((SELECT o.runner_up_label FROM match_label_overrides o WHERE o.game_id = matches.external_id), matches.runner_up_label) AS runner_up_label, rating_swing,
                 started_at, ended_at, duration_secs
          FROM matches
          WHERE map = ?1 AND difficulty = ?2
@@ -6567,9 +6597,9 @@ pub async fn list_matches_filtered(
                 .push_bind(pat.clone())
                 .push(") ESCAPE '\\' OR LOWER(m.external_id) LIKE LOWER(")
                 .push_bind(pat.clone())
-                .push(") ESCAPE '\\' OR LOWER(m.winner_label) LIKE LOWER(")
+                .push(") ESCAPE '\\' OR LOWER(COALESCE((SELECT o.winner_label FROM match_label_overrides o WHERE o.game_id = m.external_id), m.winner_label)) LIKE LOWER(")
                 .push_bind(pat.clone())
-                .push(") ESCAPE '\\' OR EXISTS (SELECT 1 FROM match_participants mp JOIN players p ON p.id = mp.player_id WHERE mp.match_id = m.id AND LOWER(p.handle) LIKE LOWER(")
+                .push(") ESCAPE '\\' OR EXISTS (SELECT 1 FROM match_participants mp JOIN public_players p ON p.id = mp.player_id WHERE mp.match_id = m.id AND LOWER(p.handle) LIKE LOWER(")
                 .push_bind(pat.clone())
                 .push(") ESCAPE '\\'))");
         }
@@ -6585,7 +6615,7 @@ pub async fn list_matches_filtered(
                 COALESCE(m.lobby_offset, 0.0) AS lobby_offset,
                 COALESCE(m.telemetry_status, 'pending') AS telemetry_status,
                 m.num_players, m.max_players,
-                m.humans_won, m.winner_label, m.runner_up_label, m.duration_secs,
+                m.humans_won, COALESCE((SELECT o.winner_label FROM match_label_overrides o WHERE o.game_id = m.external_id), m.winner_label) AS winner_label, COALESCE((SELECT o.runner_up_label FROM match_label_overrides o WHERE o.game_id = m.external_id), m.runner_up_label) AS runner_up_label, m.duration_secs,
                 m.rating_swing, m.started_at, m.ended_at
          FROM matches m
          WHERE 1=1",
@@ -6676,7 +6706,7 @@ pub async fn get_match_detail(
                 COALESCE(lobby_offset, 0.0) AS lobby_offset,
                 COALESCE(telemetry_status, 'pending') AS telemetry_status,
                 num_players, max_players,
-                humans_won, winner_label, runner_up_label, duration_secs,
+                humans_won, COALESCE((SELECT o.winner_label FROM match_label_overrides o WHERE o.game_id = matches.external_id), matches.winner_label) AS winner_label, COALESCE((SELECT o.runner_up_label FROM match_label_overrides o WHERE o.game_id = matches.external_id), matches.runner_up_label) AS runner_up_label, duration_secs,
                 rating_swing, started_at, ended_at, raw_json, elo_version
          FROM matches
          WHERE external_id = ?1 OR (?2 IS NOT NULL AND id = ?2)
@@ -6702,8 +6732,8 @@ pub async fn get_match_detail(
                 mp.won, mp.placement, mp.final_tiles, mp.killed_at_tick,
                 mp.rating_before, mp.rating_after, mp.delta
          FROM match_participants mp
-         JOIN players p ON p.id = mp.player_id
-         LEFT JOIN nations n ON n.id = mp.nation_id
+         JOIN public_players p ON p.id = mp.player_id
+         LEFT JOIN nations n ON n.id = mp.nation_id AND NOT p.is_anonymous
          WHERE mp.match_id = ?1
          ORDER BY mp.delta DESC, mp.placement ASC, p.handle COLLATE NOCASE ASC",
     )
@@ -6787,7 +6817,13 @@ pub async fn get_match_detail(
         if m_row.rating_swing == elo_v2::PENDING_SWING {
             unrated_reason = "Not rated yet. This match counts once its replay is verified.";
         }
-        for p in parsed.participants {
+        let hidden = accounts::hidden_players(pool).await?;
+        for mut p in parsed.participants {
+            if let Some((alias_id, alias_name)) = hidden.get(&p.external_id) {
+                p.external_id = alias_id.clone();
+                p.handle = alias_name.clone();
+                p.clan_tag = None;
+            }
             participants.push(MatchParticipantDetail {
                 external_id: p.external_id,
                 name: p.handle,
@@ -6902,8 +6938,8 @@ pub async fn get_insights(pool: &SqlitePool) -> Result<CommunityInsightsResponse
         "SELECT p.external_id, p.handle, p.clan_tag,
                 SUM(rh.delta) AS net_delta, COUNT(*) AS matches
          FROM rating_history rh
-         JOIN players p ON p.id = rh.player_id
-         WHERE rh.recorded_at >= ?1
+         JOIN public_players p ON p.id = rh.player_id
+         WHERE rh.recorded_at >= ?1 AND NOT p.is_anonymous
          GROUP BY rh.player_id
          HAVING COUNT(*) >= 2
          ORDER BY net_delta DESC
@@ -6923,8 +6959,8 @@ pub async fn get_insights(pool: &SqlitePool) -> Result<CommunityInsightsResponse
 
     let streak_row = sqlx::query(
         "SELECT external_id, handle, clan_tag, streak, rating
-         FROM players
-         WHERE streak > 0
+         FROM public_players
+         WHERE streak > 0 AND NOT is_anonymous
          ORDER BY streak DESC, rating DESC
          LIMIT 1",
     )
@@ -7018,15 +7054,18 @@ pub async fn compare_players(
     id_a: &str,
     id_b: &str,
 ) -> Result<Option<PlayerCompareResponse>, sqlx::Error> {
-    let Some(player_a) = get_player_detail(pool, id_a).await? else {
+    let (Some(pid_a), Some(pid_b)) = (
+        accounts::resolve_public_player(pool, id_a).await?,
+        accounts::resolve_public_player(pool, id_b).await?,
+    ) else {
         return Ok(None);
     };
-    let Some(player_b) = get_player_detail(pool, id_b).await? else {
+    let (Some(player_a), Some(player_b)) = (
+        player_detail(pool, "public_players", pid_a).await?,
+        player_detail(pool, "public_players", pid_b).await?,
+    ) else {
         return Ok(None);
     };
-
-    let pid_a = player_a.player.id;
-    let pid_b = player_b.player.id;
 
     let agg_row = sqlx::query(
         "SELECT

@@ -548,7 +548,7 @@ fn extract_session_token(headers: &HeaderMap) -> Option<&str> {
         .or_else(|| extract_cookie(headers, SESSION_COOKIE_NAME))
 }
 
-fn is_https_request(headers: &HeaderMap) -> bool {
+pub(crate) fn is_https_request(headers: &HeaderMap) -> bool {
     if let Some(proto) = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -564,7 +564,7 @@ fn is_https_request(headers: &HeaderMap) -> bool {
     false
 }
 
-fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in cookie_header.split(';') {
         let trimmed = part.trim();
@@ -598,13 +598,13 @@ fn load_credential_pair(user_key: &str, sha_key: &str, plain_key: &str) -> Optio
     })
 }
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hasher.finalize().into()
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex::encode(sha256_bytes(data))
 }
 
@@ -614,7 +614,7 @@ fn parse_hex_32(input: &str) -> Option<[u8; 32]> {
 }
 
 /// Constant-time 32-byte equality check (no early return).
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
         diff |= a[i] ^ b[i];

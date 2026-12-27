@@ -318,6 +318,32 @@ pub struct ParsedMatch {
     pub raw_json: String,
 }
 
+/// Winner and runner-up text of a match. It names the best human player.
+pub fn match_labels(
+    participants: &[ParsedParticipant],
+    humans_won: bool,
+    difficulty: &str,
+) -> (String, String) {
+    let top_human = participants
+        .first()
+        .map(|p| match &p.clan_tag {
+            Some(tag) => format!("{} [{}]", p.handle, tag),
+            None => p.handle.clone(),
+        })
+        .unwrap_or_else(|| "Humans".to_string());
+    let nations = format!("AI Nations ({difficulty})");
+    if !humans_won {
+        return (nations, format!("Humans · {top_human}"));
+    }
+    let winner_count = participants.iter().filter(|p| p.won).count();
+    let winner = if winner_count > 1 {
+        format!("Humans ({winner_count}) · {top_human}")
+    } else {
+        top_human
+    };
+    (winner, nations)
+}
+
 fn ms_to_rfc3339(ms: i64) -> Option<String> {
     Utc.timestamp_millis_opt(ms)
         .single()
@@ -554,34 +580,7 @@ pub fn parse_game_detail(
         p.placement = (idx + 1) as i64;
     }
 
-    let format_player_label = |p: &ParsedParticipant| -> String {
-        match &p.clan_tag {
-            Some(tag) => format!("{} [{}]", p.handle, tag),
-            None => p.handle.clone(),
-        }
-    };
-
-    let (winner_label, runner_up_label) = if humans_won {
-        let winner_count = participants.iter().filter(|p| p.won).count();
-        let top_human = participants
-            .first()
-            .map(format_player_label)
-            .unwrap_or_else(|| "Humans".to_string());
-        let winner = if winner_count > 1 {
-            format!("Humans ({winner_count}) · {top_human}")
-        } else {
-            top_human
-        };
-        let runner_up = format!("AI Nations ({difficulty})");
-        (winner, runner_up)
-    } else {
-        let winner = format!("AI Nations ({difficulty})");
-        let top_human = participants
-            .first()
-            .map(format_player_label)
-            .unwrap_or_else(|| "Humans".to_string());
-        (winner, format!("Humans · {top_human}"))
-    };
+    let (winner_label, runner_up_label) = match_labels(&participants, humans_won, &difficulty);
 
     let num_players = list_meta
         .and_then(|m| m.num_players)
