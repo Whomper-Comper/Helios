@@ -1123,18 +1123,32 @@
       const data = await apiJson('/api/admin/accounts');
       meta.textContent = !data.enabled
         ? 'Sign-in is off. Set OPENFRONT_IDENTITY_AUDIENCE in .env and restart to turn it on.'
-        : `Accounts: ${data.total.toLocaleString()}. The 100 with the newest bios are shown.`;
+        : `Accounts: ${data.total.toLocaleString()}. The 100 with the newest bios or links are shown.`;
       tbody.innerHTML = data.items.length
-        ? data.items.map(a => `
+        ? data.items.map(a => {
+          const bioParts = [];
+          if (a.bio) bioParts.push(`<div>${escapeHtml(a.bio)}</div>`);
+          if (a.slug) bioParts.push(`<div class="panel-meta"><code>/u/${escapeHtml(a.slug)}</code></div>`);
+          else if (a.hasSlug) bioParts.push('<div class="panel-meta">[custom slug hidden]</div>');
+          if (Array.isArray(a.links) && a.links.length) {
+            bioParts.push(`<div class="panel-meta">${a.links.map(l => `${escapeHtml(l.label || l.site)}: ${escapeHtml(l.display || l.handle)}`).join(' · ')}</div>`);
+          }
+          const latestUpdate = [a.bioUpdatedAt, a.linksUpdatedAt]
+            .filter(Boolean)
+            .sort((x, y) => (Date.parse(y) || 0) - (Date.parse(x) || 0))[0];
+          const hasAnyLinks = Boolean(a.slug || a.hasSlug || (a.links && a.links.length));
+          return `
           <tr>
             <td class="td-left"><strong>${escapeHtml(a.name || a.publicId || 'Anonymous')}</strong>${a.locked ? ' <span class="badge badge-status-paused">locked</span>' : ''}</td>
-            <td class="td-left account-bio-cell">${a.bio ? escapeHtml(a.bio) : '<span style="color:var(--text-muted)">None</span>'}</td>
-            <td class="td-left mobile-hide">${a.bioUpdatedAt ? escapeHtml(new Date(a.bioUpdatedAt).toLocaleString()) : '—'}</td>
+            <td class="td-left account-bio-cell">${bioParts.length ? bioParts.join('') : '<span style="color:var(--text-muted)">None</span>'}</td>
+            <td class="td-left mobile-hide">${latestUpdate ? escapeHtml(new Date(latestUpdate).toLocaleString()) : '—'}</td>
             <td class="td-right account-actions-cell">
               <button type="button" class="page-btn" data-account-id="${a.id}" data-account-action="clear-bio" ${a.bio ? '' : 'disabled'}>Clear bio</button>
+              <button type="button" class="page-btn" data-account-id="${a.id}" data-account-action="clear-links" ${hasAnyLinks ? '' : 'disabled'}>Clear links</button>
               <button type="button" class="page-btn" data-account-id="${a.id}" data-account-action="${a.locked ? 'unlock' : 'lock'}">${a.locked ? 'Unlock' : 'Lock'} editing</button>
             </td>
-          </tr>`).join('')
+          </tr>`;
+        }).join('')
         : '<tr><td colspan="4" class="td-center" style="color:var(--text-muted)">No accounts yet.</td></tr>';
     } catch (err) {
       meta.textContent = `Could not load accounts: ${err.message}`;
@@ -1149,6 +1163,8 @@
     try {
       if (accountAction === 'clear-bio') {
         await apiJson(`/api/admin/accounts/${accountId}/clear-bio`, { method: 'POST' });
+      } else if (accountAction === 'clear-links') {
+        await apiJson(`/api/admin/accounts/${accountId}/clear-links`, { method: 'POST' });
       } else {
         await apiJson(`/api/admin/accounts/${accountId}/lock`, { method: 'PUT', body: JSON.stringify({ locked: accountAction === 'lock' }) });
       }

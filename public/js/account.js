@@ -17,6 +17,21 @@
     ['settings', 'Settings']
   ];
   const ACCENTS = ['default', 'mint', 'blue', 'purple', 'gold', 'red', 'green'];
+  const LINK_SITES = [
+    ['', 'None'],
+    ['youtube', 'YouTube'],
+    ['twitch', 'Twitch'],
+    ['github', 'GitHub'],
+    ['x', 'X'],
+    ['discord', 'Discord invite']
+  ];
+  const RARITY_LABELS = {
+    common: 'Common',
+    rare: 'Rare',
+    epic: 'Epic',
+    legendary: 'Legendary',
+    mythic: 'Mythic'
+  };
   const KINDS = [
     ['match', 'A match of yours is rated'],
     ['peak', 'You reach a new peak rating'],
@@ -39,6 +54,48 @@
 
   const ui = () => window.hvnUi;
   const esc = value => ui().escapeHtml(value);
+
+  function rarityKey(r) {
+    return Object.prototype.hasOwnProperty.call(RARITY_LABELS, r) ? r : 'common';
+  }
+
+  function creatorBadgeHtml() {
+    return '<span class="badge badge-creator" title="Creator of HvN Elo"><span class="material-symbols-outlined ach-badge-icon" aria-hidden="true">auto_awesome</span>Creator</span>';
+  }
+
+  function rarityBadgeHtml(b) {
+    const rarity = rarityKey(b && b.rarity);
+    return `<span class="badge ach-badge ach-rarity-${esc(rarity)}" title="${esc(b.title + (b.detail ? ' — ' + b.detail : ''))}"><span class="material-symbols-outlined ach-badge-icon" aria-hidden="true">${esc(b.icon || 'military_tech')}</span>${esc(b.title)}</span>`;
+  }
+
+  async function copyToClipboard(text, btn) {
+    if (!text) return;
+    if (btn && !btn.dataset.copyLabel) btn.dataset.copyLabel = btn.textContent;
+    const orig = (btn && btn.dataset.copyLabel) || 'Copy';
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const tmp = document.createElement('input');
+        tmp.value = text;
+        document.body.appendChild(tmp);
+        tmp.select();
+        document.execCommand('copy');
+        document.body.removeChild(tmp);
+      }
+      if (btn) {
+        btn.textContent = 'Copied!';
+        clearTimeout(btn._copyTimer);
+        btn._copyTimer = setTimeout(() => { btn.textContent = orig; }, 1600);
+      }
+    } catch (_) {
+      if (btn) {
+        btn.textContent = 'Copy failed';
+        clearTimeout(btn._copyTimer);
+        btn._copyTimer = setTimeout(() => { btn.textContent = orig; }, 1600);
+      }
+    }
+  }
 
   async function api(method, path, body) {
     const res = await fetch(`/api/me${path}`, {
@@ -283,14 +340,30 @@
   }
 
   function overview() {
+    const a = me.account;
+    const publicId = a.anonymous ? a.aliasId : a.publicId;
+    const profileUrl = `${window.location.origin}${a.profilePath || ('/players/' + encodeURIComponent(publicId))}`;
+    const achByKey = new Map((dash.achievements || []).map(x => [x.key, x]));
+    const featuredBadges = (a.badges || []).map(k => achByKey.get(k)).filter(x => x && x.earnedAt);
+    const identityBar = `
+      <div class="sleek-card me-profile-link-bar">
+        <div class="me-profile-link-main">
+          <span class="me-profile-link-label">Helios profile link</span>
+          <code class="me-profile-link-url">${esc(profileUrl)}</code>
+        </div>
+        <button type="button" class="page-btn" data-me="copy-profile-link" data-copy-url="${esc(profileUrl)}">Copy profile link</button>
+      </div>
+      ${(a.creator || featuredBadges.length) ? `<div class="role-badge-strip me-overview-badges">${a.creator ? creatorBadgeHtml() : ''}${featuredBadges.map(rarityBadgeHtml).join('')}</div>` : ''}`;
+
     const detail = dash.detail;
     if (!detail) {
-      return `<div class="status-bar info">You have no rated matches yet. Play a public Humans vs Nations match, and your rating appears here once its replay is verified.</div>${achievementsHtml()}`;
+      return `${identityBar}<div class="status-bar info">You have no rated matches yet. Play a public Humans vs Nations match, and your rating appears here once its replay is verified.</div>${achievementsHtml()}`;
     }
     const p = detail.player;
     const since = dash.sinceLastVisit;
     const badges = detail.roleBadges || [];
     return `
+      ${identityBar}
       <div class="me-stats">
         ${stat('Rank', `#${p.rank.toLocaleString()}`)}
         ${stat('Rating', `${ui().formatRating(p.rating)} ${ui().tierBadge(p.tier)}`)}
@@ -339,17 +412,23 @@
     return `
       <div class="modal-section-title">Achievements (${earned} of ${dash.achievements.length})</div>
       <div class="me-achievements">
-        ${dash.achievements.map(x => `
-          <div class="diag-stat me-achievement ${x.earnedAt ? 'earned' : ''}">
-            <span class="material-symbols-outlined" aria-hidden="true">${esc(x.icon)}</span>
-            <div>
-              <strong>${esc(x.title)}</strong>
+        ${dash.achievements.map(x => {
+          const rarity = rarityKey(x.rarity);
+          return `
+          <div class="diag-stat me-achievement ${x.earnedAt ? 'earned' : ''}" data-rarity="${esc(rarity)}">
+            <span class="material-symbols-outlined" aria-hidden="true">${esc(x.icon || 'military_tech')}</span>
+            <div class="me-achievement-body">
+              <div class="me-achievement-head">
+                <strong>${esc(x.title)}</strong>
+                <span class="ach-rarity-pill ach-rarity-${esc(rarity)}">${esc(RARITY_LABELS[rarity])}</span>
+              </div>
               <p class="panel-meta">${esc(x.detail)}</p>
               <p class="panel-meta">${x.earnedAt
                 ? `Earned ${ui().formatRelativeTime(x.earnedAt)}`
                 : x.goal > 1 ? `${ui().formatInt(Math.min(x.value, x.goal))} of ${ui().formatInt(x.goal)}` : 'Not earned yet'}</p>
             </div>
-          </div>`).join('')}
+          </div>`;
+        }).join('')}
       </div>`;
   }
 
@@ -397,9 +476,12 @@
     const recent = dash.detail ? dash.detail.recentMatches : [];
     // A pinned match can be older than the recent list.
     const older = a.pins.filter(id => !recent.some(m => m.externalId === id));
+    const earnedBadges = (dash.achievements || []).filter(x => x.earnedAt);
+    const selectedBadges = Array.isArray(a.badges) ? a.badges : [];
+    const currentLinks = Array.isArray(a.links) ? a.links : [];
     const locked = a.profileLocked ? 'disabled' : '';
     return `
-      ${a.anonymous ? '<div class="status-bar info">Anonymous mode is on, so nobody sees your bio, pins, achievements or follow list.</div>' : ''}
+      ${a.anonymous ? '<div class="status-bar info">Anonymous mode is on, so nobody sees your bio, profile links, featured badges, pins, achievements or follow list.</div>' : ''}
       ${a.profileLocked ? '<div class="status-bar error">A moderator locked profile editing for this account.</div>' : ''}
       <div class="legal-grid">
         <form id="me-profile" class="legal-card sleek-card" novalidate>
@@ -409,10 +491,45 @@
             <textarea id="me-bio" class="admin-textarea" maxlength="160" rows="3" ${locked}>${esc(a.bio)}</textarea>
             <span class="panel-meta"><span id="me-bio-count"></span> Plain text, no links.</span>
           </div>
+          <div class="admin-field">
+            <label for="me-slug">Custom Helios profile link</label>
+            <div class="me-slug-row">
+              <span class="me-slug-prefix">${esc(window.location.host)}/u/</span>
+              <input type="text" id="me-slug" name="slug" class="admin-input" maxlength="24" placeholder="your-handle" value="${esc(a.slug || '')}" autocomplete="off" spellcheck="false" ${locked} />
+            </div>
+            <span class="panel-meta">3–24 lowercase letters, numbers, - or _. Leave blank to use your player ID.</span>
+          </div>
+          <fieldset class="me-fieldset" ${locked}>
+            <legend>External links (up to 3)</legend>
+            <div class="me-links">
+              ${[0, 1, 2].map(i => {
+                const cur = currentLinks[i] || { site: '', handle: '' };
+                return `
+                  <div class="me-link-row">
+                    <select name="link-site" class="admin-input" aria-label="Link ${i + 1} platform">
+                      ${LINK_SITES.map(([val, lbl]) => `<option value="${esc(val)}" ${cur.site === val ? 'selected' : ''}>${esc(lbl)}</option>`).join('')}
+                    </select>
+                    <input type="text" name="link-handle" class="admin-input" maxlength="40" placeholder="Handle or invite code" value="${esc(cur.handle || '')}" autocomplete="off" spellcheck="false" aria-label="Link ${i + 1} handle or invite code" />
+                  </div>`;
+              }).join('')}
+            </div>
+          </fieldset>
           <fieldset class="me-fieldset" ${locked}>
             <legend>Accent colour</legend>
             <div class="me-accents">
               ${ACCENTS.map(c => `<label title="${c}"><input type="radio" name="accent" value="${c}" ${a.accent === c ? 'checked' : ''} aria-label="${c}" /><span class="me-swatch" data-accent="${c}"></span></label>`).join('')}
+            </div>
+          </fieldset>
+          <fieldset class="me-fieldset" ${locked}>
+            <legend>Featured badges (up to 3)</legend>
+            <div class="me-pins">
+              ${earnedBadges.length
+                ? earnedBadges.map(x => {
+                  const rarity = rarityKey(x.rarity);
+                  const label = `<span class="me-badge-option"><span class="material-symbols-outlined ach-badge-icon" aria-hidden="true">${esc(x.icon || 'military_tech')}</span><span>${esc(x.title)}</span><span class="ach-rarity-pill ach-rarity-${esc(rarity)}">${esc(RARITY_LABELS[rarity])}</span></span>`;
+                  return switchRow(`name="badge" value="${esc(x.key)}"`, label, selectedBadges.includes(x.key), x.detail ? esc(x.detail) : '');
+                }).join('')
+                : '<p class="panel-meta">Earn achievements by playing rated HvN matches, then choose up to 3 to feature on your profile.</p>'}
             </div>
           </fieldset>
           <fieldset class="me-fieldset" ${locked}>
@@ -428,8 +545,8 @@
         <div class="legal-card sleek-card">
           <h3>What others can see</h3>
           ${switchRow('data-share="shareBadge"', 'Verified badge', a.shareBadge, 'Shows that this account belongs to you')}
-          ${switchRow('data-share="shareProfile"', 'Bio, accent and pinned matches', a.shareProfile)}
-          ${switchRow('data-share="shareAchievements"', 'Achievements', a.shareAchievements)}
+          ${switchRow('data-share="shareProfile"', 'Bio, accent, profile links and pinned matches', a.shareProfile)}
+          ${switchRow('data-share="shareAchievements"', 'Achievements and featured badges', a.shareAchievements)}
           ${switchRow('data-share="shareFollows"', 'Players you follow', a.shareFollows)}
         </div>
       </div>`;
@@ -535,6 +652,7 @@
 
   const ACTIONS = {
     retry: () => boot(),
+    'copy-profile-link': (_id, el) => copyToClipboard(el && el.dataset.copyUrl, el),
     'sign-out': () => signOut(false),
     'sign-out-all': () => signOut(true),
     'sign-out-device': id => change(() => api('DELETE', `/devices/${encodeURIComponent(id)}`), 'The device is signed out.'),
@@ -563,7 +681,12 @@
     if (!inside) return;
     const action = event.target.closest('[data-me]');
     if (action) {
-      ACTIONS[action.dataset.me](action.dataset.id);
+      ACTIONS[action.dataset.me](action.dataset.id, action);
+      return;
+    }
+    const copyBtn = event.target.closest('[data-copy-url]');
+    if (copyBtn) {
+      copyToClipboard(copyBtn.dataset.copyUrl, copyBtn);
       return;
     }
     const open = event.target.closest('[data-open]');
@@ -580,8 +703,21 @@
     }
     if (form.id === 'me-profile') {
       const data = new FormData(form);
+      const links = [...form.querySelectorAll('.me-link-row')]
+        .map(row => ({
+          site: (row.querySelector('[name="link-site"]')?.value || '').trim(),
+          handle: (row.querySelector('[name="link-handle"]')?.value || '').trim()
+        }))
+        .filter(l => l.site && l.handle);
       await change(
-        () => api('PUT', '/profile', { bio: document.getElementById('me-bio').value, accent: data.get('accent'), pins: data.getAll('pin') }),
+        () => api('PUT', '/profile', {
+          bio: document.getElementById('me-bio').value,
+          accent: data.get('accent'),
+          pins: data.getAll('pin'),
+          badges: data.getAll('badge'),
+          slug: document.getElementById('me-slug').value.trim(),
+          links
+        }),
         'Your profile is saved.'
       );
     }
@@ -604,6 +740,8 @@
   root.addEventListener('change', event => {
     const input = event.target;
     if (input.name === 'pin' && input.checked && root.querySelectorAll('[name="pin"]:checked').length > 3) {
+      input.checked = false;
+    } else if (input.name === 'badge' && input.checked && root.querySelectorAll('[name="badge"]:checked').length > 3) {
       input.checked = false;
     } else if (input.dataset.share) {
       saveSwitch(input, { [input.dataset.share]: input.checked });
@@ -706,24 +844,41 @@
     const mine = me.account && [me.account.publicId, me.account.aliasId].includes(player.externalId);
     const canFollow = me.account && !mine && !player.externalId.startsWith('hidden-');
     const followed = canFollow && me.account.follows.includes(player.externalId);
-    const verified = account && account.verified;
-    if (verified || canFollow) {
+    const creator = Boolean(account && account.creator);
+    const verified = Boolean(account && account.verified);
+    const featuredBadges = (account && Array.isArray(account.badges)) ? account.badges : [];
+    if (creator || verified || featuredBadges.length || canFollow) {
       summary.insertAdjacentHTML('beforeend', `
         <span class="account-extra me-actions">
+          ${creator ? creatorBadgeHtml() : ''}
           ${verified ? '<span class="badge badge-status-verified" title="The owner of this OpenFront account signed in here">✓ Verified player</span>' : ''}
+          ${featuredBadges.map(rarityBadgeHtml).join('')}
           ${canFollow ? `<button type="button" class="page-btn" data-follow="${esc(player.externalId)}" aria-pressed="${followed}">${followed ? 'Following' : 'Follow'}</button>` : ''}
           <span class="val-neg" role="alert"></span>
         </span>`);
     }
     if (!account) return;
+    const slug = account.slug ? String(account.slug) : '';
+    const links = (account.links || []).filter(l => l && typeof l.url === 'string' && l.url.startsWith('https://'));
     const pins = account.pins || [];
     const earned = account.achievements || [];
     const follows = account.follows || [];
-    if (!account.bio && !pins.length && !earned.length && !follows.length) return;
+    if (!account.bio && !slug && !links.length && !pins.length && !earned.length && !follows.length) return;
+    const slugUrl = slug ? `${window.location.origin}/u/${encodeURIComponent(slug)}` : '';
     body.insertAdjacentHTML('afterbegin', `
       <div class="account-extra chart-card player-card" data-accent="${esc(account.accent || 'default')}">
         ${account.bio ? `<p class="player-bio">${esc(account.bio)}</p>` : ''}
-        ${earned.length ? `<div class="role-badge-strip">${earned.map(x => `<span class="badge badge-tier-s" title="${esc(x.detail)}">${esc(x.title)}</span>`).join('')}</div>` : ''}
+        ${slug ? `
+          <div class="me-profile-link-chip">
+            <span class="material-symbols-outlined ach-badge-icon" aria-hidden="true">link</span>
+            <code>${esc(window.location.host)}/u/${esc(slug)}</code>
+            <button type="button" class="page-btn" data-copy-url="${esc(slugUrl)}">Copy</button>
+          </div>` : ''}
+        ${links.length ? `
+          <div class="me-actions profile-links-row">
+            ${links.map(l => `<a class="profile-link-pill" href="${esc(l.url)}" target="_blank" rel="nofollow ugc noopener noreferrer"><span class="profile-link-site">${esc(l.label || l.site)}</span><span class="profile-link-handle">${esc(l.display || l.handle)}</span><span class="material-symbols-outlined ach-badge-icon" aria-hidden="true">open_in_new</span></a>`).join('')}
+          </div>` : ''}
+        ${earned.length ? `<div class="role-badge-strip">${earned.map(rarityBadgeHtml).join('')}</div>` : ''}
         ${pins.length ? `<div class="modal-section-title">Pinned matches</div><div class="me-actions">${pins.map(m => `
           <button type="button" class="page-btn" data-open="match" data-id="${esc(m.gameId)}">${esc(m.map)} · ${esc(m.difficulty)} · ${m.won ? 'Win' : 'Loss'} ${ui().formatDelta(m.delta)}</button>`).join('')}</div>` : ''}
         ${follows.length ? `<div class="modal-section-title">Follows</div><div class="me-actions">${follows.map(f => `

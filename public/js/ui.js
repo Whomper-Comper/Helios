@@ -1201,6 +1201,7 @@
   async function openModal(type, id, pushUrl = true) {
     const reqId = ++modalReqId;
     destroyModalChart();
+    if (modalCopyBtn) delete modalCopyBtn.dataset.sharePath;
 
     const normalizedId = String(id || '').trim();
     if (!normalizedId) return;
@@ -1244,6 +1245,11 @@
         const detail = await fetchJson(`/api/players/${encodeURIComponent(normalizedId)}`);
         if (reqId !== modalReqId) return;
         const p = detail.player;
+        if (modalCopyBtn) {
+          modalCopyBtn.dataset.sharePath = (detail.account && detail.account.slug)
+            ? '/u/' + encodeURIComponent(detail.account.slug)
+            : '/players/' + encodeURIComponent(p.externalId);
+        }
         const history = detail.ratingHistory || [];
         const recent = detail.recentMatches || [];
         const badges = detail.roleBadges || [];
@@ -1595,7 +1601,7 @@
     if (detailDialog.open) {
       detailDialog.close();
     }
-    if (updateUrl && /^\/(players|nations|clans|ai-maps|matches)\/[^/]+/.test(window.location.pathname)) {
+    if (updateUrl && /^\/(?:(?:players|nations|clans|ai-maps|matches|u)\/|@)[^/]+/.test(window.location.pathname)) {
       window.navigateTo(returnPath, true);
     }
   }
@@ -1626,7 +1632,9 @@
 
   if (modalCopyBtn) {
     modalCopyBtn.addEventListener('click', async () => {
-      const url = window.location.href;
+      const url = modalCopyBtn.dataset.sharePath
+        ? (window.location.origin + modalCopyBtn.dataset.sharePath)
+        : window.location.href;
       try {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           await navigator.clipboard.writeText(url);
@@ -1690,11 +1698,21 @@
 
   function renderRoute(path) {
     const normalized = normalizePath(path);
+    const vanityMatch = normalized.match(/^\/(?:u\/|@)([^/]+)$/);
     const playerMatch = normalized.match(/^\/players\/([^/]+)$/);
     const nationMatch = normalized.match(/^\/nations\/([^/]+)$/);
     const clanMatch = normalized.match(/^\/clans\/([^/]+)$/);
     const aiMapMatch = normalized.match(/^\/ai-maps\/([^/]+)$/);
     const matchDetailMatch = normalized.match(/^\/matches\/([^/]+)$/);
+
+    if (vanityMatch) {
+      activatePanel('players');
+      updateActiveNav('/players');
+      if (!state.players.loaded) loadPlayers();
+      openModal('player', decodeURIComponent(vanityMatch[1]), false);
+      clearSearch();
+      return;
+    }
 
     if (matchDetailMatch) {
       activatePanel('matches');
@@ -1966,6 +1984,7 @@
   // Side-by-side Player Compare Modal
   async function openCompareModal(defaultA = '', defaultB = '') {
     destroyModalChart();
+    if (modalCopyBtn) delete modalCopyBtn.dataset.sharePath;
     state.modal.open = true;
     state.modal.type = 'compare';
     modalTitle.textContent = 'Compare Two Players';

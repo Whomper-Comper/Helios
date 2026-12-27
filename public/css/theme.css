@@ -3450,6 +3450,296 @@ td.me-actions { display: table-cell; }
 .player-card { border-left: 3px solid var(--player-accent); display: flex; flex-direction: column; gap: 10px; }
 .player-bio { color: var(--text); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
 
+/* ── Creator, Rarity Achievement Badges & Profile Links ───── */
+.ach-badge-icon {
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.badge-creator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #f8fafc;
+  background:
+    linear-gradient(135deg, rgba(116, 235, 213, 0.24), rgba(251, 191, 36, 0.22)) padding-box,
+    linear-gradient(135deg, rgba(116, 235, 213, 0.85), rgba(251, 191, 36, 0.85)) border-box;
+  border: 1px solid transparent;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 0 12px rgba(116, 235, 213, 0.22), 0 0 16px rgba(251, 191, 36, 0.18);
+}
+.badge-creator .ach-badge-icon { color: #fde68a; }
+
+.ach-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.ach-rarity-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.ach-rarity-common {
+  background: rgba(148, 163, 184, 0.14);
+  border-color: rgba(148, 163, 184, 0.3);
+  color: #cbd5e1;
+}
+.ach-rarity-rare {
+  background: rgba(56, 189, 248, 0.15);
+  border-color: rgba(56, 189, 248, 0.38);
+  color: #7dd3fc;
+}
+.ach-rarity-epic {
+  background: rgba(167, 139, 250, 0.16);
+  border-color: rgba(167, 139, 250, 0.42);
+  color: #c4b5fd;
+}
+.ach-rarity-legendary {
+  background: rgba(251, 191, 36, 0.16);
+  border-color: rgba(251, 191, 36, 0.46);
+  color: #fde68a;
+  box-shadow: 0 0 10px rgba(251, 191, 36, 0.14);
+}
+.ach-rarity-mythic {
+  background:
+    linear-gradient(135deg, rgba(244, 114, 182, 0.2), rgba(116, 235, 213, 0.18), rgba(167, 139, 250, 0.22)) padding-box,
+    linear-gradient(135deg, rgba(244, 114, 182, 0.65), rgba(116, 235, 213, 0.65), rgba(167, 139, 250, 0.65)) border-box;
+  border-color: transparent;
+  color: #fbcfe8;
+  box-shadow: 0 0 12px rgba(244, 114, 182, 0.18), 0 0 14px rgba(116, 235, 213, 0.14);
+}
+
+.me-achievement-body { min-width: 0; flex: 1; }
+.me-achievement-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.me-achievement[data-rarity] {
+  transition: border-color var(--transition), box-shadow var(--transition);
+}
+.me-achievement.earned[data-rarity="common"] { border-color: rgba(148, 163, 184, 0.36); }
+.me-achievement.earned[data-rarity="common"] .material-symbols-outlined { color: #cbd5e1; }
+.me-achievement.earned[data-rarity="rare"] { border-color: rgba(56, 189, 248, 0.42); }
+.me-achievement.earned[data-rarity="rare"] .material-symbols-outlined { color: #7dd3fc; }
+.me-achievement.earned[data-rarity="epic"] { border-color: rgba(167, 139, 250, 0.45); }
+.me-achievement.earned[data-rarity="epic"] .material-symbols-outlined { color: #c4b5fd; }
+.me-achievement.earned[data-rarity="legendary"] {
+  border-color: rgba(251, 191, 36, 0.5);
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.1);
+}
+.me-achievement.earned[data-rarity="legendary"] .material-symbols-outlined { color: #fbbf24; }
+.me-achievement.earned[data-rarity="mythic"] {
+  border-color: rgba(244, 114, 182, 0.52);
+  box-shadow: 0 0 16px rgba(244, 114, 182, 0.12), 0 0 18px rgba(116, 235, 213, 0.08);
+}
+.me-achievement.earned[data-rarity="mythic"] .material-symbols-outlined { color: #f472b6; }
+
+.me-overview-badges { margin-top: 0; }
+.me-badge-option {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.me-profile-link-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+}
+.me-profile-link-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.me-profile-link-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.me-profile-link-url {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--accent-blue);
+  overflow-wrap: anywhere;
+}
+
+.me-profile-link-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-self: flex-start;
+  padding: 5px 8px 5px 11px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--card-bg-h) 78%, transparent);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  max-width: 100%;
+}
+.me-profile-link-chip code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--accent-blue);
+  overflow-wrap: anywhere;
+}
+.me-profile-link-chip .page-btn {
+  padding: 3px 10px;
+  font-size: 11px;
+  min-height: 26px;
+}
+
+.me-slug-row {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+}
+.me-slug-prefix {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 11px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--bg-color) 75%, var(--card-bg));
+  border: 1px solid var(--border);
+  border-right: none;
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.me-slug-row .admin-input {
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  min-width: 0;
+  flex: 1;
+}
+
+.me-links {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.me-link-row {
+  display: grid;
+  grid-template-columns: minmax(125px, 160px) 1fr;
+  gap: 8px;
+  align-items: center;
+}
+.me-link-row .admin-input { min-width: 0; width: 100%; }
+
+.profile-links-row { gap: 8px; }
+.profile-link-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--card-bg-h) 82%, transparent);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  text-decoration: none;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  transition: border-color var(--transition), background var(--transition), box-shadow var(--transition), transform var(--transition);
+  max-width: 100%;
+}
+.profile-link-pill:hover,
+.profile-link-pill:focus-visible {
+  border-color: var(--accent-border-active);
+  background: var(--accent-soft);
+  box-shadow: 0 0 12px rgba(116, 235, 213, 0.14);
+  transform: translateY(-1px);
+  outline: none;
+}
+.profile-link-site {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+.profile-link-handle {
+  color: var(--text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.profile-link-pill .ach-badge-icon { color: var(--accent-blue); }
+
+/* Light-mode contrast overrides for iridescent & rarity glass tokens */
+html[data-theme-scheme="light"] .badge-creator {
+  color: #1e293b;
+  background:
+    linear-gradient(135deg, rgba(20, 184, 166, 0.16), rgba(245, 158, 11, 0.18)) padding-box,
+    linear-gradient(135deg, rgba(13, 148, 136, 0.7), rgba(217, 119, 6, 0.72)) border-box;
+  box-shadow: 0 0 10px rgba(13, 148, 136, 0.14), 0 0 12px rgba(217, 119, 6, 0.14);
+}
+html[data-theme-scheme="light"] .badge-creator .ach-badge-icon { color: #b45309; }
+html[data-theme-scheme="light"] .ach-rarity-common {
+  background: rgba(100, 116, 139, 0.12);
+  border-color: rgba(100, 116, 139, 0.34);
+  color: #334155;
+}
+html[data-theme-scheme="light"] .ach-rarity-rare {
+  background: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #0369a1;
+}
+html[data-theme-scheme="light"] .ach-rarity-epic {
+  background: rgba(124, 58, 237, 0.12);
+  border-color: rgba(124, 58, 237, 0.36);
+  color: #6d28d9;
+}
+html[data-theme-scheme="light"] .ach-rarity-legendary {
+  background: rgba(217, 119, 6, 0.12);
+  border-color: rgba(217, 119, 6, 0.42);
+  color: #b45309;
+}
+html[data-theme-scheme="light"] .ach-rarity-mythic {
+  background:
+    linear-gradient(135deg, rgba(219, 39, 119, 0.14), rgba(13, 148, 136, 0.12), rgba(124, 58, 237, 0.14)) padding-box,
+    linear-gradient(135deg, rgba(219, 39, 119, 0.55), rgba(13, 148, 136, 0.55), rgba(124, 58, 237, 0.55)) border-box;
+  color: #9d174d;
+}
+html[data-theme-scheme="light"] .me-achievement.earned[data-rarity="common"] .material-symbols-outlined { color: #475569; }
+html[data-theme-scheme="light"] .me-achievement.earned[data-rarity="rare"] .material-symbols-outlined { color: #0284c7; }
+html[data-theme-scheme="light"] .me-achievement.earned[data-rarity="epic"] .material-symbols-outlined { color: #7c3aed; }
+html[data-theme-scheme="light"] .me-achievement.earned[data-rarity="legendary"] .material-symbols-outlined { color: #d97706; }
+html[data-theme-scheme="light"] .me-achievement.earned[data-rarity="mythic"] .material-symbols-outlined { color: #db2777; }
+
 .account-bio-cell { white-space: normal; overflow-wrap: anywhere; max-width: 320px; }
 .account-actions-cell { white-space: nowrap; }
 
@@ -3473,5 +3763,16 @@ td.me-actions { display: table-cell; }
   /* The sync status is also in the footer; without it all buttons fit in one row. */
   .top-bar-right:has(#account-btn:not(.hidden)) #topbar-sync-btn { display: none; }
   .me-stats { grid-template-columns: 1fr 1fr; }
+  .me-profile-link-bar { padding: 12px; }
+  .me-profile-link-bar .page-btn { width: 100%; }
+  .me-slug-row { flex-direction: column; }
+  .me-slug-prefix {
+    border-right: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+    padding: 6px 10px;
+  }
+  .me-slug-row .admin-input { border-radius: 0 0 var(--radius-sm) var(--radius-sm); }
+  .me-link-row { grid-template-columns: 1fr; }
   .account-actions-cell { white-space: normal; }
 }
