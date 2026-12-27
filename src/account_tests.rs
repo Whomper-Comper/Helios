@@ -28,6 +28,8 @@ const SITE: &str = "helios.test";
 const SECRET_ID: &str = "pubSecr3t";
 const SECRET_NAME: &str = "TopSecretName";
 const SECRET_CLAN: &str = "HUSH";
+const SECRET_SLUG: &str = "secret-slug";
+const SECRET_TWITCH: &str = "SecretTwitch99";
 
 fn token(sub: &str, site: &str, valid_secs: i64, signature: &str) -> String {
     let part = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
@@ -156,6 +158,87 @@ impl Site {
             .await;
     }
 
+    async fn play_on_map(
+        &self,
+        id: &str,
+        map: &str,
+        difficulty: &str,
+        minutes_ago: i64,
+        humans_won: bool,
+        players: &[(&str, &str)],
+    ) {
+        let secs = 400;
+        let start = Utc::now().timestamp_millis() - minutes_ago * 60_000 - secs * 1000;
+        let list: Vec<Value> = players
+            .iter()
+            .enumerate()
+            .map(|(i, (public_id, name))| {
+                let clan = if *public_id == SECRET_ID {
+                    SECRET_CLAN
+                } else {
+                    "OPEN"
+                };
+                json!({
+                    "clientID": format!("c{i}"), "username": name, "clanTag": clan,
+                    "team": "Humans", "publicID": public_id,
+                    "stats": {
+                        "attacks": ["600000", "100000", "0"], "conquests": ["0", "2", "3"],
+                        "tiles": ["50000"], "finalTiles": (90_000 - i * 20_000).to_string(),
+                        "gold": ["250000", "50000", "120000", "0", "0", "0"]
+                    }
+                })
+            })
+            .collect();
+        let raw = json!({ "info": {
+            "gameID": id, "num_turns": secs * 10,
+            "config": { "gameMap": map, "difficulty": difficulty, "maxPlayers": 10 },
+            "players": list, "start": start, "end": start + secs * 1000, "duration": secs,
+            "winner": ["team", if humans_won { "Humans" } else { "Nations" }]
+        }});
+        let parsed = openfront::parse_game_detail(&raw.to_string(), None).unwrap();
+        assert!(db::ingest_match(&self.pool, &parsed).await.unwrap());
+    }
+
+    async fn admin_sign_in(&self) -> AdminSession {
+        let res = self
+            .send(
+                "POST",
+                "/api/admin/login",
+                json!({ "username": "admin", "password": "pass" }),
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+        let cookie = res.headers["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = res.json["csrfToken"].as_str().unwrap().to_string();
+        AdminSession { cookie, csrf }
+    }
+
+    async fn send_admin(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Value,
+        admin: &AdminSession,
+    ) -> Reply {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, SITE)
+            .header("content-type", "application/json")
+            .header(header::COOKIE, &admin.cookie)
+            .header("x-csrf-token", &admin.csrf)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        Self::reply(&self.app, req).await
+    }
+
     async fn play_lasting(
         &self,
         id: &str,
@@ -233,6 +316,8 @@ impl Site {
             &format!("/api/players?q={SECRET_ID}"),
             &format!("/api/players?ids={SECRET_ID}"),
             &format!("/api/players/{SECRET_ID}"),
+            &format!("/api/players/{SECRET_SLUG}"),
+            &format!("/api/players/@{SECRET_SLUG}"),
             "/api/players/1",
             "/api/leaderboard/slayer",
             &format!("/api/leaderboard/slayer?q={SECRET_NAME}"),
@@ -265,7 +350,7 @@ impl Site {
                 continue;
             }
             assert!(reply.status.is_success(), "{uri}: {}", reply.text);
-            for secret in [SECRET_NAME, SECRET_ID] {
+            for secret in [SECRET_NAME, SECRET_ID, SECRET_SLUG, SECRET_TWITCH] {
                 assert!(
                     !reply.text.contains(secret),
                     "{when}: {uri} shows {secret}: {}",
@@ -275,6 +360,8 @@ impl Site {
         }
         for uri in [
             format!("/api/players/{SECRET_ID}"),
+            format!("/api/players/{SECRET_SLUG}"),
+            format!("/api/players/@{SECRET_SLUG}"),
             "/api/players/1".to_string(),
             format!("/api/compare?a={SECRET_ID}&b=pubB"),
         ] {
@@ -319,6 +406,11 @@ impl Site {
 }
 
 struct Player {
+    cookie: String,
+    csrf: String,
+}
+
+struct AdminSession {
     cookie: String,
     csrf: String,
 }
@@ -525,9 +617,28 @@ async fn an_anonymous_player_is_named_nowhere() {
     let ratings = all_ratings(&site.pool).await;
 
     let me = site.sign_in(SECRET_ID).await;
-    let bio = json!({ "bio": "hello", "accent": "mint", "pins": ["gWon"] });
+    let bio = json!({
+        "bio": "hello",
+        "accent": "mint",
+        "pins": ["gWon"],
+        "badges": ["impossible-win"],
+        "slug": SECRET_SLUG,
+        "links": [{ "site": "twitch", "handle": SECRET_TWITCH }]
+    });
     assert_eq!(
         site.send("PUT", "/api/me/profile", bio, Some(&me))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        site.get(&format!("/api/players/{SECRET_SLUG}"), None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        site.get(&format!("/api/players/@{SECRET_SLUG}"), None)
             .await
             .status,
         StatusCode::OK
@@ -587,6 +698,18 @@ async fn an_anonymous_player_is_named_nowhere() {
     );
     let shown = site.get("/api/matches", None).await;
     assert!(shown.text.contains(SECRET_NAME) && !shown.text.contains("Anonymous"));
+    assert_eq!(
+        site.get(&format!("/api/players/{SECRET_SLUG}"), None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        site.get(&format!("/api/players/@{SECRET_SLUG}"), None)
+            .await
+            .status,
+        StatusCode::OK
+    );
     site.hide(&me, true).await;
     assert_ne!(site.account(&me).await["aliasId"], alias.as_str());
 
@@ -639,6 +762,24 @@ async fn mentions(pool: &SqlitePool, text: &str) -> Vec<String> {
 async fn deletion_on_openfront_removes_every_trace() {
     let site = Site::with_matches().await;
     let me = site.sign_in(SECRET_ID).await;
+    assert_eq!(
+        site.send(
+            "PUT",
+            "/api/me/profile",
+            json!({
+                "bio": "secret bio",
+                "accent": "mint",
+                "pins": ["gWon"],
+                "badges": ["impossible-win"],
+                "slug": SECRET_SLUG,
+                "links": [{ "site": "twitch", "handle": SECRET_TWITCH }]
+            }),
+            Some(&me),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
     let fan = site.sign_in("pubB").await;
     let uri = format!("/api/me/follows/{SECRET_ID}");
     site.send("PUT", &uri, json!({}), Some(&fan)).await;
@@ -670,7 +811,14 @@ async fn deletion_on_openfront_removes_every_trace() {
         .await
         .unwrap();
     assert_eq!((gone.accounts_deleted, gone.players_deleted), (1, 1));
-    for trace in [SECRET_ID, SECRET_NAME, &alias, "Anonymous "] {
+    for trace in [
+        SECRET_ID,
+        SECRET_NAME,
+        SECRET_SLUG,
+        SECRET_TWITCH,
+        &alias,
+        "Anonymous ",
+    ] {
         assert_eq!(
             mentions(&site.pool, trace).await,
             Vec::<String>::new(),
@@ -919,4 +1067,692 @@ async fn stars_merge_and_visits_are_compared() {
         let again = site.get("/api/me/dashboard", Some(&me)).await.json;
         assert!((again["sinceLastVisit"]["change"].as_f64().unwrap() - 12.5).abs() < 1e-6);
     }
+}
+
+#[tokio::test]
+async fn creator_badge_only_for_creator_and_respects_privacy() {
+    let site = Site::new().await;
+    let creator_id = accounts::CREATOR_PUBLIC_ID;
+    site.play(
+        "gCreator",
+        120,
+        true,
+        &[(creator_id, "HeliosCreator"), ("pubB", "Bravo")],
+    )
+    .await;
+
+    let creator = site.sign_in(creator_id).await;
+    let other = site.sign_in("pubB").await;
+
+    assert_eq!(site.account(&creator).await["creator"], true);
+    assert_eq!(site.account(&other).await["creator"], false);
+
+    let pub_creator = site
+        .get(&format!("/api/players/{creator_id}"), None)
+        .await
+        .json["account"]
+        .clone();
+    assert_eq!(pub_creator["verified"], true);
+    assert_eq!(pub_creator["creator"], true);
+
+    let pub_other = site.get("/api/players/pubB", None).await.json["account"].clone();
+    assert_eq!(pub_other["verified"], true);
+    assert_eq!(pub_other["creator"], false);
+
+    // Turning off shareBadge hides creator publicly; turning off all sharing hides account completely.
+    site.send(
+        "PUT",
+        "/api/me/settings",
+        json!({ "shareBadge": false, "shareProfile": false, "shareAchievements": false }),
+        Some(&creator),
+    )
+    .await;
+    assert_eq!(site.account(&creator).await["creator"], true);
+    assert_eq!(
+        site.get(&format!("/api/players/{creator_id}"), None)
+            .await
+            .json["account"],
+        Value::Null
+    );
+
+    // With shareProfile on but shareBadge off, creator is still false.
+    site.send(
+        "PUT",
+        "/api/me/settings",
+        json!({ "shareBadge": false, "shareProfile": true }),
+        Some(&creator),
+    )
+    .await;
+    site.send(
+        "PUT",
+        "/api/me/profile",
+        json!({ "bio": "hi", "accent": "default" }),
+        Some(&creator),
+    )
+    .await;
+    let pub_creator = site
+        .get(&format!("/api/players/{creator_id}"), None)
+        .await
+        .json["account"]
+        .clone();
+    assert_eq!(pub_creator["verified"], false);
+    assert_eq!(pub_creator["creator"], false);
+
+    // Anonymous mode hides creator completely even when shareBadge is re-enabled.
+    site.send(
+        "PUT",
+        "/api/me/settings",
+        json!({ "shareBadge": true }),
+        Some(&creator),
+    )
+    .await;
+    site.hide(&creator, true).await;
+    let alias = site.account(&creator).await["aliasId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        site.get(&format!("/api/players/{creator_id}"), None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        site.get(&format!("/api/players/{alias}"), None).await.json["account"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn custom_slug_resolution_and_validation() {
+    let site = Site::with_matches().await;
+    let b = site.sign_in("pubB").await;
+    let c = site.sign_in("pubC").await;
+
+    assert_eq!(site.account(&b).await["slug"], Value::Null);
+    assert_eq!(site.account(&b).await["profilePath"], "/players/pubB");
+
+    // Invalid and reserved slugs rejected.
+    for bad in [
+        "ab",
+        &"a".repeat(25),
+        "1player",
+        "bad-",
+        "bad_",
+        "two--dashes",
+        "two__unders",
+        "hidden-abc123",
+        "admin",
+        "helios",
+        "creator",
+        "u",
+        "openfront",
+        "pubc", // matches another player's external_id case-insensitively
+    ] {
+        let res = site
+            .send(
+                "PUT",
+                "/api/me/profile",
+                json!({ "bio": "", "accent": "default", "slug": bad }),
+                Some(&b),
+            )
+            .await;
+        assert_eq!(
+            res.status,
+            StatusCode::BAD_REQUEST,
+            "slug '{bad}' should fail"
+        );
+    }
+
+    // Valid slug with prefix and uppercase normalizes to lowercase.
+    let res = site
+        .send(
+            "PUT",
+            "/api/me/profile",
+            json!({ "bio": "", "accent": "default", "slug": "/u/Bravo_One-9" }),
+            Some(&b),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+
+    let ov = site.account(&b).await;
+    assert_eq!(ov["slug"], "bravo_one-9");
+    assert_eq!(ov["profilePath"], "/u/bravo_one-9");
+
+    // Both /api/players/<slug> and /api/players/@<slug> resolve (case-insensitive).
+    for path in [
+        "/api/players/bravo_one-9",
+        "/api/players/@bravo_one-9",
+        "/api/players/BRAVO_ONE-9",
+    ] {
+        let rep = site.get(path, None).await;
+        assert_eq!(rep.status, StatusCode::OK, "{path}: {}", rep.text);
+        assert_eq!(rep.json["player"]["externalId"], "pubB");
+        assert_eq!(rep.json["account"]["slug"], "bravo_one-9");
+        assert_eq!(rep.json["account"]["profilePath"], "/u/bravo_one-9");
+    }
+
+    // Another account cannot claim the same slug.
+    let dup = site
+        .send(
+            "PUT",
+            "/api/me/profile",
+            json!({ "bio": "", "accent": "default", "slug": "@bravo_one-9" }),
+            Some(&c),
+        )
+        .await;
+    assert_eq!(dup.status, StatusCode::BAD_REQUEST);
+    assert!(
+        dup.json["error"]
+            .as_str()
+            .unwrap()
+            .contains("already taken")
+    );
+
+    // Clearing slug restores default profilePath and 404s old slug.
+    assert_eq!(
+        site.send(
+            "PUT",
+            "/api/me/profile",
+            json!({ "bio": "", "accent": "default", "slug": "" }),
+            Some(&b),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(site.account(&b).await["slug"], Value::Null);
+    assert_eq!(site.account(&b).await["profilePath"], "/players/pubB");
+    assert_eq!(
+        site.get("/api/players/bravo_one-9", None).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn featured_badges_and_external_links_validation() {
+    let site = Site::with_matches().await;
+    let b = site.sign_in("pubB").await;
+    // pubB earned impossible-win, role-100, and role-10 on sign-in.
+
+    // Unearned badge rejected.
+    let res = site
+        .send(
+            "PUT",
+            "/api/me/profile",
+            json!({ "bio": "", "accent": "default", "badges": ["matches-1000"] }),
+            Some(&b),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(res.json["error"].as_str().unwrap().contains("earned"));
+
+    // >3 distinct badges rejected.
+    let res = site
+        .send(
+            "PUT",
+            "/api/me/profile",
+            json!({
+                "bio": "",
+                "accent": "default",
+                "badges": ["impossible-win", "role-100", "role-10", "matches-10"]
+            }),
+            Some(&b),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(res.json["error"].as_str().unwrap().contains("up to 3"));
+
+    // Invalid links rejected: unknown site, >3 links, duplicate site, bad handles, discord URL.
+    for bad_links in [
+        json!([{ "site": "instagram", "handle": "bravo" }]),
+        json!([
+            { "site": "youtube", "handle": "bravo_yt" },
+            { "site": "twitch", "handle": "bravo_tv" },
+            { "site": "github", "handle": "bravo-gh" },
+            { "site": "x", "handle": "bravo_x" }
+        ]),
+        json!([
+            { "site": "twitch", "handle": "bravo_one" },
+            { "site": "twitch", "handle": "bravo_two" }
+        ]),
+        json!([{ "site": "youtube", "handle": "bad..dots" }]),
+        json!([{ "site": "twitch", "handle": "abc" }]),
+        json!([{ "site": "github", "handle": "-leading" }]),
+        json!([{ "site": "github", "handle": "two--dashes" }]),
+        json!([{ "site": "x", "handle": "this_handle_is_too_long" }]),
+        json!([{ "site": "discord", "handle": "https://discord.gg/helios" }]),
+    ] {
+        let res = site
+            .send(
+                "PUT",
+                "/api/me/profile",
+                json!({ "bio": "", "accent": "default", "links": bad_links }),
+                Some(&b),
+            )
+            .await;
+        assert_eq!(
+            res.status,
+            StatusCode::BAD_REQUEST,
+            "links {bad_links} should fail"
+        );
+    }
+
+    // Valid badges (deduped in chosen order) + valid links (empty handle ignored, server builds URLs).
+    let res = site
+        .send(
+            "PUT",
+            "/api/me/profile",
+            json!({
+                "bio": "clean bio",
+                "accent": "mint",
+                "badges": ["role-10", "impossible-win", "role-10", "role-100"],
+                "links": [
+                    { "site": "youtube", "handle": "@Bravo.Plays" },
+                    { "site": "discord", "handle": "discord.gg/helios-99" },
+                    { "site": "github", "handle": "Bravo-GH" },
+                    { "site": "x", "handle": "   " }
+                ]
+            }),
+            Some(&b),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+
+    // Raw DB stores only site + cleaned handle, never full URLs.
+    let raw_links: String =
+        sqlx::query_scalar("SELECT links FROM accounts WHERE public_id = 'pubB'")
+            .fetch_one(&site.pool)
+            .await
+            .unwrap();
+    assert!(!raw_links.contains("https://"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw_links).unwrap(),
+        json!([
+            { "site": "youtube", "handle": "Bravo.Plays" },
+            { "site": "discord", "handle": "helios-99" },
+            { "site": "github", "handle": "Bravo-GH" }
+        ])
+    );
+
+    let ov = site.account(&b).await;
+    assert_eq!(
+        ov["badges"],
+        json!(["role-10", "impossible-win", "role-100"])
+    );
+    assert_eq!(
+        ov["links"],
+        json!([
+            {
+                "site": "youtube",
+                "label": "YouTube",
+                "handle": "Bravo.Plays",
+                "display": "@Bravo.Plays",
+                "url": "https://www.youtube.com/@Bravo.Plays"
+            },
+            {
+                "site": "discord",
+                "label": "Discord",
+                "handle": "helios-99",
+                "display": "discord.gg/helios-99",
+                "url": "https://discord.gg/helios-99"
+            },
+            {
+                "site": "github",
+                "label": "GitHub",
+                "handle": "Bravo-GH",
+                "display": "Bravo-GH",
+                "url": "https://github.com/Bravo-GH"
+            }
+        ])
+    );
+
+    // Public profile expands badges in chosen order with key + rarity and includes expanded links.
+    let pub_acc = site.get("/api/players/pubB", None).await.json["account"].clone();
+    let badge_keys: Vec<&str> = pub_acc["badges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(badge_keys, ["role-10", "impossible-win", "role-100"]);
+    assert_eq!(pub_acc["badges"][0]["rarity"], "legendary");
+    assert_eq!(pub_acc["badges"][1]["rarity"], "mythic");
+    assert_eq!(pub_acc["links"].as_array().unwrap().len(), 3);
+
+    // Saving unchanged links + slug preserves links_updated_at.
+    let ts_before: Option<String> =
+        sqlx::query_scalar("SELECT links_updated_at FROM accounts WHERE public_id = 'pubB'")
+            .fetch_one(&site.pool)
+            .await
+            .unwrap();
+    assert!(ts_before.is_some());
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert_eq!(
+        site.send(
+            "PUT",
+            "/api/me/profile",
+            json!({
+                "bio": "updated bio only",
+                "accent": "mint",
+                "badges": ["role-10"],
+                "links": [
+                    { "site": "youtube", "handle": "Bravo.Plays" },
+                    { "site": "discord", "handle": "helios-99" },
+                    { "site": "github", "handle": "Bravo-GH" }
+                ]
+            }),
+            Some(&b),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    let ts_after: Option<String> =
+        sqlx::query_scalar("SELECT links_updated_at FROM accounts WHERE public_id = 'pubB'")
+            .fetch_one(&site.pool)
+            .await
+            .unwrap();
+    assert_eq!(ts_before, ts_after);
+}
+
+#[tokio::test]
+async fn verified_v3_telemetry_achievements_and_rarities() {
+    let site = Site::new().await;
+    let lobby = [("pubT", "TelemetryAce"), ("pubB", "Bravo")];
+
+    // Play 25 wins across 10 different maps on Normal (so impossible-win stays unearned).
+    for i in 0..25 {
+        let map = format!("Map{}", i % 10);
+        site.play_on_map(
+            &format!("gV3_{i}"),
+            &map,
+            "Normal",
+            500 - i * 5,
+            true,
+            &lobby,
+        )
+        .await;
+    }
+    // Play 3 extra matches that must NOT count toward v3 verified feats:
+    // 1) pending match, 2) verified but telemetry_ver = 2, 3) verified v3 but is_afk = 1.
+    for (gid, mins) in [("gPend", 40), ("gV2", 30), ("gAfk", 20)] {
+        site.play_on_map(gid, "Map0", "Normal", mins, true, &lobby)
+            .await;
+    }
+
+    let player_id: i64 = sqlx::query_scalar("SELECT id FROM players WHERE external_id = 'pubT'")
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+
+    // Seed an unreachable peak (1900) and top-10 role rank.
+    sqlx::query(
+        "INSERT OR REPLACE INTO rating_history (player_id, match_id, rating, delta, recorded_at)
+         VALUES (?1, (SELECT id FROM matches WHERE external_id = 'gV3_0'), 1900.0, 25.0, '2026-12-01T00:00:00.000Z')",
+    )
+    .bind(player_id)
+    .execute(&site.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_ladders (role, player_id, rating, theta, games_played, avg_role_score, updated_at)
+         VALUES ('slayer', ?1, 1600.0, 0.5, 25, 1.2, '2026-12-01T00:00:00.000Z')",
+    )
+    .bind(player_id)
+    .execute(&site.pool)
+    .await
+    .unwrap();
+
+    let insert_pf = |game_id: &str,
+                     telemetry_ver: i64,
+                     is_afk: i64,
+                     nations_milli: i64,
+                     naval: i64,
+                     troops: i64,
+                     rail_gold: i64,
+                     sams: i64,
+                     betrayals: i64| {
+        let pool = site.pool.clone();
+        let gid = game_id.to_string();
+        async move {
+            sqlx::query(
+                "INSERT INTO player_features (
+                    game_id, player_id, public_id, telemetry_ver, is_afk, survival_secs,
+                    early_death_legit, troops_gen, troops_sent_net, troops_sent_qual, troops_recv,
+                    gold_gen, gold_sent_net, gold_sent_qual, gold_recv, allied_rail_gold,
+                    allied_trade_gold, nation_kills_milli, nation_spawnkills_milli, bot_kills,
+                    nation_troops_killed, tank_score, enemy_assets, naval_denial, warships_built,
+                    warship_effectiveness, net_enemy_nuke_dmg, sams_teammate, units_built,
+                    structures_fed_milli, peak_tiles, active_ticks, unbordered_cap_ticks,
+                    unbordered_regen_waste, killed_at, betrayals
+                 ) VALUES (
+                    ?1, ?2, 'pubT', ?3, ?4, 400, 0, 1000, 0, ?5, 0,
+                    1000, 0, 0, 0, ?6, 0, ?7, 0, 0,
+                    0, 0, 0, ?8, 0, 0, 0, ?9, 0,
+                    0, 1000, 100, 0, 0, NULL, ?10
+                 )",
+            )
+            .bind(gid)
+            .bind(player_id)
+            .bind(telemetry_ver)
+            .bind(is_afk)
+            .bind(troops)
+            .bind(rail_gold)
+            .bind(nations_milli)
+            .bind(naval)
+            .bind(sams)
+            .bind(betrayals)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // First, insert huge values ONLY on invalid rows (pending / v2 / afk) and verify none count.
+    sqlx::query(
+        "UPDATE matches SET telemetry_status = 'verified' WHERE external_id IN ('gV2', 'gAfk')",
+    )
+    .execute(&site.pool)
+    .await
+    .unwrap();
+    insert_pf("gPend", 3, 0, 200_000, 500, 9_000_000, 9_000_000, 50, 0).await;
+    insert_pf("gV2", 2, 0, 200_000, 500, 9_000_000, 9_000_000, 50, 0).await;
+    insert_pf("gAfk", 3, 1, 200_000, 500, 9_000_000, 9_000_000, 50, 0).await;
+
+    let me = site.sign_in("pubT").await;
+    let dash = site.get("/api/me/dashboard", Some(&me)).await.json;
+    let list = dash["achievements"].as_array().unwrap();
+    assert_eq!(list.len(), 25);
+
+    let find = |list: &[Value], key: &str| list.iter().find(|a| a["key"] == key).unwrap().clone();
+    let valid_rarities = ["common", "rare", "epic", "legendary", "mythic"];
+    for a in list {
+        assert!(
+            valid_rarities.contains(&a["rarity"].as_str().unwrap()),
+            "invalid rarity in {a}"
+        );
+    }
+    assert_eq!(find(list, "impossible-win")["title"], "Did the Impossible");
+    assert_eq!(find(list, "impossible-win")["rarity"], "mythic");
+    assert_eq!(find(list, "impossible-win")["earnedAt"], Value::Null);
+    assert!(find(list, "maps-10")["earnedAt"].is_string());
+    assert!(find(list, "rating-1800")["earnedAt"].is_string());
+    assert!(find(list, "role-10")["earnedAt"].is_string());
+    // None of the v3 verified telemetry feats should be earned from pending/v2/afk rows.
+    for key in [
+        "nations-25",
+        "naval-100",
+        "troops-donated-5m",
+        "ally-gold-5m",
+        "sams-25",
+        "clean-wins-25",
+    ] {
+        assert_eq!(
+            find(list, key)["value"],
+            0.0,
+            "{key} must ignore non-v3/unverified/afk"
+        );
+        assert_eq!(find(list, key)["earnedAt"], Value::Null, "{key}");
+    }
+
+    // Now mark all 25 gV3_* matches verified with v3 non-afk features and trigger sweep via a fresh match.
+    for i in 0..25 {
+        let gid = format!("gV3_{i}");
+        sqlx::query("UPDATE matches SET telemetry_status = 'verified' WHERE external_id = ?1")
+            .bind(&gid)
+            .execute(&site.pool)
+            .await
+            .unwrap();
+        insert_pf(&gid, 3, 0, 1_000, 4, 200_000, 200_000, 1, 0).await;
+    }
+    site.play_on_map("gTrigger", "Map0", "Normal", -5, true, &lobby)
+        .await;
+    accounts::sweep(&site.pool).await.unwrap();
+
+    let dash = site.get("/api/me/dashboard", Some(&me)).await.json;
+    let list = dash["achievements"].as_array().unwrap();
+    for key in [
+        "nations-25",
+        "naval-100",
+        "troops-donated-5m",
+        "ally-gold-5m",
+        "sams-25",
+        "clean-wins-25",
+    ] {
+        assert!(
+            find(list, key)["earnedAt"].is_string(),
+            "{key} should unlock from verified v3 rows"
+        );
+    }
+
+    // Public profile achievements include key + rarity.
+    let pub_ach = site.get("/api/players/pubT", None).await.json["account"]["achievements"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let item = pub_ach.iter().find(|a| a["key"] == "nations-25").unwrap();
+    assert_eq!(item["rarity"], "rare");
+    assert_eq!(item["title"], "Nation Breaker");
+}
+
+#[tokio::test]
+async fn admin_clear_links_and_admin_list() {
+    let site = Site::with_matches().await;
+    let b = site.sign_in("pubB").await;
+    let secret = site.sign_in(SECRET_ID).await;
+
+    assert_eq!(
+        site.send(
+            "PUT",
+            "/api/me/profile",
+            json!({
+                "bio": "hello",
+                "accent": "mint",
+                "slug": "bravo-link",
+                "links": [{ "site": "x", "handle": "@BravoX" }]
+            }),
+            Some(&b),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        site.send(
+            "PUT",
+            "/api/me/profile",
+            json!({
+                "bio": "secret",
+                "accent": "default",
+                "slug": SECRET_SLUG,
+                "links": [{ "site": "twitch", "handle": SECRET_TWITCH }]
+            }),
+            Some(&secret),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    site.hide(&secret, true).await;
+
+    let b_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE public_id = 'pubB'")
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+    let secret_id: i64 = sqlx::query_scalar("SELECT id FROM accounts WHERE public_id = ?1")
+        .bind(SECRET_ID)
+        .fetch_one(&site.pool)
+        .await
+        .unwrap();
+
+    // Non-admin cannot clear links.
+    assert_eq!(
+        site.send(
+            "POST",
+            &format!("/api/admin/accounts/{b_id}/clear-links"),
+            json!({}),
+            Some(&b),
+        )
+        .await
+        .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let admin = site.admin_sign_in().await;
+    let list = site
+        .send_admin("GET", "/api/admin/accounts", json!({}), &admin)
+        .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+    let items = list.json["items"].as_array().unwrap();
+    let row_b = items.iter().find(|r| r["id"] == b_id).unwrap();
+    assert_eq!(row_b["slug"], "bravo-link");
+    assert_eq!(row_b["hasSlug"], true);
+    assert_eq!(row_b["links"][0]["url"], "https://x.com/BravoX");
+    assert!(row_b["linksUpdatedAt"].is_string());
+
+    // Hidden account hides slug & publicId in admin_list while keeping hasSlug: true.
+    let row_s = items.iter().find(|r| r["id"] == secret_id).unwrap();
+    assert_eq!(row_s["publicId"], Value::Null);
+    assert_eq!(row_s["slug"], Value::Null);
+    assert_eq!(row_s["hasSlug"], true);
+
+    // Admin clears links + slug and logs audit entry.
+    let cleared = site
+        .send_admin(
+            "POST",
+            &format!("/api/admin/accounts/{b_id}/clear-links"),
+            json!({}),
+            &admin,
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text);
+    assert_eq!(site.account(&b).await["slug"], Value::Null);
+    assert_eq!(site.account(&b).await["links"], json!([]));
+    assert_eq!(
+        site.get("/api/players/bravo-link", None).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM admin_audit_log WHERE action = 'links_cleared' AND detail = ?1",
+    )
+    .bind(format!("account #{b_id}"))
+    .fetch_one(&site.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
+
+    // Missing account id returns 404.
+    assert_eq!(
+        site.send_admin(
+            "POST",
+            "/api/admin/accounts/999999/clear-links",
+            json!({}),
+            &admin,
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
 }

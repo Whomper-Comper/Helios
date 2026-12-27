@@ -3,7 +3,7 @@
 //!
 //! An account belongs to an OpenFront public id. Helios stores no password and no email address.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, HeaderValue, header};
@@ -29,9 +29,46 @@ const MAX_TOKEN_BYTES: usize = 2048;
 pub const MAX_STARS: i64 = 500;
 pub const MAX_FOLLOWS: i64 = 100;
 pub const MAX_PINS: usize = 3;
+pub const MAX_BADGES: usize = 3;
+pub const MAX_LINKS: usize = 3;
 pub const MAX_BIO_CHARS: usize = 160;
+pub const CREATOR_PUBLIC_ID: &str = "Gz7YEgtJ";
 /// Prefix of the public address of a hidden player. OpenFront ids never contain `-`.
 const ALIAS_PREFIX: &str = "hidden-";
+const RESERVED_SLUGS: &[&str] = &[
+    "admin",
+    "api",
+    "me",
+    "players",
+    "player",
+    "clans",
+    "clan",
+    "nations",
+    "nation",
+    "matches",
+    "match",
+    "replay",
+    "legal",
+    "cookies",
+    "assets",
+    "health",
+    "config",
+    "insights",
+    "compare",
+    "worker",
+    "u",
+    "helios",
+    "openfront",
+    "system",
+    "official",
+    "moderator",
+    "mod",
+    "creator",
+    "anonymous",
+    "hidden",
+    "null",
+    "undefined",
+];
 pub const ACCENTS: [&str; 7] = ["default", "mint", "blue", "purple", "gold", "red", "green"];
 pub const NOTIFICATION_KINDS: [&str; 5] = ["match", "peak", "goal", "achievement", "passed"];
 /// A new visit starts after this pause, so reloading the page keeps "since your last visit".
@@ -548,12 +585,13 @@ fn random_text(len: usize) -> Result<String, sqlx::Error> {
         .collect())
 }
 
-/// Find a player the public may see: by alias, public id or row number. Hidden players are found
-/// by their alias only.
+/// Find a player the public may see: by alias, public id, custom slug or row number. Hidden
+/// players are found by their alias only.
 pub async fn resolve_public_player(
     pool: &SqlitePool,
     id: &str,
 ) -> Result<Option<i64>, sqlx::Error> {
+    let id = id.strip_prefix('@').unwrap_or(id);
     if id.starts_with(ALIAS_PREFIX) {
         return sqlx::query_scalar(
             "SELECT p.id FROM player_privacy h JOIN players p ON p.external_id = h.public_id
@@ -565,10 +603,11 @@ pub async fn resolve_public_player(
     }
     sqlx::query_scalar(
         "SELECT p.id FROM players p
-         WHERE (p.external_id = ?1 OR (?2 IS NOT NULL AND p.id = ?2))
+         LEFT JOIN accounts a ON a.public_id = p.external_id
+         WHERE (p.external_id = ?1 OR a.slug = LOWER(?1) OR (?2 IS NOT NULL AND p.id = ?2))
            AND NOT EXISTS (SELECT 1 FROM player_privacy h
                            WHERE h.public_id = p.external_id AND h.anonymous = 1)
-         ORDER BY (p.external_id = ?1) DESC LIMIT 1",
+         ORDER BY (p.external_id = ?1) DESC, (a.slug = LOWER(?1)) DESC LIMIT 1",
     )
     .bind(id)
     .bind(id.parse::<i64>().ok())
@@ -883,12 +922,199 @@ pub fn clean_bio(raw: &str) -> Result<String, &'static str> {
     Ok(bio)
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LinkInput {
+    pub site: String,
+    pub handle: String,
+}
+
+/// Normalize and validate a custom Helios profile slug (`/u/<slug>`).
+pub fn clean_slug(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let s = raw.trim();
+    let s = s
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("/u/"))
+        .map(|_| &s[3..])
+        .or_else(|| s.strip_prefix('@'))
+        .unwrap_or(s)
+        .trim()
+        .to_ascii_lowercase();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let len = s.chars().count();
+    if !(3..=24).contains(&len) {
+        return Err("Helios profile links must be 3 to 24 characters.");
+    }
+    let bytes = s.as_bytes();
+    let valid_chars = bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_');
+    let starts_ok = bytes.first().is_some_and(u8::is_ascii_lowercase);
+    let ends_ok = bytes
+        .last()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !valid_chars || !starts_ok || !ends_ok || s.contains("--") || s.contains("__") {
+        return Err(
+            "Helios profile links must start with a letter, end with a letter or number, and use only letters, numbers, - or _ without -- or __.",
+        );
+    }
+    if s.starts_with(ALIAS_PREFIX) || RESERVED_SLUGS.contains(&s.as_str()) {
+        return Err("That Helios profile link is reserved.");
+    }
+    Ok(Some(s))
+}
+
+fn clean_link_entry(site: &str, raw_handle: &str) -> Result<(&'static str, String), &'static str> {
+    let site = site.trim().to_ascii_lowercase();
+    let h = raw_handle.trim();
+    match site.as_str() {
+        "youtube" => {
+            let h = h.strip_prefix('@').unwrap_or(h);
+            let ok = (3..=30).contains(&h.len())
+                && !h.contains("..")
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if !ok {
+                return Err("Invalid YouTube handle.");
+            }
+            Ok(("youtube", h.to_string()))
+        }
+        "twitch" => {
+            let ok = (4..=25).contains(&h.len())
+                && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !ok {
+                return Err("Invalid Twitch handle.");
+            }
+            Ok(("twitch", h.to_string()))
+        }
+        "github" => {
+            let bytes = h.as_bytes();
+            let ok = (1..=39).contains(&h.len())
+                && !h.contains("--")
+                && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+            if !ok {
+                return Err("Invalid GitHub handle.");
+            }
+            Ok(("github", h.to_string()))
+        }
+        "x" => {
+            let h = h.strip_prefix('@').unwrap_or(h);
+            let ok = (1..=15).contains(&h.len())
+                && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !ok {
+                return Err("Invalid X handle.");
+            }
+            Ok(("x", h.to_string()))
+        }
+        "discord" => {
+            if h.contains("://") {
+                return Err("Enter only the Discord invite code (not a full URL).");
+            }
+            let h = h
+                .get(..11)
+                .filter(|p| p.eq_ignore_ascii_case("discord.gg/"))
+                .map(|_| &h[11..])
+                .unwrap_or(h);
+            let ok = (2..=32).contains(&h.len())
+                && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if !ok {
+                return Err("Invalid Discord invite code.");
+            }
+            Ok(("discord", h.to_string()))
+        }
+        _ => Err("Unsupported profile link site."),
+    }
+}
+
+fn clean_links(items: Vec<LinkInput>) -> Result<Vec<LinkInput>, &'static str> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if item.handle.trim().is_empty() {
+            continue;
+        }
+        let (site, handle) = clean_link_entry(&item.site, &item.handle)?;
+        if !seen.insert(site) {
+            return Err("You can only add one link per site.");
+        }
+        if out.len() >= MAX_LINKS {
+            return Err("You can add up to 3 profile links.");
+        }
+        out.push(LinkInput {
+            site: site.to_string(),
+            handle,
+        });
+    }
+    Ok(out)
+}
+
+/// Build safe, allowlisted external profile link objects server-side from stored site/handle pairs.
+pub fn expand_links(raw: &str) -> Vec<Value> {
+    let items: Vec<LinkInput> = serde_json::from_str(raw).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Ok((site, handle)) = clean_link_entry(&item.site, &item.handle) else {
+            continue;
+        };
+        if !seen.insert(site) || out.len() >= MAX_LINKS {
+            continue;
+        }
+        let (label, display, url) = match site {
+            "youtube" => (
+                "YouTube",
+                format!("@{handle}"),
+                format!("https://www.youtube.com/@{handle}"),
+            ),
+            "twitch" => (
+                "Twitch",
+                handle.clone(),
+                format!("https://www.twitch.tv/{handle}"),
+            ),
+            "github" => (
+                "GitHub",
+                handle.clone(),
+                format!("https://github.com/{handle}"),
+            ),
+            "x" => ("X", format!("@{handle}"), format!("https://x.com/{handle}")),
+            "discord" => (
+                "Discord",
+                format!("discord.gg/{handle}"),
+                format!("https://discord.gg/{handle}"),
+            ),
+            _ => continue,
+        };
+        out.push(json!({
+            "site": site,
+            "label": label,
+            "handle": handle,
+            "display": display,
+            "url": url
+        }));
+    }
+    out
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ProfileUpdate {
     pub bio: String,
     pub accent: String,
     #[serde(default)]
     pub pins: Vec<String>,
+    #[serde(default)]
+    pub badges: Vec<String>,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub links: Vec<LinkInput>,
 }
 
 /// Save the public profile. The outer error is the database, the inner one is for the player.
@@ -904,6 +1130,14 @@ pub async fn update_profile(
     if !ACCENTS.contains(&update.accent.as_str()) {
         return Ok(Err("Unknown accent colour."));
     }
+    let slug = match clean_slug(update.slug.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(e)),
+    };
+    let links = match clean_links(update.links) {
+        Ok(l) => l,
+        Err(e) => return Ok(Err(e)),
+    };
     let mut pins: Vec<String> = Vec::new();
     for pin in update.pins {
         if !pins.contains(&pin) {
@@ -912,6 +1146,39 @@ pub async fn update_profile(
     }
     if pins.len() > MAX_PINS {
         return Ok(Err("You can pin up to 3 matches."));
+    }
+    let mut badges: Vec<String> = Vec::new();
+    for badge in update.badges {
+        if !badges.contains(&badge) {
+            badges.push(badge);
+        }
+    }
+    if badges.len() > MAX_BADGES {
+        return Ok(Err("You can feature up to 3 badges."));
+    }
+
+    let mut tx = db::begin_write(pool).await?;
+    if let Some(s) = &slug {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM accounts WHERE slug = ?1 AND id <> ?2)",
+        )
+        .bind(s)
+        .bind(session.account_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken {
+            return Ok(Err("That Helios profile link is already taken."));
+        }
+        let reserved_id: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM players WHERE LOWER(external_id) = ?1 AND external_id <> ?2)",
+        )
+        .bind(s)
+        .bind(&session.public_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if reserved_id {
+            return Ok(Err("That Helios profile link is reserved."));
+        }
     }
     for pin in &pins {
         let played: bool = sqlx::query_scalar(
@@ -922,28 +1189,48 @@ pub async fn update_profile(
         )
         .bind(pin)
         .bind(&session.public_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
         if !played {
             return Ok(Err("You can only pin rated matches you played."));
         }
     }
+    for badge in &badges {
+        let earned: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM account_achievements
+                WHERE account_id = ?1 AND key = ?2)",
+        )
+        .bind(session.account_id)
+        .bind(badge)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !earned {
+            return Ok(Err("You can only feature badges you have earned."));
+        }
+    }
+    let links_json = json!(links).to_string();
+    let now = now_iso();
     let saved = sqlx::query(
         "UPDATE accounts SET
-            bio_updated_at = CASE WHEN bio = ?2 THEN bio_updated_at ELSE ?5 END,
-            bio = ?2, accent = ?3, pins = ?4
+            bio_updated_at = CASE WHEN bio = ?2 THEN bio_updated_at ELSE ?8 END,
+            links_updated_at = CASE WHEN links = ?6 AND slug IS ?7 THEN links_updated_at ELSE ?8 END,
+            bio = ?2, accent = ?3, pins = ?4, badges = ?5, links = ?6, slug = ?7
          WHERE id = ?1 AND profile_locked = 0",
     )
     .bind(session.account_id)
     .bind(bio)
     .bind(update.accent)
     .bind(json!(pins).to_string())
-    .bind(now_iso())
-    .execute(pool)
+    .bind(json!(badges).to_string())
+    .bind(links_json)
+    .bind(slug)
+    .bind(now)
+    .execute(&mut *tx)
     .await?;
     if saved.rows_affected() == 0 {
         return Ok(Err("An admin has locked this profile."));
     }
+    tx.commit().await?;
     Ok(Ok(()))
 }
 
@@ -1037,7 +1324,7 @@ pub async fn follow(
     session: &Session,
     id: &str,
 ) -> Result<Result<(), &'static str>, sqlx::Error> {
-    if id.starts_with(ALIAS_PREFIX) {
+    if id.strip_prefix('@').unwrap_or(id).starts_with(ALIAS_PREFIX) {
         return Ok(Err("Anonymous players cannot be followed."));
     }
     let Some(row_id) = resolve_public_player(pool, id).await? else {
@@ -1155,6 +1442,7 @@ struct Achievement {
     title: &'static str,
     detail: &'static str,
     icon: &'static str,
+    rarity: &'static str,
     goal: f64,
     value: fn(&PlayerFeats) -> f64,
 }
@@ -1162,19 +1450,28 @@ struct Achievement {
 #[derive(Debug, Default)]
 struct PlayerFeats {
     games: i64,
+    wins: i64,
     best_streak: i64,
     peak: f64,
     hardest_wins: i64,
+    distinct_maps_won: i64,
+    nations_conquered: f64,
+    naval_score: i64,
+    troops_donated: i64,
+    ally_gold: i64,
+    sams_teammate: i64,
+    clean_wins: i64,
     /// Best place on any role ladder.
     role_rank: Option<i64>,
 }
 
-const ACHIEVEMENTS: [Achievement; 9] = [
+const ACHIEVEMENTS: [Achievement; 25] = [
     Achievement {
         key: "matches-10",
         title: "Enlisted",
         detail: "Play 10 rated matches",
         icon: "military_tech",
+        rarity: "common",
         goal: 10.0,
         value: |f| f.games as f64,
     },
@@ -1183,6 +1480,7 @@ const ACHIEVEMENTS: [Achievement; 9] = [
         title: "Veteran",
         detail: "Play 50 rated matches",
         icon: "military_tech",
+        rarity: "rare",
         goal: 50.0,
         value: |f| f.games as f64,
     },
@@ -1191,6 +1489,7 @@ const ACHIEVEMENTS: [Achievement; 9] = [
         title: "Old Guard",
         detail: "Play 250 rated matches",
         icon: "military_tech",
+        rarity: "epic",
         goal: 250.0,
         value: |f| f.games as f64,
     },
@@ -1199,6 +1498,7 @@ const ACHIEVEMENTS: [Achievement; 9] = [
         title: "On a Roll",
         detail: "Win 5 rated matches in a row",
         icon: "local_fire_department",
+        rarity: "common",
         goal: 5.0,
         value: |f| f.best_streak as f64,
     },
@@ -1207,6 +1507,7 @@ const ACHIEVEMENTS: [Achievement; 9] = [
         title: "Unstoppable",
         detail: "Win 10 rated matches in a row",
         icon: "local_fire_department",
+        rarity: "rare",
         goal: 10.0,
         value: |f| f.best_streak as f64,
     },
@@ -1215,6 +1516,7 @@ const ACHIEVEMENTS: [Achievement; 9] = [
         title: "A Tier",
         detail: "Reach a rating of 1150",
         icon: "trending_up",
+        rarity: "common",
         goal: 1150.0,
         value: |f| f.peak,
     },
@@ -1223,6 +1525,7 @@ const ACHIEVEMENTS: [Achievement; 9] = [
         title: "S Tier",
         detail: "Reach a rating of 1400",
         icon: "trending_up",
+        rarity: "rare",
         goal: 1400.0,
         value: |f| f.peak,
     },
@@ -1231,6 +1534,7 @@ const ACHIEVEMENTS: [Achievement; 9] = [
         title: "Did the Impossible",
         detail: "Win a rated match on Impossible",
         icon: "bolt",
+        rarity: "mythic",
         goal: 1.0,
         value: |f| f.hardest_wins as f64,
     },
@@ -1239,8 +1543,153 @@ const ACHIEVEMENTS: [Achievement; 9] = [
         title: "Specialist",
         detail: "Enter the top 100 of a role",
         icon: "workspace_premium",
+        rarity: "rare",
         goal: 1.0,
         value: |f| f64::from(u8::from(f.role_rank.is_some_and(|r| r <= 100))),
+    },
+    Achievement {
+        key: "matches-1000",
+        title: "Centurion of Helios",
+        detail: "Play 1,000 rated matches",
+        icon: "workspace_premium",
+        rarity: "mythic",
+        goal: 1000.0,
+        value: |f| f.games as f64,
+    },
+    Achievement {
+        key: "wins-100",
+        title: "Hundred Victories",
+        detail: "Win 100 rated matches",
+        icon: "emoji_events",
+        rarity: "epic",
+        goal: 100.0,
+        value: |f| f.wins as f64,
+    },
+    Achievement {
+        key: "rating-1800",
+        title: "Grandmaster",
+        detail: "Reach a rating of 1800",
+        icon: "auto_awesome",
+        rarity: "epic",
+        goal: 1800.0,
+        value: |f| f.peak,
+    },
+    Achievement {
+        key: "rating-2200",
+        title: "Titan",
+        detail: "Reach a rating of 2200",
+        icon: "diamond",
+        rarity: "legendary",
+        goal: 2200.0,
+        value: |f| f.peak,
+    },
+    Achievement {
+        key: "rating-2600",
+        title: "Apex",
+        detail: "Reach a rating of 2600",
+        icon: "stars",
+        rarity: "mythic",
+        goal: 2600.0,
+        value: |f| f.peak,
+    },
+    Achievement {
+        key: "maps-10",
+        title: "Cartographer",
+        detail: "Win rated matches on 10 different maps",
+        icon: "map",
+        rarity: "common",
+        goal: 10.0,
+        value: |f| f.distinct_maps_won as f64,
+    },
+    Achievement {
+        key: "maps-30",
+        title: "Globetrotter",
+        detail: "Win rated matches on 30 different maps",
+        icon: "public",
+        rarity: "rare",
+        goal: 30.0,
+        value: |f| f.distinct_maps_won as f64,
+    },
+    Achievement {
+        key: "maps-60",
+        title: "World Conqueror",
+        detail: "Win rated matches on 60 different maps",
+        icon: "travel_explore",
+        rarity: "legendary",
+        goal: 60.0,
+        value: |f| f.distinct_maps_won as f64,
+    },
+    Achievement {
+        key: "nations-25",
+        title: "Nation Breaker",
+        detail: "Conquer 25 nations across verified rated matches",
+        icon: "swords",
+        rarity: "rare",
+        goal: 25.0,
+        value: |f| f.nations_conquered,
+    },
+    Achievement {
+        key: "nations-150",
+        title: "Empire Ender",
+        detail: "Conquer 150 nations across verified rated matches",
+        icon: "swords",
+        rarity: "legendary",
+        goal: 150.0,
+        value: |f| f.nations_conquered,
+    },
+    Achievement {
+        key: "naval-100",
+        title: "Sea Lord",
+        detail: "Reach 100 naval denial and warship score across verified rated matches",
+        icon: "directions_boat",
+        rarity: "epic",
+        goal: 100.0,
+        value: |f| f.naval_score as f64,
+    },
+    Achievement {
+        key: "troops-donated-5m",
+        title: "Supply Line",
+        detail: "Send 5,000,000 quality troops to teammates",
+        icon: "volunteer_activism",
+        rarity: "rare",
+        goal: 5_000_000.0,
+        value: |f| f.troops_donated as f64,
+    },
+    Achievement {
+        key: "ally-gold-5m",
+        title: "Rail Baron",
+        detail: "Generate 5,000,000 allied rail and trade gold",
+        icon: "train",
+        rarity: "epic",
+        goal: 5_000_000.0,
+        value: |f| f.ally_gold as f64,
+    },
+    Achievement {
+        key: "sams-25",
+        title: "Iron Dome",
+        detail: "Intercept 25 nation bombs aimed at teammates",
+        icon: "shield",
+        rarity: "epic",
+        goal: 25.0,
+        value: |f| f.sams_teammate as f64,
+    },
+    Achievement {
+        key: "clean-wins-25",
+        title: "Sworn Ally",
+        detail: "Win 25 verified rated matches with zero broken alliances",
+        icon: "handshake",
+        rarity: "rare",
+        goal: 25.0,
+        value: |f| f.clean_wins as f64,
+    },
+    Achievement {
+        key: "role-10",
+        title: "Vanguard",
+        detail: "Enter the top 10 of a role ladder",
+        icon: "military_tech",
+        rarity: "legendary",
+        goal: 1.0,
+        value: |f| f64::from(u8::from(f.role_rank.is_some_and(|r| r <= 10))),
     },
 ];
 
@@ -1256,21 +1705,31 @@ async fn player_feats(
     let Some((id, games)) = player else {
         return Ok(PlayerFeats::default());
     };
-    let results: Vec<(bool, String)> = sqlx::query_as(
-        "SELECT mp.won, m.difficulty FROM match_participants mp
+    let results: Vec<(bool, String, String)> = sqlx::query_as(
+        "SELECT mp.won, m.difficulty, m.map FROM match_participants mp
          JOIN matches m ON m.id = mp.match_id
          WHERE mp.player_id = ?1 ORDER BY m.started_at, m.external_id",
     )
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
-    let (mut streak, mut best_streak, mut hardest_wins) = (0, 0, 0);
-    for (won, difficulty) in results {
-        streak = if won { streak + 1 } else { 0 };
-        best_streak = best_streak.max(streak);
-        if won && difficulty.eq_ignore_ascii_case("Impossible") {
-            hardest_wins += 1;
+    let (mut wins, mut streak, mut best_streak, mut hardest_wins) = (0, 0, 0, 0);
+    let mut maps_won = HashSet::new();
+    for (won, difficulty, map) in results {
+        if won {
+            wins += 1;
+            streak += 1;
+            let trimmed = map.trim();
+            if !trimmed.is_empty() {
+                maps_won.insert(trimmed.to_ascii_lowercase());
+            }
+            if difficulty.eq_ignore_ascii_case("Impossible") {
+                hardest_wins += 1;
+            }
+        } else {
+            streak = 0;
         }
+        best_streak = best_streak.max(streak);
     }
     let peak: Option<f64> =
         sqlx::query_scalar("SELECT MAX(rating) FROM rating_history WHERE player_id = ?1")
@@ -1285,11 +1744,46 @@ async fn player_feats(
     .bind(id)
     .fetch_one(&mut *conn)
     .await?;
+    let (nations_milli, naval_score, troops_donated, ally_gold, sams_teammate, clean_wins): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT
+            COALESCE(SUM(MAX(pf.nation_kills_milli, 0) + MAX(pf.nation_spawnkills_milli, 0)), 0),
+            COALESCE(SUM(MAX(pf.naval_denial, 0) + MAX(pf.warship_effectiveness, 0)), 0),
+            COALESCE(SUM(MAX(pf.troops_sent_qual, 0)), 0),
+            COALESCE(SUM(MAX(pf.allied_rail_gold, 0) + MAX(pf.allied_trade_gold, 0)), 0),
+            COALESCE(SUM(MAX(pf.sams_teammate, 0)), 0),
+            COALESCE(SUM(CASE WHEN mp.won = 1 AND pf.betrayals = 0 THEN 1 ELSE 0 END), 0)
+         FROM player_features pf
+         JOIN matches m ON m.external_id = pf.game_id
+         JOIN match_participants mp ON mp.match_id = m.id AND mp.player_id = ?1
+         WHERE (pf.public_id = ?2 OR (pf.public_id IS NULL AND pf.player_id = ?1))
+           AND pf.telemetry_ver >= 3
+           AND m.telemetry_status = 'verified'
+           AND pf.is_afk = 0",
+    )
+    .bind(id)
+    .bind(public_id)
+    .fetch_one(&mut *conn)
+    .await?;
     Ok(PlayerFeats {
         games,
+        wins,
         best_streak,
         peak: peak.unwrap_or(0.0),
         hardest_wins,
+        distinct_maps_won: maps_won.len() as i64,
+        nations_conquered: nations_milli as f64 / 1000.0,
+        naval_score,
+        troops_donated,
+        ally_gold,
+        sams_teammate,
+        clean_wins,
         role_rank,
     })
 }
@@ -1344,6 +1838,7 @@ async fn achievements(pool: &SqlitePool, session: &Session) -> Result<Vec<Value>
         .map(|a| {
             json!({
                 "key": a.key, "title": a.title, "detail": a.detail, "icon": a.icon,
+                "rarity": a.rarity,
                 "goal": a.goal, "value": (a.value)(&feats).min(a.goal),
                 "earnedAt": earned.get(a.key)
             })
@@ -1611,18 +2106,35 @@ pub async fn overview(pool: &SqlitePool, session: &Session) -> Result<Value, sql
         .count();
     let anonymous = a.get::<Option<bool>, _>("anonymous").unwrap_or(false);
     let alias = |col: &str| a.get::<Option<String>, _>(col).filter(|_| anonymous);
+    let alias_id = alias("alias_id");
+    let slug = a.get::<Option<String>, _>("slug");
+    let profile_path = if anonymous {
+        format!(
+            "/players/{}",
+            alias_id.as_deref().unwrap_or(&session.public_id)
+        )
+    } else if let Some(s) = &slug {
+        format!("/u/{s}")
+    } else {
+        format!("/players/{}", session.public_id)
+    };
     Ok(json!({
         "publicId": session.public_id,
+        "creator": session.public_id == CREATOR_PUBLIC_ID,
         "name": a.get::<Option<String>, _>("handle"),
         "createdAt": a.get::<String, _>("created_at"),
         "anonymous": anonymous,
-        "aliasId": alias("alias_id"),
+        "aliasId": alias_id,
         "aliasName": alias("alias_name"),
         // Old match labels are still being updated.
         "applying": a.get::<Option<bool>, _>("labels_done") == Some(false),
         "bio": a.get::<String, _>("bio"),
         "accent": a.get::<String, _>("accent"),
         "pins": json_list(&a.get::<String, _>("pins")),
+        "badges": json_list(&a.get::<String, _>("badges")),
+        "slug": slug,
+        "profilePath": profile_path,
+        "links": expand_links(&a.get::<String, _>("links")),
         "profileLocked": a.get::<bool, _>("profile_locked"),
         "shareBadge": a.get::<bool, _>("share_badge"),
         "shareProfile": a.get::<bool, _>("share_profile"),
@@ -1704,10 +2216,19 @@ pub async fn public_profile(
         return Ok(None);
     };
     let account_id: i64 = a.get("id");
-    let mut out = json!({ "verified": a.get::<bool, _>("share_badge") });
+    let share_badge = a.get::<bool, _>("share_badge");
+    let mut out = json!({
+        "verified": share_badge,
+        "creator": external_id == CREATOR_PUBLIC_ID && share_badge
+    });
     if a.get::<bool, _>("share_profile") {
         out["bio"] = json!(a.get::<String, _>("bio"));
         out["accent"] = json!(a.get::<String, _>("accent"));
+        if let Some(s) = a.get::<Option<String>, _>("slug").filter(|s| !s.is_empty()) {
+            out["slug"] = json!(s);
+            out["profilePath"] = json!(format!("/u/{s}"));
+        }
+        out["links"] = json!(expand_links(&a.get::<String, _>("links")));
         let mut pins = Vec::new();
         for game_id in json_list(&a.get::<String, _>("pins")) {
             let row = sqlx::query(
@@ -1739,10 +2260,25 @@ pub async fn public_profile(
                 .bind(account_id)
                 .fetch_all(pool)
                 .await?;
+        let to_obj = |x: &Achievement| {
+            json!({
+                "key": x.key,
+                "title": x.title,
+                "detail": x.detail,
+                "icon": x.icon,
+                "rarity": x.rarity
+            })
+        };
         out["achievements"] = ACHIEVEMENTS
             .iter()
             .filter(|x| earned.iter().any(|k| k == x.key))
-            .map(|x| json!({ "title": x.title, "detail": x.detail, "icon": x.icon }))
+            .map(to_obj)
+            .collect();
+        out["badges"] = json_list(&a.get::<String, _>("badges"))
+            .into_iter()
+            .filter(|k| earned.iter().any(|e| e == k))
+            .filter_map(|k| ACHIEVEMENTS.iter().find(|x| x.key == k))
+            .map(to_obj)
             .collect();
     }
     if a.get::<bool, _>("share_follows") {
@@ -1754,14 +2290,24 @@ pub async fn public_profile(
     }
     // Without a badge and content, do not reveal that the player has an account.
     let empty = |key: &str| match &out[key] {
-        Value::String(text) => text.is_empty() || text == "default",
+        Value::String(text) => text.is_empty() || (key == "accent" && text == "default"),
         Value::Array(list) => list.is_empty(),
         _ => true,
     };
     let shares_nothing = out["verified"] == false
-        && ["bio", "accent", "pins", "achievements", "follows"]
-            .into_iter()
-            .all(empty);
+        && out["creator"] != true
+        && [
+            "bio",
+            "accent",
+            "pins",
+            "slug",
+            "links",
+            "badges",
+            "achievements",
+            "follows",
+        ]
+        .into_iter()
+        .all(empty);
     Ok((!shares_nothing).then_some(out))
 }
 
@@ -1769,19 +2315,23 @@ pub async fn public_profile(
 // Admin
 // ---------------------------------------------------------------------------
 
-/// Accounts for the admin page, newest bios first. The public id of a hidden player is left out;
-/// actions use the account's own id.
+/// Accounts for the admin page, newest bios or links first. The public id and custom slug of a
+/// hidden player are left out; actions use the account's own id.
 pub async fn admin_list(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
         .fetch_one(pool)
         .await?;
     let rows = sqlx::query(
         "SELECT a.id, a.public_id, p.external_id, p.handle, p.is_anonymous, a.bio,
-                a.bio_updated_at, a.profile_locked, a.created_at
+                a.bio_updated_at, a.slug, a.links, a.links_updated_at, a.profile_locked,
+                a.created_at
          FROM accounts a
          LEFT JOIN players raw ON raw.external_id = a.public_id
          LEFT JOIN public_players p ON p.id = raw.id
-         ORDER BY a.bio_updated_at IS NULL, a.bio_updated_at DESC, a.id DESC LIMIT 100",
+         ORDER BY (a.bio_updated_at IS NULL AND a.links_updated_at IS NULL),
+                  MAX(COALESCE(a.bio_updated_at, ''), COALESCE(a.links_updated_at, '')) DESC,
+                  a.id DESC
+         LIMIT 100",
     )
     .fetch_all(pool)
     .await?;
@@ -1789,12 +2339,17 @@ pub async fn admin_list(pool: &SqlitePool) -> Result<Value, sqlx::Error> {
         .into_iter()
         .map(|r| {
             let hidden = r.get::<Option<bool>, _>("is_anonymous").unwrap_or(false);
+            let slug = r.get::<Option<String>, _>("slug");
             json!({
                 "id": r.get::<i64, _>("id"),
                 "publicId": (!hidden).then(|| r.get::<String, _>("public_id")),
                 "name": r.get::<Option<String>, _>("handle"),
                 "bio": r.get::<String, _>("bio"),
                 "bioUpdatedAt": r.get::<Option<String>, _>("bio_updated_at"),
+                "slug": (!hidden).then_some(slug.as_ref()).flatten(),
+                "hasSlug": slug.is_some(),
+                "links": expand_links(&r.get::<String, _>("links")),
+                "linksUpdatedAt": r.get::<Option<String>, _>("links_updated_at"),
                 "locked": r.get::<bool, _>("profile_locked"),
                 "createdAt": r.get::<String, _>("created_at")
             })
@@ -1809,6 +2364,17 @@ pub async fn admin_clear_bio(pool: &SqlitePool, account_id: i64) -> Result<bool,
         .bind(now_iso())
         .execute(pool)
         .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+pub async fn admin_clear_links(pool: &SqlitePool, account_id: i64) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE accounts SET links = '[]', slug = NULL, links_updated_at = ?2 WHERE id = ?1",
+    )
+    .bind(account_id)
+    .bind(now_iso())
+    .execute(pool)
+    .await?;
     Ok(done.rows_affected() > 0)
 }
 

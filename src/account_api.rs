@@ -34,6 +34,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/me/notifications/read", post(notifications_read))
         .route("/api/admin/accounts", get(admin_accounts))
         .route("/api/admin/accounts/{id}/clear-bio", post(admin_clear_bio))
+        .route(
+            "/api/admin/accounts/{id}/clear-links",
+            post(admin_clear_links),
+        )
         .route("/api/admin/accounts/{id}/lock", put(admin_lock))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
@@ -406,6 +410,24 @@ async fn admin_clear_bio(
     let admin = require_admin_mutating(&state, &headers).await?;
     let found = accounts::admin_clear_bio(&state.pool, id).await?;
     admin_action(&state, &headers, &admin.username, "bio_cleared", id, found).await
+}
+
+async fn admin_clear_links(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let admin = require_admin_mutating(&state, &headers).await?;
+    let found = accounts::admin_clear_links(&state.pool, id).await?;
+    admin_action(
+        &state,
+        &headers,
+        &admin.username,
+        "links_cleared",
+        id,
+        found,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
