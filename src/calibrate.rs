@@ -1,4 +1,4 @@
-//! Fits the `hvn-elo-v2` weights to recorded matches (`hvn-elo --calibrate`).
+//! Fits the `hvn-elo-v2.1` weights to recorded matches (`hvn-elo --calibrate`).
 //!
 //! The question a weight set has to answer: do the ratings it produces *before* a match say who
 //! wins it? Matches are replayed in memory in time order. The oldest part only warms the ratings

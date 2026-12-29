@@ -1,7 +1,7 @@
 //! Humans vs. Nations teammate-comparison Elo engine (legacy/tuner compatibility layer).
 //!
 //! Retained for `src/tuner.rs` dry-run simulations and `.env` parameter editing;
-//! live scoring and `--replay` use the role-adaptive `hvn-elo-v2` engine in `src/elo_v2.rs`.
+//! live scoring and `--replay` use the role-adaptive `hvn-elo-v2.1` engine in `src/elo_v2.rs`.
 //!
 //! 1. Filter valid HvN matches (min duration, unmodded rules, min active human team size).
 //! 2. Normalize each per-match stat across active teammates relative to team average,
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::openfront::PlayerMatchStats;
 
-pub const DEFAULT_ELO_VERSION: &str = "hvn-elo-v2";
+pub const DEFAULT_ELO_VERSION: &str = "hvn-elo-v2.1";
 pub const INITIAL_RATING: f64 = 1000.0;
 pub const INITIAL_RD: f64 = 350.0;
 pub const MIN_RATING: f64 = 100.0;
@@ -418,7 +418,7 @@ pub fn active_config() -> &'static EloConfig {
     ACTIVE_CONFIG.get_or_init(EloConfig::from_env)
 }
 
-/// Active Elo formula version string (from `ELO_VERSION` or default `hvn-elo-v2`).
+/// Active Elo formula version string (from `ELO_VERSION` or default `hvn-elo-v2.1`).
 pub fn active_elo_version() -> &'static str {
     &active_config().elo_version
 }

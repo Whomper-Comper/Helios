@@ -17,7 +17,7 @@
       q: '',
       starredOnly: false,
       lastSyncAt: null,
-      eloVersion: 'hvn-elo-v2',
+      eloVersion: 'hvn-elo-v2.1',
       loading: false,
       loaded: false,
       error: null
@@ -31,7 +31,7 @@
       dir: 'desc',
       q: '',
       lastSyncAt: null,
-      eloVersion: 'hvn-elo-v2',
+      eloVersion: 'hvn-elo-v2.1',
       loading: false,
       loaded: false,
       error: null
@@ -45,7 +45,7 @@
       dir: 'asc',
       q: '',
       lastSyncAt: null,
-      eloVersion: 'hvn-elo-v2',
+      eloVersion: 'hvn-elo-v2.1',
       loading: false,
       loaded: false,
       error: null
@@ -62,7 +62,7 @@
       minClanPlayers: 11,
       clanActiveDays: 30,
       lastSyncAt: null,
-      eloVersion: 'hvn-elo-v2',
+      eloVersion: 'hvn-elo-v2.1',
       loading: false,
       loaded: false,
       error: null
@@ -76,7 +76,7 @@
       difficulty: 'ALL',
       winner: 'ALL',
       lastSyncAt: null,
-      eloVersion: 'hvn-elo-v2',
+      eloVersion: 'hvn-elo-v2.1',
       loading: false,
       loaded: false,
       error: null
@@ -309,7 +309,7 @@
     if (popMatches) popMatches.textContent = formatInt(h.tracked_matches);
     if (popPlayers) popPlayers.textContent = formatInt(h.tracked_players);
     if (popClans) popClans.textContent = formatInt(h.tracked_nations);
-    const eloVer = h.elo_version || 'hvn-elo-v2';
+    const eloVer = h.elo_version || 'hvn-elo-v2.1';
     if (popElo) popElo.textContent = eloVer;
     document.querySelectorAll('[data-elo-version]').forEach(el => {
       el.textContent = eloVer;
@@ -581,7 +581,7 @@
       pState.items = data.items || [];
       pState.total = data.total || 0;
       pState.lastSyncAt = data.lastSyncAt || null;
-      pState.eloVersion = data.eloVersion || 'hvn-elo-v2';
+      pState.eloVersion = data.eloVersion || 'hvn-elo-v2.1';
       pState.loaded = true;
     } catch (err) {
       if (reqId !== playersReqId) return;
@@ -685,7 +685,7 @@
       nState.items = data.items || [];
       nState.total = data.total || 0;
       nState.lastSyncAt = data.lastSyncAt || null;
-      nState.eloVersion = data.eloVersion || 'hvn-elo-v2';
+      nState.eloVersion = data.eloVersion || 'hvn-elo-v2.1';
       nState.loaded = true;
     } catch (err) {
       if (reqId !== nationsReqId) return;
@@ -771,7 +771,7 @@
       aState.items = data.items || [];
       aState.total = data.total || 0;
       aState.lastSyncAt = data.lastSyncAt || null;
-      aState.eloVersion = data.eloVersion || 'hvn-elo-v2';
+      aState.eloVersion = data.eloVersion || 'hvn-elo-v2.1';
       aState.loaded = true;
     } catch (err) {
       if (reqId !== aiMapsReqId) return;
@@ -876,7 +876,7 @@
       if (data.minClanPlayers) cState.minClanPlayers = data.minClanPlayers;
       if (data.clanActiveDays != null) cState.clanActiveDays = data.clanActiveDays;
       cState.lastSyncAt = data.lastSyncAt || null;
-      cState.eloVersion = data.eloVersion || 'hvn-elo-v2';
+      cState.eloVersion = data.eloVersion || 'hvn-elo-v2.1';
       cState.loaded = true;
     } catch (err) {
       if (reqId !== clansReqId) return;
@@ -963,7 +963,7 @@
       mState.items = data.items || [];
       mState.total = data.total || 0;
       mState.lastSyncAt = data.lastSyncAt || null;
-      mState.eloVersion = data.eloVersion || 'hvn-elo-v2';
+      mState.eloVersion = data.eloVersion || 'hvn-elo-v2.1';
       mState.loaded = true;
     } catch (err) {
       if (reqId !== matchesReqId) return;
@@ -1313,7 +1313,7 @@
           <div class="chart-card">
             <div class="chart-card-header">
               <strong>Rating Progression</strong>
-              <span>${history.length} match points · ${escapeHtml(detail.eloVersion || 'hvn-elo-v2')}</span>
+              <span>${history.length} match points · ${escapeHtml(detail.eloVersion || 'hvn-elo-v2.1')}</span>
             </div>
             ${history.length > 0
               ? '<div class="chart-wrap"><canvas id="modal-trend-chart"></canvas></div>'
@@ -1358,7 +1358,7 @@
             <div class="chart-card">
               <div class="chart-card-header">
                 <strong>Elo Gained / Lost</strong>
-                <span>${escapeHtml(detail.eloVersion || 'hvn-elo-v2')}</span>
+                <span>${escapeHtml(detail.eloVersion || 'hvn-elo-v2.1')}</span>
               </div>
               <div class="chart-wrap" style="height:${Math.max(160, Math.min(340, parts.length * 26))}px">
                 <canvas id="modal-match-chart"></canvas>
@@ -1557,7 +1557,7 @@
           <div class="chart-card">
             <div class="chart-card-header">
               <strong>Top Roster Ratings</strong>
-              <span>Top ${Math.min(10, roster.length)} players · ${escapeHtml(detail.eloVersion || 'hvn-elo-v2')}</span>
+              <span>Top ${Math.min(10, roster.length)} players · ${escapeHtml(detail.eloVersion || 'hvn-elo-v2.1')}</span>
             </div>
             ${roster.length > 0
               ? '<div class="chart-wrap"><canvas id="modal-trend-chart"></canvas></div>'

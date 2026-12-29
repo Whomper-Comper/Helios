@@ -629,7 +629,7 @@ struct PendingHistoryRow {
 }
 
 /// Deterministically wipe derived ratings/tables and replay all stored `matches.raw_json`
-/// in strict chronological order `(started_at ASC, external_id ASC)` using the `hvn-elo-v2` engine.
+/// in strict chronological order `(started_at ASC, external_id ASC)` using the `hvn-elo-v2.1` engine.
 /// Every stored match in rating order, with the inputs of the v2 formula. Only reads.
 pub async fn load_calibration_matches(
     pool: &SqlitePool,
@@ -2517,7 +2517,7 @@ async fn apply_match_in_tx(
         );
     }
 
-    // 2. Run hvn-elo-v2 calculation (full telemetry if verified features exist, else lite).
+    // 2. Run hvn-elo-v2.1 calculation (full telemetry if verified features exist, else lite).
     let meta = MatchMeta {
         difficulty: parsed.difficulty.clone(),
         duration_secs: parsed.duration_secs,
@@ -4163,9 +4163,9 @@ struct PreparedFacts {
     player_blobs: Vec<(String, Vec<u8>)>,
 }
 
-fn prepare_facts(mut facts: MatchFacts, game_id: &str) -> Result<PreparedFacts, String> {
+fn prepare_facts(mut facts: MatchFacts, game_id: &str, map: &str) -> Result<PreparedFacts, String> {
     replay_facts::validate(&facts, game_id)?;
-    let derived = replay_facts::derive(&facts)?;
+    let derived = replay_facts::derive(&facts, map)?;
     let pack_err = |e: std::io::Error| format!("could not store facts: {e}");
     let mut player_blobs = Vec::with_capacity(facts.players.len());
     for mut p in std::mem::take(&mut facts.players) {
@@ -4179,7 +4179,7 @@ fn prepare_facts(mut facts: MatchFacts, game_id: &str) -> Result<PreparedFacts, 
     })
 }
 
-fn prepare_result(item: SubmittedMatchResult) -> PreparedResult {
+fn prepare_result(item: SubmittedMatchResult, map: &str) -> PreparedResult {
     let mut status = match item.status.as_str() {
         "verified" => "verified",
         "desync" => "desync",
@@ -4190,7 +4190,7 @@ fn prepare_result(item: SubmittedMatchResult) -> PreparedResult {
     let mut verified = None;
     if status == "verified" {
         let checked = match item.facts {
-            Some(facts) => prepare_facts(*facts, &item.game_id),
+            Some(facts) => prepare_facts(*facts, &item.game_id, map),
             None => Err("no facts".to_string()),
         };
         match checked {
@@ -4319,10 +4319,26 @@ pub async fn submit_replay_results(
 
     // Checking, deriving and compressing is CPU work: do it before taking the write lock.
     let submitted = std::mem::take(&mut req.results);
-    let results: Vec<PreparedResult> =
-        tokio::task::spawn_blocking(move || submitted.into_iter().map(prepare_result).collect())
-            .await
-            .map_err(|e| sqlx::Error::Protocol(format!("submit worker failed: {e}")))?;
+    let mut maps: HashMap<String, String> = HashMap::with_capacity(submitted.len());
+    for item in &submitted {
+        let map: Option<String> =
+            sqlx::query_scalar("SELECT map FROM matches WHERE external_id = ?1")
+                .bind(&item.game_id)
+                .fetch_optional(pool)
+                .await?;
+        maps.insert(item.game_id.clone(), map.unwrap_or_default());
+    }
+    let results: Vec<PreparedResult> = tokio::task::spawn_blocking(move || {
+        submitted
+            .into_iter()
+            .map(|item| {
+                let map = maps.get(&item.game_id).map_or("", String::as_str);
+                prepare_result(item, map)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| sqlx::Error::Protocol(format!("submit worker failed: {e}")))?;
 
     let worker_id = sanitize_label(&req.worker_id, "worker");
     let now_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -4744,21 +4760,21 @@ pub async fn rederive_features(
     pool: &SqlitePool,
     only: &[String],
 ) -> Result<(usize, usize), sqlx::Error> {
-    let mut games: Vec<String> = sqlx::query_scalar(
-        "SELECT mf.game_id FROM facts.match_facts mf
+    let mut games: Vec<(String, String)> = sqlx::query_as(
+        "SELECT mf.game_id, m.map FROM facts.match_facts mf
          JOIN matches m ON m.external_id = mf.game_id
          WHERE m.telemetry_status = 'verified' ORDER BY mf.game_id",
     )
     .fetch_all(pool)
     .await?;
     if !only.is_empty() {
-        games.retain(|g| only.contains(g));
+        games.retain(|(g, _)| only.contains(g));
     }
     let decode = |e: String| sqlx::Error::Decode(e.into());
     let (mut matches, mut rows) = (0usize, 0usize);
     for chunk in games.chunks(50) {
         let mut tx = begin_write(pool).await?;
-        for game_id in chunk {
+        for (game_id, map) in chunk {
             let blob: Vec<u8> =
                 sqlx::query_scalar("SELECT data FROM facts.match_facts WHERE game_id = ?1")
                     .bind(game_id)
@@ -4779,7 +4795,7 @@ pub async fn rederive_features(
             }
             facts.players.sort_by_key(|p| p.i);
             let derived =
-                replay_facts::derive(&facts).map_err(|e| decode(format!("{game_id}: {e}")))?;
+                replay_facts::derive(&facts, map).map_err(|e| decode(format!("{game_id}: {e}")))?;
             let public_ids: Vec<&str> = derived
                 .features
                 .iter()
@@ -8241,14 +8257,51 @@ mod tests {
             .unwrap();
         assert_eq!(nothing, 0);
 
-        let ok = submit(
-            Some(replay_facts::test_facts("gOlder", &["pubA", "pubB"])),
-            "verified",
-        )
-        .await
-        .unwrap();
+        // pubA idles with a full army. A split-start map excuses that, other maps do not, both for
+        // new results and when stored facts are derived again.
+        let set_map = |map: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE matches SET map = ?1 WHERE external_id = 'gOlder'")
+                    .bind(map)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+        let cap_ticks = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT SUM(unbordered_cap_ticks) FROM player_features WHERE game_id = 'gOlder' AND telemetry_ver = 3",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let own_map: String =
+            sqlx::query_scalar("SELECT map FROM matches WHERE external_id = 'gOlder'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut idle = replay_facts::test_facts("gOlder", &["pubA", "pubB"]);
+        idle.players[0].fill = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode([200_u8; 400])
+        };
+        idle.players[0]
+            .flows
+            .insert("intents".into(), vec![1, 1, 1, 1]);
+        set_map("Four Islands".into()).await;
+        let ok = submit(Some(idle), "verified").await.unwrap();
         assert_eq!((ok.accepted, ok.feature_rows), (1, 2));
         assert_eq!(status_of("gOlder").await.0, "verified");
+        assert_eq!(cap_ticks().await, 0);
+        set_map("World".into()).await;
+        rederive_features(&pool, &[]).await.unwrap();
+        assert!(cap_ticks().await > 0);
+        set_map("Four Islands".into()).await;
+        rederive_features(&pool, &[]).await.unwrap();
+        assert_eq!(cap_ticks().await, 0);
+        set_map(own_map).await;
 
         // Re-deriving from the stored facts gives the same rows.
         let gen_sum = || async {

@@ -32,8 +32,48 @@ const RELAY_TICKS: i64 = 200;
 const NAVAL_TICKS: i64 = 300;
 const CLUTCH_TICKS: i64 = 300;
 const CAP_GRACE_TICKS: i64 = 150;
-/// Nuked troops worth one asset point, the value of one destroyed structure level.
+/// Nuked teammates' troops that cost one asset point, the value of one destroyed structure level.
 const NUKED_TROOPS_PER_ASSET: f64 = 100_000.0;
+/// Asset points per nation ship, however it was sunk. A warship costs about as much as a structure
+/// level; a transport carries about 13,000 troops.
+const WARSHIP_POINTS: f64 = 1.0;
+const TRANSPORT_POINTS: f64 = 0.25;
+const TRADE_SHIP_POINTS: f64 = 0.5;
+
+/// On a split-start map a full army is only held against players while at least this many connected
+/// humans touch a living nation.
+const SPLIT_START_MIN_FRONTS: usize = 3;
+/// Maps where OpenFront gives two teams their own spawn areas (`teamGameSpawnAreas` with 2 teams),
+/// often called Nuke Wars maps. Armies there wait behind water with nobody to attack or feed.
+const SPLIT_START_MAPS: [&str; 27] = [
+    "Aegean",
+    "Bab el-Mandeb Strait",
+    "Baikal",
+    "Baikal Nuke Wars",
+    "Bering Sea",
+    "Bering Strait",
+    "Bosphorus Straits",
+    "Brahmaputra",
+    "Caspian Sea",
+    "Chopping Block",
+    "Conakry",
+    "Falkland Islands",
+    "Four Islands",
+    "Korea",
+    "Labyrinth",
+    "Luna",
+    "Madagascar",
+    "New Zealand",
+    "Pluto",
+    "Rio de Janeiro",
+    "Strait of Gibraltar",
+    "Strait of Hormuz",
+    "Surrounded",
+    "Taiwan Strait",
+    "Traders Dream",
+    "Vietnam",
+    "Warship Warship",
+];
 
 const FLAG_FRONT: u8 = 1;
 const FLAG_NAVAL: u8 = 2;
@@ -286,7 +326,9 @@ pub fn validate(f: &MatchFacts, game_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Last tick whose positive stats count: the match is decided, or 85% of it has passed.
+/// Last tick whose positive stats count: humans hold most of the land, the last nation has fallen
+/// (if there ever were two), or 85% of the match has passed. A single nation left does not decide a
+/// match: in small lobbies that happens seconds after the start.
 fn garbage_time(f: &MatchFacts) -> i64 {
     let limit = (GARBAGE_TIME_FRACTION * f.num_turns as f64 / BUCKET as f64).round() as i64;
     let empty = Vec::new();
@@ -307,7 +349,7 @@ fn garbage_time(f: &MatchFacts) -> i64 {
             continue;
         }
         let decided = f.land_tiles > 0 && h as f64 >= DECIDED_LAND_SHARE * f.land_tiles as f64;
-        if decided || (had_two && n < 2) {
+        if decided || (had_two && n == 0) {
             return end.min(limit.max(1) * BUCKET);
         }
     }
@@ -510,8 +552,14 @@ struct Idle {
 }
 
 /// Troops left at the cap away from any front. Boats, fresh donations, new orders and a front line
-/// that is itself full all excuse it.
-fn idle_time(views: &[View], received_at: &[Vec<i64>], from: i64, until: i64) -> Vec<Idle> {
+/// that is itself full all excuse it, and so does a split start until enough humans have a front.
+fn idle_time(
+    views: &[View],
+    received_at: &[Vec<i64>],
+    from: i64,
+    until: i64,
+    split_start: bool,
+) -> Vec<Idle> {
     let mut out = vec![Idle::default(); views.len()];
     let mut streak = vec![0_i64; views.len()];
     let mut order_bucket = vec![-1_i64; views.len()];
@@ -539,6 +587,16 @@ fn idle_time(views: &[View], received_at: &[Vec<i64>], from: i64, until: i64) ->
             .map(|v| v.fill[i])
             .collect();
         let front_full = !front.is_empty() && front.iter().all(|f| *f >= 190);
+        let no_way_to_fight = split_start
+            && views
+                .iter()
+                .filter(|v| {
+                    v.flags
+                        .get(i)
+                        .is_some_and(|x| x & (FLAG_FRONT | FLAG_OFFLINE) == FLAG_FRONT)
+                })
+                .count()
+                < SPLIT_START_MIN_FRONTS;
         for (k, v) in views.iter().enumerate() {
             if i >= v.fill.len() || v.flags[i] & FLAG_OFFLINE != 0 {
                 continue;
@@ -558,6 +616,7 @@ fn idle_time(views: &[View], received_at: &[Vec<i64>], from: i64, until: i64) ->
             }
             if v.flags[i] & (FLAG_FRONT | FLAG_NAVAL) != 0
                 || front_full
+                || no_way_to_fight
                 || recent(&boats[k], tick, NAVAL_TICKS)
                 || recent(&received_at[k], tick, RELAY_TICKS)
             {
@@ -590,7 +649,10 @@ fn idle_time(views: &[View], received_at: &[Vec<i64>], from: i64, until: i64) ->
 }
 
 /// Derive every `player_features` column. Players keep the order of `f.players`.
-pub fn derive(f: &MatchFacts) -> Result<Derived, String> {
+pub fn derive(f: &MatchFacts, map: &str) -> Result<Derived, String> {
+    let split_start = SPLIT_START_MAPS
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(map.trim()));
     let spawn_end = f.start_tick + f.immunity;
     let opening_end = spawn_end + SPAWNKILL_TICKS;
     let until = garbage_time(f);
@@ -631,7 +693,7 @@ pub fn derive(f: &MatchFacts) -> Result<Derived, String> {
     let h_tiles = f.global.get("hTiles").map_or(&[][..], Vec::as_slice);
     let (giving, received_at) = donations(&views, &by_actor, until, f.land_tiles, h_tiles);
     let kills = nation_kills(f, &by_actor, opening_end);
-    let idle = idle_time(&views, &received_at, opening_end, until);
+    let idle = idle_time(&views, &received_at, opening_end, until, split_start);
 
     // Structures of teammates destroyed by each player's own bombs.
     let mut friendly_fire: HashMap<i64, i64> = HashMap::new();
@@ -685,36 +747,26 @@ pub fn derive(f: &MatchFacts) -> Result<Derived, String> {
             // Each destroyed or captured nation unit earns credit in exactly one of these.
             let mut assets = 0_i64;
             let mut naval = 0_i64;
-            let (mut ships_sunk, mut boats_sunk, mut traders_taken) = (0_i64, 0_i64, 0_i64);
+            let mut ship_points = 0.0_f64;
             for e in v.credited("k", until).filter(|e| is_nation(e.int(5))) {
-                let code = e.text(2);
-                let by_shells = e.text(4) == "c";
-                match code {
-                    _ if is_structure(code) => assets += e.int(3).max(1),
-                    "ws" if by_shells => ships_sunk += 1,
-                    "tr" if by_shells => boats_sunk += 1,
+                match e.text(2) {
+                    code if is_structure(code) => assets += e.int(3).max(1),
+                    "ws" => ship_points += WARSHIP_POINTS,
+                    "tr" => ship_points += TRANSPORT_POINTS,
+                    "ts" => ship_points += TRADE_SHIP_POINTS,
                     _ => naval += 1,
                 }
             }
             for e in v.credited("c", until).filter(|e| is_nation(e.int(4))) {
                 match e.text(2) {
                     code if is_structure(code) => assets += e.int(3).max(1),
-                    "ts" => traders_taken += 1,
+                    "ts" => ship_points += TRADE_SHIP_POINTS,
                     _ => naval += 1,
                 }
             }
             let warships_built = v.events("b").filter(|e| e.text(2) == "ws").count() as i64;
-            let warships_lost = v.events("l").filter(|e| e.text(2) == "ws").count() as f64;
-            let impact =
-                2.0 * ships_sunk as f64 + 1.5 * boats_sunk as f64 + 0.5 * traders_taken as f64;
-            let warship_effectiveness = if warships_built > 0 && impact > 0.0 {
-                let eff = (impact / (warships_lost + 1.0)).min(2.5);
-                impact * (0.5 + 0.5 * eff / 2.5) + 0.25 * impact.min(warships_built as f64)
-            } else {
-                0.0
-            };
-            let nuke = sum("nukeTroopsN") as f64 / NUKED_TROOPS_PER_ASSET
-                - p.flow("nukeTroopsH") as f64 / NUKED_TROOPS_PER_ASSET
+            // Nuked nation troops count as troops killed; only the harm to teammates is left here.
+            let nuke = -(p.flow("nukeTroopsH") as f64) / NUKED_TROOPS_PER_ASSET
                 - friendly_fire.get(&p.i).copied().unwrap_or(0) as f64;
             let intercepts: f64 = v
                 .credited("I", until)
@@ -766,12 +818,15 @@ pub fn derive(f: &MatchFacts) -> Result<Derived, String> {
                 nation_kills_milli: (kills[k].0 * 1000.0).round() as i64,
                 nation_spawnkills_milli: (kills[k].1 * 1000.0).round() as i64,
                 bot_kills: sum("botKills"),
-                nation_troops_killed: sum("killAtkN") + sum("killDefN") + sum("clashN"),
+                nation_troops_killed: sum("killAtkN")
+                    + sum("killDefN")
+                    + sum("clashN")
+                    + sum("nukeTroopsN"),
                 tank_score: tank_score.round() as i64,
                 enemy_assets: assets,
                 naval_denial: naval,
                 warships_built,
-                warship_effectiveness: warship_effectiveness.round() as i64,
+                warship_effectiveness: ship_points.round() as i64,
                 net_enemy_nuke_dmg: nuke.round() as i64,
                 sams_teammate: intercepts.round() as i64,
                 units_built: units_built as i64,
@@ -876,8 +931,12 @@ mod tests {
     }
 
     fn row(f: &MatchFacts, i: usize) -> PlayerFeatureRow {
+        row_on(f, "World", i)
+    }
+
+    fn row_on(f: &MatchFacts, map: &str, i: usize) -> PlayerFeatureRow {
         validate(f, "g").unwrap();
-        derive(f).unwrap().features[i].clone()
+        derive(f, map).unwrap().features[i].clone()
     }
 
     fn flow(f: &mut MatchFacts, p: usize, name: &str, bucket: usize, v: i64) {
@@ -891,7 +950,7 @@ mod tests {
     #[test]
     fn a_plain_match_has_no_deaths_and_counts_generation_until_garbage_time() {
         let f = game();
-        let d = derive(&f).unwrap();
+        let d = derive(&f, "World").unwrap();
         assert_eq!((d.spawn_phase_end, d.garbage_time_tick), (250, 3_400));
         let r = &d.features[0];
         // Regression: tiles are 0 before the spawn, and that is not a death at tick 0.
@@ -924,10 +983,10 @@ mod tests {
         f.global.get_mut("hTiles").unwrap()[19] = 700;
         assert_eq!(garbage_time(&f), 2_000);
         let mut f = game();
-        for b in 24..BUCKETS {
-            f.global.get_mut("nAlive").unwrap()[b] = 1;
+        for b in 14..BUCKETS {
+            f.global.get_mut("nAlive").unwrap()[b] = i64::from(b < 24);
         }
-        assert_eq!(garbage_time(&f), 2_500);
+        assert_eq!(garbage_time(&f), 2_500, "the last nation decides it");
         // One nation from the start is a normal match, not a decided one.
         let mut f = game();
         f.global.insert("nAlive".into(), vec![1; BUCKETS]);
@@ -950,7 +1009,15 @@ mod tests {
         let mut alive = vec![0; BUCKETS];
         alive[2] = 1;
         f.global.insert("nAlive".into(), alive);
-        assert_eq!(garbage_time(&f), 300);
+        assert_eq!(garbage_time(&f), 400);
+        // Match fcrceDmeW5: three nations, one never spawned, one fell at once, one lived on.
+        let mut g = game();
+        g.nations[0].death = Some((1_592, 0));
+        g.nations[2].death = Some((298, 0));
+        let mut alive = vec![0; BUCKETS];
+        alive[2..15].fill(1);
+        g.global.insert("nAlive".into(), alive);
+        assert_eq!(garbage_time(&g), 1_600);
         // Both within one sample.
         f.nations[0].death = Some((295, 1));
         f.global.insert("nAlive".into(), vec![0; BUCKETS]);
@@ -1030,8 +1097,11 @@ mod tests {
         flow(&mut f, 0, "killAtkN", 5, 300);
         flow(&mut f, 0, "killDefN", 5, 200);
         flow(&mut f, 0, "clashN", 5, 50);
+        flow(&mut f, 0, "nukeTroopsN", 5, 1_000); // bombs count like armies
+        flow(&mut f, 0, "nukeTroopsB", 5, 9_999);
         flow(&mut f, 0, "killAtkN", 39, 777); // after garbage time
-        assert_eq!(row(&f, 0).nation_troops_killed, 550);
+        flow(&mut f, 0, "nukeTroopsN", 39, 777);
+        assert_eq!(row(&f, 0).nation_troops_killed, 1_550);
     }
 
     #[test]
@@ -1224,9 +1294,35 @@ mod tests {
         let r = row(&f, 0);
         assert_eq!(
             (r.enemy_assets, r.naval_denial, r.warships_built),
-            (3, 1, 1)
+            (3, 0, 1)
         );
-        assert_eq!(r.warship_effectiveness, 4); // impact 4 at full efficiency, plus 0.25
+        assert_eq!(r.warship_effectiveness, 2); // 1 + 0.25 + 0.25 + 0.5
+    }
+
+    #[test]
+    fn a_ship_is_worth_the_same_however_it_is_sunk() {
+        let score = |cause: &str, built: usize, lost: usize| {
+            let mut f = game();
+            let p = &mut f.players[0].ev;
+            for _ in 0..built {
+                p.push(ev(json!([900, "b", "ws", 250_000])));
+            }
+            for _ in 0..lost {
+                p.push(ev(json!([950, "l", "ws", 1, "c", 3, 0])));
+            }
+            for _ in 0..4 {
+                p.push(ev(json!([1_000, "k", "ws", 1, cause, 3, 0])));
+                p.push(ev(json!([1_000, "k", "tr", 1, cause, 3, 500])));
+            }
+            let r = row(&f, 0);
+            (r.warship_effectiveness, r.naval_denial)
+        };
+        assert_eq!(score("c", 3, 2), (5, 0)); // 4 * 1 + 4 * 0.25
+        assert_eq!(score("n", 0, 0), (5, 0));
+        // Warships that sink nothing are worth nothing.
+        let mut f = game();
+        f.players[0].ev.push(ev(json!([900, "b", "ws", 250_000])));
+        assert_eq!(row(&f, 0).warship_effectiveness, 0);
     }
 
     #[test]
@@ -1238,7 +1334,8 @@ mod tests {
         f.players[1]
             .ev
             .push(ev(json!([1_050, "l", "ci", 2, "f", 0, 0])));
-        assert_eq!(row(&f, 0).net_enemy_nuke_dmg, 7); // 12 - 3 - 2
+        assert_eq!(row(&f, 0).net_enemy_nuke_dmg, -5); // -3 - 2
+        assert_eq!(row(&f, 0).nation_troops_killed, 1_200_000);
         assert_eq!(row(&f, 1).net_enemy_nuke_dmg, 0);
     }
 
@@ -1312,6 +1409,52 @@ mod tests {
     }
 
     #[test]
+    fn a_split_start_excuses_full_armies_until_three_humans_have_a_front() {
+        // Player 0 idles at the cap; `fronts` others touch a nation from tick 2,000 on.
+        let setup = |fronts: usize, offline: bool| {
+            let mut f = game();
+            f.players.push(human(3));
+            f.actors = "HHHHNNN".into();
+            for (k, n) in f.nations.iter_mut().enumerate() {
+                n.i = 4 + k as i64;
+            }
+            let samples = BUCKETS * 10;
+            f.players[0].fill = b64(&vec![200; samples]);
+            f.players[0].eff = b64(&vec![0; samples]);
+            f.players[0]
+                .flows
+                .insert("regenOpt".into(), vec![1_000; BUCKETS]);
+            f.players[0]
+                .flows
+                .insert("intents".into(), vec![1, 1, 1, 1]);
+            for (k, p) in f.players.iter_mut().skip(1).take(fronts).enumerate() {
+                let mut flags = vec![0; samples];
+                let gone = if offline && k == 0 { FLAG_OFFLINE } else { 0 };
+                flags[200..].fill(FLAG_FRONT | gone);
+                p.flags = b64(&flags);
+            }
+            f
+        };
+        let idle = |f: &MatchFacts, map: &str| {
+            let r = row_on(f, map, 0);
+            assert_eq!(r.active_ticks, 3_400 - 550);
+            (r.unbordered_cap_ticks, r.unbordered_regen_waste)
+        };
+        // Two fronts are not enough, and a disconnected player does not count as one.
+        assert_eq!(idle(&setup(2, false), "Baikal Nuke Wars"), (0, 0));
+        assert_eq!(idle(&setup(3, true), "Baikal Nuke Wars"), (0, 0));
+        // With three, the usual rule starts then, with its full grace period.
+        let three = setup(3, false);
+        assert_eq!(
+            idle(&three, "Baikal Nuke Wars"),
+            (3_400 - 2_000 - 150, 140 * 100)
+        );
+        assert_eq!(idle(&three, "four islands").0, 3_400 - 2_000 - 150);
+        // Other maps keep the usual rule from the start.
+        assert_eq!(idle(&setup(2, false), "World").0, 3_400 - 550 - 150);
+    }
+
+    #[test]
     fn validation_rejects_broken_books() {
         let ok = game();
         assert_eq!(validate(&ok, "g"), Ok(()));
@@ -1372,7 +1515,8 @@ mod tests {
             let f: MatchFacts = serde_json::from_value(v["facts"].take()).unwrap();
             matches += 1;
             let id = f.game_id.clone();
-            match validate(&f, &id).and_then(|()| derive(&f)) {
+            let map = v["map"].as_str().unwrap_or_default();
+            match validate(&f, &id).and_then(|()| derive(&f, map)) {
                 Ok(d) => rows.extend(d.features.into_iter().map(|r| (id.clone(), r))),
                 Err(why) => bad.push(format!("{id}: {why}")),
             }

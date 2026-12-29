@@ -1,6 +1,6 @@
-//! Pure, I/O-free Humans vs. Nations Elo v2 (`hvn-elo-v2`) rating engine.
+//! Pure, I/O-free Humans vs. Nations Elo v2 (`hvn-elo-v2.1`) rating engine.
 //!
-//! Implements the complete `hvn-elo-v2` specification:
+//! Implements the complete `hvn-elo-v2.1` specification:
 //! - Forward-only daily winrate-adaptive lobby difficulty offsets (`lobby_difficulty_daily`).
 //! - Two-tier contribution scoring:
 //!   * `hvn-elo-v2-full`: Hash-verified replay telemetry (`player_features`), generalized power
@@ -20,14 +20,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::openfront::PlayerMatchStats;
 
-pub const DEFAULT_ELO_VERSION: &str = "hvn-elo-v2";
+pub const DEFAULT_ELO_VERSION: &str = "hvn-elo-v2.1";
 pub const INITIAL_RATING: f64 = 1000.0;
 pub const INITIAL_RD: f64 = 350.0;
 pub const MIN_RATING: f64 = 100.0;
 
 static ACTIVE_CONFIG: OnceLock<WeightsConfig> = OnceLock::new();
 
-/// Tunable `hvn-elo-v2` weights & parameters loaded from `config/weights.private.toml`
+/// Tunable `hvn-elo-v2.1` weights & parameters loaded from `config/weights.private.toml`
 /// (if present) and/or environment variables.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -379,7 +379,7 @@ pub fn active_config() -> &'static WeightsConfig {
     })
 }
 
-/// Active Elo formula version string (default `hvn-elo-v2`).
+/// Active Elo formula version string (default `hvn-elo-v2.1`).
 pub fn active_elo_version() -> &'static str {
     &active_config().elo_version
 }
@@ -1222,7 +1222,7 @@ pub fn is_eligible(meta: &MatchMeta, active_humans: usize, w: &WeightsConfig) ->
 /// `rating_swing` of an eligible match that waits for its replay to be verified.
 pub const PENDING_SWING: &str = "Pending";
 
-/// Apply the `hvn-elo-v2` outer chronological rating equation to a single match (Section 1.3).
+/// Apply the `hvn-elo-v2.1` outer chronological rating equation to a single match (Section 1.3).
 pub fn rate_match(
     input: &RateMatchInput,
     current_ratings: &HashMap<String, PlayerRatingState>,

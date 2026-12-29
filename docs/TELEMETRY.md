@@ -25,7 +25,7 @@ Matches nobody played:
 
 ## Features
 
-Unless noted, only events before **garbage time** count: from the point where humans hold 70% of the land, or fewer than two nations are left (if there ever were two, counting nations that already fell), and at the latest at 85% of the match. "Nation" never includes tribes (bots). A human's **front** means touching a living nation.
+Unless noted, only events before **garbage time** count: from the point where humans hold 70% of the land, or the last nation has fallen (if there ever were two, counting nations that already fell), and at the latest at 85% of the match. "Nation" never includes tribes (bots). A human's **front** means touching a living nation.
 
 | Feature | Meaning | Source in the engine |
 | :--- | :--- | :--- |
@@ -44,12 +44,12 @@ Unless noted, only events before **garbage time** count: from the point where hu
 | `nation_kills_milli` | Nations eliminated ×1000: 60% to the conqueror, 40% by troops killed | Deaths, troops killed |
 | `nation_spawnkills_milli` | The same within 300 ticks after immunity; shared only between players with over 25% of the damage each | Same |
 | `bot_kills` | Tribes eliminated | Deaths |
-| `nation_troops_killed` | Nation troops killed attacking, defending and when attacks meet | Losses applied by the attack logic |
+| `nation_troops_killed` | Nation troops killed attacking, defending, when attacks meet and by bombs | Losses applied by the attack logic, bomb impacts |
 | `tank_score` | Nation troops killed while defending × kill/loss ratio (at most 2.5) | Same |
 | `enemy_assets` | Levels of nation structures destroyed or captured | Unit removals and captures |
-| `warship_effectiveness` | Warships and transports sunk by shells, trade ships captured, scaled by own losses | Same |
-| `naval_denial` | Other nation ships destroyed or captured | Same |
-| `net_enemy_nuke_dmg` | Nation troops nuked per 100,000, minus nuked teammates' troops (whole match) and structures | Bomb impacts |
+| `warship_effectiveness` | Points for nation ships, the same whether shells or bombs sank them: warship 1, transport 0.25, trade ship 0.5 (sunk or captured). Building or losing own warships changes nothing | Same |
+| `naval_denial` | Any other nation unit destroyed or captured (rare) | Same |
+| `net_enemy_nuke_dmg` | Harm done to teammates by own bombs, 0 or less: their troops per 100,000 (whole match) and structure levels. Nuked nation troops are in `nation_troops_killed` | Bomb impacts |
 | `sams_teammate` | Nation bombs aimed at a teammate and shot down; a MIRV warhead counts 0.1 | Interceptions |
 | `units_built` | Units built and upgraded | Construction |
 | `warships_built` | Warships built. Whole match | Construction |
@@ -59,6 +59,8 @@ Unless noted, only events before **garbage time** count: from the point where hu
 | `unbordered_cap_ticks` | Time at an almost full army with nothing to do for over 150 ticks | 10-tick samples |
 | `unbordered_regen_waste` | Troop growth lost in that situation | Growth against the best possible growth |
 | `betrayals` | Alliances broken. Whole match | Alliance events |
+
+**Split-start maps** (often called Nuke Wars maps): on the 27 maps where OpenFront gives two teams their own spawn areas (`SPLIT_START_MAPS` in `src/replay_facts.rs`, for example Baikal Nuke Wars, Four Islands and Taiwan Strait), `unbordered_cap_ticks` and `unbordered_regen_waste` only count while at least 3 connected humans have a front. Until then armies wait behind water with nobody to attack or feed. A lobby with fewer than 3 humans never gets this penalty there. When OpenFront adds such a map, add its name to the list, then run `--rederive-features` for its matches and `--replay`.
 
 Each destroyed or captured unit earns credit in exactly one of `enemy_assets`, `warship_effectiveness` and `naval_denial`.
 

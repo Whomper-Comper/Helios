@@ -339,7 +339,7 @@
       announcementTone: 'info',
       announcementLink: '',
       announcementDismissible: true,
-      footerNote: 'Live API Sync · HvN Elo (hvn-elo-v2)',
+      footerNote: 'Live API Sync · HvN Elo (hvn-elo-v2.1)',
     },
     testing: {
       canaryBadge: false,
@@ -835,8 +835,9 @@
 
     const footerNote = document.getElementById('footer-sync-badge');
     if (footerNote && cfg.branding.footerNote) {
-      const normalizedNote = cfg.branding.footerNote === 'Live API Sync · HvN Elo (hvn-teammate-v1)'
-        ? 'Live API Sync · HvN Elo (hvn-elo-v2)'
+      // A saved default note keeps the formula name of its time; a custom note stays as it is.
+      const normalizedNote = /^Live API Sync · HvN Elo \(hvn-(teammate-v1|elo-v2)\)$/.test(cfg.branding.footerNote)
+        ? 'Live API Sync · HvN Elo (hvn-elo-v2.1)'
         : cfg.branding.footerNote;
       footerNote.textContent = normalizedNote;
       footerNote.dataset.customNote = normalizedNote;

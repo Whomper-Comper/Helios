@@ -1,7 +1,7 @@
-# HvN Elo v2 (`hvn-elo-v2`) Weights & Parameters Template
+# HvN Elo v2 (`hvn-elo-v2.1`) Weights & Parameters Template
 # Copy to `config/weights.private.toml` (gitignored) to tune private production weights.
 
-elo_version = "hvn-elo-v2"
+elo_version = "hvn-elo-v2.1"
 
 # Eligibility & Clan Thresholds
 min_active_humans = 2
