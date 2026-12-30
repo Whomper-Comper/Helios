@@ -1125,13 +1125,14 @@
     const maxLen = Math.max(histA.length, histB.length);
     if (maxLen === 0) return;
     const labels = Array.from({ length: maxLen }, (_, i) => `#${i + 1}`);
+    const pointRadius = maxLen > 40 ? 0 : 1.5;
     state.modal.chart = new window.Chart(canvas.getContext('2d'), {
       type: 'line',
       data: {
         labels,
         datasets: [
-          { label: nameA, data: histA.map(p => Number(p.rating)), borderColor: tc.accent, borderWidth: 2, tension: 0.25, pointRadius: 1.5 },
-          { label: nameB, data: histB.map(p => Number(p.rating)), borderColor: tc.accent2, borderWidth: 2, tension: 0.25, pointRadius: 1.5 },
+          { label: nameA, data: histA.map(p => Number(p.rating)), borderColor: tc.accent, borderWidth: 2, tension: 0.25, pointRadius },
+          { label: nameB, data: histB.map(p => Number(p.rating)), borderColor: tc.accent2, borderWidth: 2, tension: 0.25, pointRadius },
         ]
       },
       options: {

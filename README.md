@@ -23,7 +23,7 @@
 * `GET /api/assets/:slot` — Sanitized branding image (`header-logo`, `hero-emblem`, `favicon`) with `ETag`/`304` and CSP sandbox.
 * `GET /api/players?region=&q=&ids=&sort=&dir=&limit=&offset=` — Paginated, sortable, searchable player leaderboard (`ids` preserves global rank for starred filters).
 * `GET /api/leaderboard/:role?q=&limit=&offset=` — 30-day Bradley-Terry role sub-ladders (`overall`, `slayer`, `feeder`, `rail-eco`).
-* `GET /api/players/:id` — Player profile, role badges, recent matches (`eloMode`, `lobbyOffset`), and rating history points.
+* `GET /api/players/:id` — Player profile, role badges, recent matches (`eloMode`, `lobbyOffset`), and rating history (the newest 2,000 points, in the order ratings were applied).
 * `GET /api/nations?q=&sort=&dir=&limit=&offset=` — Per-name AI Nation standings from `info.tribes` (falls back to difficulty tiers when absent).
 * `GET /api/nations/:id` — AI Nation summary and recent matches.
 * `GET /api/ai-maps?q=&sort=&dir=&limit=&offset=` — AI Nations by map + difficulty.

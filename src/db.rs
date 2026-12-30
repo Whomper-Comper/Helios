@@ -5169,6 +5169,9 @@ pub struct PlayerRoleBadge {
     pub games_played: i64,
 }
 
+/// Most rating points one profile returns: a whole career for nearly everyone.
+const RATING_HISTORY_LIMIT: i64 = 2_000;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RatingPoint {
@@ -5339,19 +5342,23 @@ async fn player_detail(
         })
         .collect();
 
+    // Newest points first, so that the limit drops the oldest ones. `id` is the order in which
+    // ratings were applied; `recorded_at` (match end) is not, because matches can overlap.
     let history_rows = sqlx::query(
         "SELECT match_id, rating, delta, recorded_at
          FROM rating_history
          WHERE player_id = ?1
-         ORDER BY recorded_at ASC, id ASC
-         LIMIT 200",
+         ORDER BY id DESC
+         LIMIT ?2",
     )
     .bind(pid)
+    .bind(RATING_HISTORY_LIMIT)
     .fetch_all(pool)
     .await?;
 
     let rating_history = history_rows
         .into_iter()
+        .rev()
         .map(|hr| RatingPoint {
             match_id: hr.get("match_id"),
             rating: hr.get("rating"),
@@ -8117,6 +8124,37 @@ mod tests {
         let live = rating_tables(&pool).await;
         replay_all_matches_v2(&pool, &cfg).await.unwrap();
         assert_eq!(live, rating_tables(&pool).await);
+    }
+
+    #[tokio::test]
+    async fn rating_history_ends_at_the_current_rating() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let games = RATING_HISTORY_LIMIT + 5;
+        // Every match is worth +1. Each pair overlaps: the match that started first ends last.
+        for sql in [
+            "INSERT INTO players (id, external_id, handle, rating, games_played, updated_at)
+             VALUES (1, 'pubA', 'A', 1000.0 + ?1, ?1, '2026-12-01T00:00:00.000Z')",
+            "WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < ?1)
+             INSERT INTO matches (id, external_id, map, mode, difficulty, winner_label,
+                runner_up_label, rating_swing, started_at, ended_at, raw_json, elo_version, ingested_at)
+             SELECT n, 'g' || n, 'World', 'HvN', 'Hard', 'Humans', 'Nations', '1',
+                strftime('%Y-%m-%dT%H:%M:%fZ', '2026-11-01', (n * 10) || ' minutes'),
+                strftime('%Y-%m-%dT%H:%M:%fZ', '2026-11-01', (n * 10 + 20 + (n % 2) * 15) || ' minutes'),
+                '{}', 'v', '2026-12-01T00:00:00.000Z'
+             FROM g",
+            "INSERT INTO rating_history (player_id, match_id, rating, delta, recorded_at)
+             SELECT 1, id, 1000.0 + id, 1.0, ended_at FROM matches WHERE id <= ?1 ORDER BY id",
+        ] {
+            sqlx::query(sql).bind(games).execute(&pool).await.unwrap();
+        }
+
+        let detail = get_player_detail(&pool, "pubA").await.unwrap().unwrap();
+        let points = &detail.rating_history;
+        assert_eq!(points.len() as i64, RATING_HISTORY_LIMIT);
+        assert_eq!(points.last().unwrap().rating, detail.player.rating);
+        for pair in points.windows(2) {
+            assert_eq!(pair[0].rating + pair[1].delta, pair[1].rating);
+        }
     }
 
     #[tokio::test]
